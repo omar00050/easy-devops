@@ -34,6 +34,7 @@ import { useService } from '../app/ServiceProvider';
 import { PageHeader } from '../components/layout/PageHeader';
 import { Card, CardBody, CardHeader } from '../components/ui/Card';
 import { Collapsible } from '../components/ui/Collapsible';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import { Badge, StatusDot, type Tone } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { CopyButton } from '../components/ui/CopyButton';
@@ -119,7 +120,7 @@ function ServiceFact({
   return (
     <div>
       <div className="text-2xs font-medium uppercase tracking-wider text-faint">{label}</div>
-      <div className={cn('mt-0.5 text-sm font-medium', tone ?? 'text-ink')}>{value}</div>
+      <div className={cn('mt-0.5 text-sm font-medium tabular-nums', tone ?? 'text-ink')}>{value}</div>
       {detail && <div className="mt-0.5 text-2xs text-faint">{detail}</div>}
     </div>
   );
@@ -232,23 +233,28 @@ function ProcessLogsModal({ app, onClose }: { app: ProcessApp; onClose: () => vo
         </>
       }
     >
-      {logs.error && !logs.data ? (
-        <ErrorState
-          error={logs.error}
-          title="Could not read the logs"
-          onRetry={logs.reload}
-          className="border-0"
-        />
-      ) : !logs.data ? (
-        <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted">
-          <Spinner />
-          Reading logs…
-        </div>
-      ) : (
-        <pre className="max-h-[55vh] overflow-auto whitespace-pre-wrap break-all rounded-md border border-line bg-canvas p-3.5 font-mono text-2xs leading-relaxed text-muted">
-          {text.trim() ? text : '(no output)'}
-        </pre>
-      )}
+      <ContentTransition
+        transitionKey={app.name}
+        ready={logs.data?.name === app.name || logs.error != null}
+        skeleton={
+          <PageSkeleton>
+            <Skeleton className="h-52 rounded-md" />
+          </PageSkeleton>
+        }
+      >
+        {logs.error && !logs.data ? (
+          <ErrorState
+            error={logs.error}
+            title="Could not read the logs"
+            onRetry={logs.reload}
+            className="border-0"
+          />
+        ) : logs.data?.name === app.name ? (
+          <pre className="max-h-[55vh] overflow-auto whitespace-pre-wrap break-all rounded-md border border-line bg-canvas p-3.5 font-mono text-2xs leading-relaxed text-muted">
+            {text.trim() ? text : '(no output)'}
+          </pre>
+        ) : null}
+      </ContentTransition>
     </Modal>
   );
 }
@@ -747,411 +753,418 @@ export function ProcessesPage() {
         }
       />
 
-      {processes.error && !processes.data ? (
-        <ErrorState error={processes.error} onRetry={processes.reload} />
-      ) : !processes.data ? (
-        <PageSkeleton>
-          <Skeleton className="h-56 rounded-lg" />
-          <Skeleton className="h-72 rounded-lg" />
-        </PageSkeleton>
-      ) : (
-        <div className="space-y-5">
-          <Card className="overflow-hidden">
-            <div
-              className={cn('h-0.5 w-full', serviceView?.running ? 'bg-ok/60' : 'bg-warn/60')}
-              aria-hidden="true"
-            />
-            <CardHeader
-              icon={<ServerCog className="size-4" aria-hidden="true" />}
-              title={
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  Background service
-                  {serviceView && (
-                    <Badge tone={serviceView.running ? 'ok' : 'warn'} dot>
-                      {serviceStateLabel(serviceView)}
-                    </Badge>
-                  )}
-                  {service?.dev && <Badge tone="warn">dev data dir</Badge>}
-                </span>
-              }
-              description="Runs monitoring and notifications in the background, independent of this dashboard."
-              actions={
-                serviceView ? (
-                  serviceView.running ? (
-                    <>
+      <ContentTransition
+        transitionKey="page"
+        ready={processes.data != null || processes.error != null}
+        skeleton={
+          <PageSkeleton>
+            <Skeleton className="h-56 rounded-lg" />
+            <Skeleton className="h-72 rounded-lg" />
+            <Skeleton className="h-60 rounded-lg" />
+          </PageSkeleton>
+        }
+      >
+        {processes.error && !processes.data ? (
+          <ErrorState error={processes.error} onRetry={processes.reload} />
+        ) : processes.data ? (
+          <div className="space-y-5">
+            <Card className="overflow-hidden">
+              <div
+                className={cn('h-0.5 w-full', serviceView?.running ? 'bg-ok/60' : 'bg-warn/60')}
+                aria-hidden="true"
+              />
+              <CardHeader
+                icon={<ServerCog className="size-4" aria-hidden="true" />}
+                title={
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    Background service
+                    {serviceView && (
+                      <Badge tone={serviceView.running ? 'ok' : 'warn'} dot>
+                        {serviceStateLabel(serviceView)}
+                      </Badge>
+                    )}
+                    {service?.dev && <Badge tone="warn">dev data dir</Badge>}
+                  </span>
+                }
+                description="Runs monitoring and notifications in the background, independent of this dashboard."
+                actions={
+                  serviceView ? (
+                    serviceView.running ? (
+                      <>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={serviceBusy === 'stop'}
+                          disabled={serviceBusy !== null}
+                          icon={<Square className="size-3" aria-hidden="true" />}
+                          onClick={() => void runServiceAction('stop')}
+                        >
+                          Stop
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          loading={serviceBusy === 'restart'}
+                          disabled={serviceBusy !== null}
+                          icon={<RotateCw className="size-3.5" aria-hidden="true" />}
+                          onClick={() => void runServiceAction('restart')}
+                        >
+                          Restart
+                        </Button>
+                      </>
+                    ) : (
                       <Button
-                        variant="secondary"
+                        variant="primary"
                         size="sm"
-                        loading={serviceBusy === 'stop'}
+                        loading={serviceBusy === 'start'}
                         disabled={serviceBusy !== null}
-                        icon={<Square className="size-3" aria-hidden="true" />}
-                        onClick={() => void runServiceAction('stop')}
+                        icon={<Play className="size-3" aria-hidden="true" />}
+                        onClick={() => void runServiceAction('start')}
                       >
-                        Stop
+                        Start
                       </Button>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        loading={serviceBusy === 'restart'}
-                        disabled={serviceBusy !== null}
-                        icon={<RotateCw className="size-3.5" aria-hidden="true" />}
-                        onClick={() => void runServiceAction('restart')}
-                      >
-                        Restart
-                      </Button>
-                    </>
-                  ) : (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      loading={serviceBusy === 'start'}
-                      disabled={serviceBusy !== null}
-                      icon={<Play className="size-3" aria-hidden="true" />}
-                      onClick={() => void runServiceAction('start')}
-                    >
-                      Start
-                    </Button>
-                  )
-                ) : undefined
-              }
-            />
+                    )
+                  ) : undefined
+                }
+              />
 
-            <CardBody className="space-y-4">
-              {serviceGuidance && (
-                <InlineAlert
-                  tone="warning"
-                  title={
-                    serviceGuidance.kind === 'install'
-                      ? 'The background service is not installed'
-                      : `${
-                          serviceGuidance.action === 'start'
-                            ? 'Starting'
-                            : serviceGuidance.action === 'stop'
-                              ? 'Stopping'
-                              : 'Restarting'
-                        } needs ${serviceGuidance.shell ?? 'a terminal with extra rights'}`
-                  }
-                  action={
-                    <IconButton
-                      label="Dismiss"
-                      size="sm"
-                      onClick={() => setServiceGuidance(null)}
-                    >
-                      <X className="size-3.5" aria-hidden="true" />
-                    </IconButton>
-                  }
-                >
-                  {serviceGuidance.message && <p>{serviceGuidance.message}</p>}
-                  <div className="mt-2 rounded-md border border-line bg-canvas p-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <code className="break-all font-mono text-xs text-ink">
-                        {serviceGuidance.command}
-                      </code>
-                      <CopyButton
-                        value={serviceGuidance.command}
-                        label="Copy command"
-                        withText
+              <CardBody className="space-y-4">
+                {serviceGuidance && (
+                  <InlineAlert
+                    tone="warning"
+                    title={
+                      serviceGuidance.kind === 'install'
+                        ? 'The background service is not installed'
+                        : `${
+                            serviceGuidance.action === 'start'
+                              ? 'Starting'
+                              : serviceGuidance.action === 'stop'
+                                ? 'Stopping'
+                                : 'Restarting'
+                          } needs ${serviceGuidance.shell ?? 'a terminal with extra rights'}`
+                    }
+                    action={
+                      <IconButton
+                        label="Dismiss"
+                        size="sm"
+                        onClick={() => setServiceGuidance(null)}
+                      >
+                        <X className="size-3.5" aria-hidden="true" />
+                      </IconButton>
+                    }
+                  >
+                    {serviceGuidance.message && <p>{serviceGuidance.message}</p>}
+                    <div className="mt-2 rounded-md border border-line bg-canvas p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <code className="break-all font-mono text-xs text-ink">
+                          {serviceGuidance.command}
+                        </code>
+                        <CopyButton
+                          value={serviceGuidance.command}
+                          label="Copy command"
+                          withText
+                        />
+                      </div>
+                      {serviceGuidance.shell && (
+                        <p className="mt-1.5 text-2xs text-faint">
+                          Run it in {serviceGuidance.shell}.
+                        </p>
+                      )}
+                    </div>
+                    <p className="mt-2 text-2xs text-faint">
+                      {serviceGuidance.kind === 'elevation'
+                        ? 'The dashboard cannot elevate itself or ask for a password. Run the command in a terminal you control.'
+                        : 'The command is run in a terminal, not from this dashboard.'}
+                    </p>
+                  </InlineAlert>
+                )}
+
+                {serviceError && !service ? (
+                  <ErrorState
+                    error={serviceError}
+                    title="Could not read the service state"
+                    onRetry={reloadService}
+                    className="border-0"
+                  />
+                ) : !serviceView ? (
+                  <div className="flex items-center gap-2 py-6 text-sm text-muted">
+                    <Spinner />
+                    Checking the background service…
+                  </div>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-4">
+                      <ServiceFact
+                        label="Status"
+                        value={serviceStateLabel(serviceView)}
+                        tone={serviceView.running ? 'text-ok' : 'text-warn'}
+                        detail={
+                          serviceView.stoppedByUser && serviceView.stoppedAtLabel
+                            ? `Stopped ${serviceView.stoppedAtLabel}`
+                            : serviceView.detail ?? undefined
+                        }
+                      />
+                      <ServiceFact
+                        label="PID"
+                        value={serviceView.pid === null ? '—' : String(serviceView.pid)}
+                      />
+                      <ServiceFact label="Uptime" value={formatUptime(serviceView.uptimeMs)} />
+                      <ServiceFact
+                        label="Installed"
+                        value={serviceView.installed === null
+                          ? 'Unknown'
+                          : serviceView.installed ? 'Yes' : 'No'}
+                      />
+                      <ServiceFact
+                        label="Mode"
+                        value={serviceView.mechanismLabel}
+                        detail={serviceView.mechanismDetail}
+                      />
+                      <ServiceFact label="Starts" value={serviceView.startsAtLabel} />
+                      <ServiceFact
+                        label="Monitoring runs in"
+                        value={serviceView.jobsOwnerLabel}
+                      />
+                      <ServiceFact
+                        label="Live channel"
+                        value={serviceView.connected ? 'Connected' : 'Not connected'}
                       />
                     </div>
-                    {serviceGuidance.shell && (
-                      <p className="mt-1.5 text-2xs text-faint">
-                        Run it in {serviceGuidance.shell}.
+
+                    <div className="flex flex-wrap gap-x-5 gap-y-1 text-2xs text-faint">
+                      <span className="min-w-0">
+                        Data directory{' '}
+                        <code className="break-all font-mono text-muted">{service?.dataDir ?? '—'}</code>
+                      </span>
+                      {serviceView.version && (
+                        <span>
+                          Daemon <code className="font-mono text-muted">{serviceView.version}</code>
+                        </span>
+                      )}
+                    </div>
+
+                    {serviceView.runtime ? (
+                      <RuntimeBlock runtime={serviceView.runtime} />
+                    ) : service?.probes?.pending ? (
+                      <p className="flex items-center gap-2 text-2xs text-faint">
+                        <Spinner />
+                        Measuring the Node runtime…
+                      </p>
+                    ) : (
+                      <p className="text-2xs text-faint">
+                        The service and system Node versions are not available for this install.
                       </p>
                     )}
-                  </div>
-                  <p className="mt-2 text-2xs text-faint">
-                    {serviceGuidance.kind === 'elevation'
-                      ? 'The dashboard cannot elevate itself or ask for a password. Run the command in a terminal you control.'
-                      : 'The command is run in a terminal, not from this dashboard.'}
-                  </p>
-                </InlineAlert>
-              )}
 
-              {serviceError && !service ? (
-                <ErrorState
-                  error={serviceError}
-                  title="Could not read the service state"
-                  onRetry={reloadService}
-                  className="border-0"
-                />
-              ) : !serviceView ? (
-                <div className="flex items-center gap-2 py-6 text-sm text-muted">
-                  <Spinner />
-                  Checking the background service…
-                </div>
-              ) : (
-                <>
-                  <div className="grid grid-cols-2 gap-x-4 gap-y-5 sm:grid-cols-4">
-                    <ServiceFact
-                      label="Status"
-                      value={serviceStateLabel(serviceView)}
-                      tone={serviceView.running ? 'text-ok' : 'text-warn'}
-                      detail={
-                        serviceView.stoppedByUser && serviceView.stoppedAtLabel
-                          ? `Stopped ${serviceView.stoppedAtLabel}`
-                          : serviceView.detail ?? undefined
-                      }
-                    />
-                    <ServiceFact
-                      label="PID"
-                      value={serviceView.pid === null ? '—' : String(serviceView.pid)}
-                    />
-                    <ServiceFact label="Uptime" value={formatUptime(serviceView.uptimeMs)} />
-                    <ServiceFact
-                      label="Installed"
-                      value={serviceView.installed === null
-                        ? 'Unknown'
-                        : serviceView.installed ? 'Yes' : 'No'}
-                    />
-                    <ServiceFact
-                      label="Mode"
-                      value={serviceView.mechanismLabel}
-                      detail={serviceView.mechanismDetail}
-                    />
-                    <ServiceFact label="Starts" value={serviceView.startsAtLabel} />
-                    <ServiceFact
-                      label="Monitoring runs in"
-                      value={serviceView.jobsOwnerLabel}
-                    />
-                    <ServiceFact
-                      label="Live channel"
-                      value={serviceView.connected ? 'Connected' : 'Not connected'}
-                    />
-                  </div>
-
-                  <div className="flex flex-wrap gap-x-5 gap-y-1 text-2xs text-faint">
-                    <span className="min-w-0">
-                      Data directory{' '}
-                      <code className="break-all font-mono text-muted">{service?.dataDir ?? '—'}</code>
-                    </span>
-                    {serviceView.version && (
-                      <span>
-                        Daemon <code className="font-mono text-muted">{serviceView.version}</code>
-                      </span>
-                    )}
-                  </div>
-
-                  {serviceView.runtime ? (
-                    <RuntimeBlock runtime={serviceView.runtime} />
-                  ) : service?.probes?.pending ? (
-                    <p className="flex items-center gap-2 text-2xs text-faint">
-                      <Spinner />
-                      Measuring the Node runtime…
-                    </p>
-                  ) : (
-                    <p className="text-2xs text-faint">
-                      The service and system Node versions are not available for this install.
-                    </p>
-                  )}
-
-                  {serviceView.warnings.map((warning) => (
-                    <InlineAlert key={warning} tone="warning">
-                      <span className="whitespace-pre-line">{warning}</span>
-                    </InlineAlert>
-                  ))}
-
-                  {!serviceView.running && (
-                    <InlineAlert
-                      tone="warning"
-                      title={
-                        serviceView.stoppedByUser
-                          ? 'The background service is stopped'
-                          : serviceView.installed === null
-                            ? 'The background service status is unavailable'
-                          : !serviceView.installed
-                            ? 'The background service is not set up'
-                            : 'The background service is not running'
-                      }
-                    >
-                      {serviceView.stoppedByUser ? (
-                        <>
-                          You stopped it
-                          {serviceView.stoppedAtLabel
-                            ? ` on ${serviceView.stoppedAtLabel}`
-                            : ''}
-                          . Monitoring and notifications are paused until it starts again{' '}
-                          {serviceView.startsAt === 'logon'
-                            ? 'at your next logon'
-                            : serviceView.startsAt === 'boot'
-                              ? 'at the next boot'
-                              : 'when the service starts'}
-                          . Use Start above, or run{' '}
-                          <code className="font-mono">ezz service start</code>.
-                        </>
-                      ) : serviceView.installed === null ? (
-                        <>
-                          Windows could not inspect the installed service files. Review the warning
-                          above and run <code className="font-mono">ezz service status</code> from an
-                          Administrator PowerShell.
-                        </>
-                      ) : !serviceView.installed ? (
-                        <>
-                          Monitoring and notifications run in this dashboard and stop when it
-                          closes. Set up the service with{' '}
-                          <code className="font-mono">{serviceView.installCommand}</code>.
-                        </>
-                      ) : (
-                        <>
-                          Monitoring and notifications run in this dashboard and stop when it closes.
-                          Start the service with <code className="font-mono">ezz service start</code>,
-                          or use Start above.
-                        </>
-                      )}
-                    </InlineAlert>
-                  )}
-
-                  <Collapsible
-                    id="service-install"
-                    title="Install or repair the service"
-                    open={installOpen}
-                    onOpenChange={setInstallOpen}
-                    className="rounded-md border border-line bg-canvas/40"
-                    headerClassName="px-3.5 py-3"
-                    contentClassName="space-y-2.5 px-3.5 pb-3"
-                  >
-                    <InstallCommand
-                      command={serviceView.installCommand}
-                      guidance={serviceView.installGuidance}
-                    />
-                    <p className="text-2xs text-faint">
-                      The command is run in a terminal, not from this dashboard.{' '}
-                      {serviceView.startsAt === 'logon'
-                        ? 'It starts the service at logon.'
-                        : serviceView.startsAt === 'boot'
-                          ? 'It starts the service at boot.'
-                          : 'It sets the service up to start automatically.'}{' '}
-                      It never asks for an account password.
-                    </p>
-                  </Collapsible>
-                </>
-              )}
-            </CardBody>
-          </Card>
-
-          <Card className="overflow-hidden">
-            <CardHeader
-              title={
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  Your PM2 apps
-                  {userApps.length > 0 && (
-                    <Badge tone="neutral">{pluralize(userApps.length, 'app')}</Badge>
-                  )}
-                </span>
-              }
-              description={
-                currentUser
-                  ? `Apps PM2 is supervising for ${currentUser}. Easy DevOps itself is not one of them.`
-                  : 'Apps PM2 is supervising for you. Easy DevOps itself is not one of them.'
-              }
-              actions={
-                userApps.length > 0 || modules.length > 0 ? (
-                  <ViewToggle view={view} onChange={changeView} />
-                ) : undefined
-              }
-            />
-
-            {processes.data.pm2.installed && processes.data.hint && (
-              <div className="border-b border-line px-4 py-2.5 sm:px-5">
-                <InlineAlert tone="warning">{processes.data.hint}</InlineAlert>
-              </div>
-            )}
-
-            {processes.error && (
-              <div className="border-b border-line px-4 py-2 text-2xs text-muted sm:px-5">
-                Showing the last known list. {processes.error.message}{' '}
-                <button
-                  type="button"
-                  className="font-medium text-ink underline-offset-2 hover:underline"
-                  onClick={processes.reload}
-                >
-                  Try again
-                </button>
-              </div>
-            )}
-
-            {!processes.data.pm2.installed ? (
-              <EmptyState
-                icon={<ScrollText className="size-5" aria-hidden="true" />}
-                title="PM2 is not installed"
-                description="PM2 is optional. It is only for apps you run yourself; Easy DevOps uses its own background service."
-              />
-            ) : userApps.length === 0 ? (
-              <EmptyState
-                icon={<ScrollText className="size-5" aria-hidden="true" />}
-                title="No PM2 apps of your own"
-                description="Start an app with PM2 and it will appear here. Easy DevOps does not run itself under PM2."
-              />
-            ) : (
-              <div key={view} className="panel-enter">
-                {view === 'table' ? (
-                  <ProcessTable
-                    apps={userApps}
-                    isModule={false}
-                    busy={busy}
-                    currentUser={currentUser}
-                    onAction={runAction}
-                    onLogs={setLogsFor}
-                  />
-                ) : (
-                  <ul className="divide-y divide-line/70">
-                    {userApps.map((app) => (
-                      <ProcessRow
-                        key={`${app.name}-${app.pmId ?? 'x'}`}
-                        app={app}
-                        isModule={false}
-                        busy={busy}
-                        currentUser={currentUser}
-                        onAction={runAction}
-                        onLogs={setLogsFor}
-                      />
+                    {serviceView.warnings.map((warning) => (
+                      <InlineAlert key={warning} tone="warning">
+                        <span className="whitespace-pre-line">{warning}</span>
+                      </InlineAlert>
                     ))}
-                  </ul>
-                )}
-              </div>
-            )}
-          </Card>
 
-          {modules.length > 0 && (
+                    {!serviceView.running && (
+                      <InlineAlert
+                        tone="warning"
+                        title={
+                          serviceView.stoppedByUser
+                            ? 'The background service is stopped'
+                            : serviceView.installed === null
+                              ? 'The background service status is unavailable'
+                            : !serviceView.installed
+                              ? 'The background service is not set up'
+                              : 'The background service is not running'
+                        }
+                      >
+                        {serviceView.stoppedByUser ? (
+                          <>
+                            You stopped it
+                            {serviceView.stoppedAtLabel
+                              ? ` on ${serviceView.stoppedAtLabel}`
+                              : ''}
+                            . Monitoring and notifications are paused until it starts again{' '}
+                            {serviceView.startsAt === 'logon'
+                              ? 'at your next logon'
+                              : serviceView.startsAt === 'boot'
+                                ? 'at the next boot'
+                                : 'when the service starts'}
+                            . Use Start above, or run{' '}
+                            <code className="font-mono">ezz service start</code>.
+                          </>
+                        ) : serviceView.installed === null ? (
+                          <>
+                            Windows could not inspect the installed service files. Review the warning
+                            above and run <code className="font-mono">ezz service status</code> from an
+                            Administrator PowerShell.
+                          </>
+                        ) : !serviceView.installed ? (
+                          <>
+                            Monitoring and notifications run in this dashboard and stop when it
+                            closes. Set up the service with{' '}
+                            <code className="font-mono">{serviceView.installCommand}</code>.
+                          </>
+                        ) : (
+                          <>
+                            Monitoring and notifications run in this dashboard and stop when it closes.
+                            Start the service with <code className="font-mono">ezz service start</code>,
+                            or use Start above.
+                          </>
+                        )}
+                      </InlineAlert>
+                    )}
+
+                    <Collapsible
+                      id="service-install"
+                      title="Install or repair the service"
+                      open={installOpen}
+                      onOpenChange={setInstallOpen}
+                      className="rounded-md border border-line bg-canvas/40"
+                      headerClassName="px-3.5 py-3"
+                      contentClassName="space-y-2.5 px-3.5 pb-3"
+                    >
+                      <InstallCommand
+                        command={serviceView.installCommand}
+                        guidance={serviceView.installGuidance}
+                      />
+                      <p className="text-2xs text-faint">
+                        The command is run in a terminal, not from this dashboard.{' '}
+                        {serviceView.startsAt === 'logon'
+                          ? 'It starts the service at logon.'
+                          : serviceView.startsAt === 'boot'
+                            ? 'It starts the service at boot.'
+                            : 'It sets the service up to start automatically.'}{' '}
+                        It never asks for an account password.
+                      </p>
+                    </Collapsible>
+                  </>
+                )}
+              </CardBody>
+            </Card>
+
             <Card className="overflow-hidden">
               <CardHeader
                 title={
                   <span className="inline-flex flex-wrap items-center gap-2">
-                    PM2 modules
-                    <Badge tone="neutral">{pluralize(modules.length, 'module')}</Badge>
+                    Your PM2 apps
+                    {userApps.length > 0 && (
+                      <Badge tone="neutral">{pluralize(userApps.length, 'app')}</Badge>
+                    )}
                   </span>
                 }
-                description="Modules extend PM2 itself and are not your apps. Stopping pm2-logrotate lets PM2 logs grow without limit."
+                description={
+                  currentUser
+                    ? `Apps PM2 is supervising for ${currentUser}. Easy DevOps itself is not one of them.`
+                    : 'Apps PM2 is supervising for you. Easy DevOps itself is not one of them.'
+                }
+                actions={
+                  userApps.length > 0 || modules.length > 0 ? (
+                    <ViewToggle view={view} onChange={changeView} />
+                  ) : undefined
+                }
               />
-              <div key={view} className="panel-enter">
-                {view === 'table' ? (
-                  <ProcessTable
-                    apps={modules}
-                    isModule={true}
-                    busy={busy}
-                    currentUser={currentUser}
-                    onAction={runAction}
-                    onLogs={setLogsFor}
-                  />
-                ) : (
-                  <ul className="divide-y divide-line/70">
-                    {modules.map((app) => (
-                      <ProcessRow
-                        key={`${app.name}-${app.pmId ?? 'x'}`}
-                        app={app}
-                        isModule={true}
-                        busy={busy}
-                        currentUser={currentUser}
-                        onAction={runAction}
-                        onLogs={setLogsFor}
-                      />
-                    ))}
-                  </ul>
-                )}
-              </div>
+
+              {processes.data.pm2.installed && processes.data.hint && (
+                <div className="border-b border-line px-4 py-2.5 sm:px-5">
+                  <InlineAlert tone="warning">{processes.data.hint}</InlineAlert>
+                </div>
+              )}
+
+              {processes.error && (
+                <div className="border-b border-line px-4 py-2 text-2xs text-muted sm:px-5">
+                  Showing the last known list. {processes.error.message}{' '}
+                  <button
+                    type="button"
+                    className="font-medium text-ink underline-offset-2 hover:underline"
+                    onClick={processes.reload}
+                  >
+                    Try again
+                  </button>
+                </div>
+              )}
+
+              {!processes.data.pm2.installed ? (
+                <EmptyState
+                  icon={<ScrollText className="size-5" aria-hidden="true" />}
+                  title="PM2 is not installed"
+                  description="PM2 is optional. It is only for apps you run yourself; Easy DevOps uses its own background service."
+                />
+              ) : userApps.length === 0 ? (
+                <EmptyState
+                  icon={<ScrollText className="size-5" aria-hidden="true" />}
+                  title="No PM2 apps of your own"
+                  description="Start an app with PM2 and it will appear here. Easy DevOps does not run itself under PM2."
+                />
+              ) : (
+                <div key={view} className="panel-enter">
+                  {view === 'table' ? (
+                    <ProcessTable
+                      apps={userApps}
+                      isModule={false}
+                      busy={busy}
+                      currentUser={currentUser}
+                      onAction={runAction}
+                      onLogs={setLogsFor}
+                    />
+                  ) : (
+                    <ul className="divide-y divide-line/70">
+                      {userApps.map((app) => (
+                        <ProcessRow
+                          key={`${app.name}-${app.pmId ?? 'x'}`}
+                          app={app}
+                          isModule={false}
+                          busy={busy}
+                          currentUser={currentUser}
+                          onAction={runAction}
+                          onLogs={setLogsFor}
+                        />
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
             </Card>
-          )}
-        </div>
-      )}
+
+            {modules.length > 0 && (
+              <Card className="overflow-hidden">
+                <CardHeader
+                  title={
+                    <span className="inline-flex flex-wrap items-center gap-2">
+                      PM2 modules
+                      <Badge tone="neutral">{pluralize(modules.length, 'module')}</Badge>
+                    </span>
+                  }
+                  description="Modules extend PM2 itself and are not your apps. Stopping pm2-logrotate lets PM2 logs grow without limit."
+                />
+                <div key={view} className="panel-enter">
+                  {view === 'table' ? (
+                    <ProcessTable
+                      apps={modules}
+                      isModule={true}
+                      busy={busy}
+                      currentUser={currentUser}
+                      onAction={runAction}
+                      onLogs={setLogsFor}
+                    />
+                  ) : (
+                    <ul className="divide-y divide-line/70">
+                      {modules.map((app) => (
+                        <ProcessRow
+                          key={`${app.name}-${app.pmId ?? 'x'}`}
+                          app={app}
+                          isModule={true}
+                          busy={busy}
+                          currentUser={currentUser}
+                          onAction={runAction}
+                          onLogs={setLogsFor}
+                        />
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </Card>
+            )}
+          </div>
+        ) : null}
+      </ContentTransition>
 
       {logsFor && <ProcessLogsModal app={logsFor} onClose={() => setLogsFor(null)} />}
     </>

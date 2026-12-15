@@ -9,6 +9,7 @@ import { PageHeader } from '../components/layout/PageHeader';
 import { Card } from '../components/ui/Card';
 import { Badge, StatusDot } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import { CopyButton } from '../components/ui/CopyButton';
 import { InlineAlert } from '../components/ui/States';
 
@@ -40,6 +41,14 @@ export function LogsPage() {
   };
 
   const logs = useLogStream(file, { limit: 500 });
+
+  // The stream clears its lines in an effect after the file changes. Until
+  // that runs, the keyed view must not present the previous file's lines as
+  // the new file's.
+  const [streamFile, setStreamFile] = useState<LogFile>(file);
+  useEffect(() => {
+    setStreamFile(file);
+  }, [file]);
 
   const logBoxRef = useRef<HTMLDivElement>(null);
   const [autoScroll, setAutoScroll] = useState(true);
@@ -133,7 +142,8 @@ export function LogsPage() {
         </InlineAlert>
       )}
 
-      <Card className="overflow-hidden">
+      <ContentTransition transitionKey={file} ready={streamFile === file}>
+        <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line bg-raised/40 px-4 py-2 sm:px-5">
           <span className="inline-flex items-center gap-2 font-mono text-2xs text-muted">
             <StatusDot
@@ -143,11 +153,11 @@ export function LogsPage() {
             {paused ? 'Paused' : logs.connected ? 'Live' : 'Reconnecting'}
           </span>
           <span className="font-mono text-2xs text-faint">{meta.fileName}</span>
-          <span className="font-mono text-2xs text-faint">
+          <span className="inline-block min-w-16 font-mono text-2xs tabular-nums text-faint">
             {logs.lines.length === 1 ? '1 line' : `${logs.lines.length} lines`}
           </span>
           {paused && logs.missed > 0 && (
-            <Badge tone="warn">
+            <Badge tone="warn" className="tabular-nums">
               {logs.missed === 999 ? '999+' : logs.missed} new while paused
             </Badge>
           )}
@@ -206,7 +216,8 @@ export function LogsPage() {
             </button>
           )}
         </div>
-      </Card>
+        </Card>
+      </ContentTransition>
 
       <p className="mt-3 text-2xs text-faint">
         The dashboard keeps the last 500 lines in memory for this tab. Pausing only stops the

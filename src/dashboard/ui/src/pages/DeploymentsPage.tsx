@@ -29,6 +29,7 @@ import { Pm2InstallDialog } from '../components/deployments/Pm2InstallDialog';
 import { Card, CardBody, CardHeader } from '../components/ui/Card';
 import { Badge, StatusDot } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import {
   EmptyState,
   ErrorState,
@@ -159,7 +160,7 @@ function AppRow({
               </span>
             )}
           </span>
-          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs text-faint">
+          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-2xs tabular-nums text-faint">
             {proc ? (
               <>
                 <span>
@@ -193,7 +194,7 @@ function AppRow({
               {status.label}
             </Badge>
             <span className="font-mono text-2xs text-faint">{shortSha(run.sha)}</span>
-            <span className="text-2xs text-faint">{timeAgo(run.finishedAt ?? run.startedAt)}</span>
+            <span className="text-2xs tabular-nums text-faint">{timeAgo(run.finishedAt ?? run.startedAt)}</span>
           </>
         ) : (
           <span className="text-2xs text-faint">No deployments yet</span>
@@ -314,197 +315,196 @@ export function DeploymentsPage() {
     />
   );
 
-  if (resource.error && !data) {
-    return (
-      <>
-        {header}
-        <ErrorState error={resource.error} onRetry={resource.reload} />
-      </>
-    );
-  }
-
-  if (!data) {
-    return (
-      <>
-        {header}
-        <PageSkeleton>
-          <Skeleton className="h-20 rounded-lg" />
-          <Skeleton className="h-56 rounded-lg" />
-        </PageSkeleton>
-      </>
-    );
-  }
-
-  const canDeploy = data.requirements.git && data.requirements.pm2;
+  const canDeploy = Boolean(data?.requirements.git && data?.requirements.pm2);
 
   return (
     <>
       {header}
 
-      <div className="space-y-5">
-        {!data.requirements.git && (
-          <InlineAlert tone="danger" title="git is not installed on this server">
-            Deployments fetch the code with git. Install it, and make sure it is on the PATH of the
-            Easy DevOps service.
-          </InlineAlert>
-        )}
-        {!data.requirements.pm2 && !pm2Unavailable && (
-          <InlineAlert
-            tone="warning"
-            title="PM2 is not installed"
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setInstallOpen(true)}
-              >
-                Install PM2
-              </Button>
-            }
-          >
-            Deployed apps are kept running by PM2. Install it here, or with{' '}
-            <code className="font-mono">npm i -g pm2</code> yourself on the server.
-          </InlineAlert>
-        )}
-        {pm2Unavailable && (
-          <InlineAlert
-            tone="warning"
-            title="PM2 cannot be used from here"
-            action={
-              <Button variant="ghost" size="sm" onClick={() => setPm2Unavailable(null)}>
-                Dismiss
-              </Button>
-            }
-          >
-            {pm2Unavailable.message && <p>{pm2Unavailable.message}</p>}
-            {pm2Unavailable.fix && <p className="mt-1">{pm2Unavailable.fix}</p>}
-          </InlineAlert>
-        )}
-
-        <HookCard data={data} onConfigure={() => setHookOpen(true)} />
-
-        <Card className="overflow-hidden">
-          <CardHeader
-            icon={<Rocket className="size-4" aria-hidden="true" />}
-            title="Apps"
-            description={
-              data.apps.length === 0
-                ? 'Nothing is deployed from here yet.'
-                : `${pluralize(data.apps.length, 'app')}. Each runs under PM2 as ez-<name>.`
-            }
-          />
-          {data.apps.length === 0 ? (
-            <CardBody>
-              <EmptyState
-                icon={<Rocket className="size-5" aria-hidden="true" />}
-                title="Deploy your first app"
-                description={
-                  <>
-                    Give it a repository. A Node project needs nothing else; for any other
-                    language, add an <code className="font-mono">ez.json</code> with its install,
-                    build and start commands.
-                  </>
-                }
+      <ContentTransition
+        transitionKey="page"
+        ready={data != null || resource.error != null}
+        className="space-y-5"
+        skeleton={
+          <PageSkeleton>
+            <Skeleton className="h-20 rounded-lg" />
+            <Skeleton className="h-72 rounded-lg" />
+          </PageSkeleton>
+        }
+      >
+        {resource.error && !data ? (
+          <ErrorState error={resource.error} onRetry={resource.reload} />
+        ) : data ? (
+          <>
+            {!data.requirements.git && (
+              <InlineAlert tone="danger" title="git is not installed on this server">
+                Deployments fetch the code with git. Install it, and make sure it is on the PATH of the
+                Easy DevOps service.
+              </InlineAlert>
+            )}
+            {!data.requirements.pm2 && !pm2Unavailable && (
+              <InlineAlert
+                tone="warning"
+                title="PM2 is not installed"
                 action={
                   <Button
-                    variant="primary"
-                    icon={<Plus className="size-4" aria-hidden="true" />}
-                    onClick={openCreate}
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setInstallOpen(true)}
                   >
-                    New app
+                    Install PM2
                   </Button>
                 }
+              >
+                Deployed apps are kept running by PM2. Install it here, or with{' '}
+                <code className="font-mono">npm i -g pm2</code> yourself on the server.
+              </InlineAlert>
+            )}
+            {pm2Unavailable && (
+              <InlineAlert
+                tone="warning"
+                title="PM2 cannot be used from here"
+                action={
+                  <Button variant="ghost" size="sm" onClick={() => setPm2Unavailable(null)}>
+                    Dismiss
+                  </Button>
+                }
+              >
+                {pm2Unavailable.message && <p>{pm2Unavailable.message}</p>}
+                {pm2Unavailable.fix && <p className="mt-1">{pm2Unavailable.fix}</p>}
+              </InlineAlert>
+            )}
+
+            <HookCard data={data} onConfigure={() => setHookOpen(true)} />
+
+            <Card className="overflow-hidden">
+              <CardHeader
+                icon={<Rocket className="size-4" aria-hidden="true" />}
+                title="Apps"
+                description={
+                  data.apps.length === 0
+                    ? 'Nothing is deployed from here yet.'
+                    : `${pluralize(data.apps.length, 'app')}. Each runs under PM2 as ez-<name>.`
+                }
               />
-            </CardBody>
-          ) : (
-            <ul className="divide-y divide-line">
-              {data.apps.map((app) => (
-                <AppRow
-                  key={app.id}
-                  app={app}
-                  canDeploy={canDeploy}
-                  busy={starting === app.id}
-                  onDeploy={() => void deploy(app)}
-                  onOpen={(tab) => setDetail({ id: app.id, tab })}
-                  onEdit={() => {
-                    setEditing(app);
-                    setFormOpen(true);
-                  }}
-                  onDelete={() => setDeleting(app)}
-                />
-              ))}
-            </ul>
-          )}
-        </Card>
-      </div>
+              {data.apps.length === 0 ? (
+                <CardBody>
+                  <EmptyState
+                    icon={<Rocket className="size-5" aria-hidden="true" />}
+                    title="Deploy your first app"
+                    description={
+                      <>
+                        Give it a repository. A Node project needs nothing else; for any other
+                        language, add an <code className="font-mono">ez.json</code> with its install,
+                        build and start commands.
+                      </>
+                    }
+                    action={
+                      <Button
+                        variant="primary"
+                        icon={<Plus className="size-4" aria-hidden="true" />}
+                        onClick={openCreate}
+                      >
+                        New app
+                      </Button>
+                    }
+                  />
+                </CardBody>
+              ) : (
+                <ul className="divide-y divide-line">
+                  {data.apps.map((app) => (
+                    <AppRow
+                      key={app.id}
+                      app={app}
+                      canDeploy={canDeploy}
+                      busy={starting === app.id}
+                      onDeploy={() => void deploy(app)}
+                      onOpen={(tab) => setDetail({ id: app.id, tab })}
+                      onEdit={() => {
+                        setEditing(app);
+                        setFormOpen(true);
+                      }}
+                      onDelete={() => setDeleting(app)}
+                    />
+                  ))}
+                </ul>
+              )}
+            </Card>
+          </>
+        ) : null}
+      </ContentTransition>
 
-      <AppFormModal
-        open={formOpen}
-        app={editing}
-        meta={data}
-        onClose={() => setFormOpen(false)}
-        onRefresh={resource.reload}
-        onCreated={(app) => {
-          noteCreatedPm2(app);
-          resource.reload();
-        }}
-        onDeployNow={(id) => {
-          setFormOpen(false);
-          setDetail({ id, tab: 'activity' });
-          resource.reload();
-        }}
-        onSaved={(saved, created) => {
-          setFormOpen(false);
-          resource.reload();
-          if (created) {
-            noteCreatedPm2(saved);
-            toast.success(`${saved.id} created`, 'Press Deploy to build and start it.');
-          } else {
-            toast.success(`${saved.id} saved`, 'It applies to the next deployment.');
-          }
-        }}
-      />
+      {data && (
+        <>
+          <AppFormModal
+            open={formOpen}
+            app={editing}
+            meta={data}
+            onClose={() => setFormOpen(false)}
+            onRefresh={resource.reload}
+            onCreated={(app) => {
+              noteCreatedPm2(app);
+              resource.reload();
+            }}
+            onDeployNow={(id) => {
+              setFormOpen(false);
+              setDetail({ id, tab: 'activity' });
+              resource.reload();
+            }}
+            onSaved={(saved, created) => {
+              setFormOpen(false);
+              resource.reload();
+              if (created) {
+                noteCreatedPm2(saved);
+                toast.success(`${saved.id} created`, 'Press Deploy to build and start it.');
+              } else {
+                toast.success(`${saved.id} saved`, 'It applies to the next deployment.');
+              }
+            }}
+          />
 
-      <HookSettingsModal
-        open={hookOpen}
-        hook={data.hook}
-        domains={data.domains}
-        onClose={() => setHookOpen(false)}
-        onSaved={() => {
-          setHookOpen(false);
-          resource.reload();
-        }}
-      />
+          <HookSettingsModal
+            open={hookOpen}
+            hook={data.hook}
+            domains={data.domains}
+            onClose={() => setHookOpen(false)}
+            onSaved={() => {
+              setHookOpen(false);
+              resource.reload();
+            }}
+          />
 
-      <AppDetailModal
-        appId={detail?.id ?? null}
-        initialTab={detail?.tab}
-        hook={data.hook}
-        meta={data}
-        onClose={() => setDetail(null)}
-        onConfigureHook={() => setHookOpen(true)}
-        onChanged={resource.reload}
-        onDelete={(app) => setDeleting(app)}
-      />
+          <AppDetailModal
+            appId={detail?.id ?? null}
+            initialTab={detail?.tab}
+            hook={data.hook}
+            meta={data}
+            onClose={() => setDetail(null)}
+            onConfigureHook={() => setHookOpen(true)}
+            onChanged={resource.reload}
+            onDelete={(app) => setDeleting(app)}
+          />
 
-      <DeleteAppModal
-        app={deleting}
-        onClose={() => setDeleting(null)}
-        onDeleted={() => {
-          setDeleting(null);
-          setDetail(null);
-          resource.reload();
-        }}
-      />
+          <DeleteAppModal
+            app={deleting}
+            onClose={() => setDeleting(null)}
+            onDeleted={() => {
+              setDeleting(null);
+              setDetail(null);
+              resource.reload();
+            }}
+          />
 
-      <Pm2InstallDialog
-        open={installOpen}
-        onClose={() => setInstallOpen(false)}
-        onInstalled={() => {
-          setPm2Unavailable(null);
-          resource.reload();
-        }}
-      />
+          <Pm2InstallDialog
+            open={installOpen}
+            onClose={() => setInstallOpen(false)}
+            onInstalled={() => {
+              setPm2Unavailable(null);
+              resource.reload();
+            }}
+          />
+        </>
+      )}
     </>
   );
 }

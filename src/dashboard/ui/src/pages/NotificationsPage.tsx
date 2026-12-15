@@ -36,6 +36,7 @@ import { PageHeader } from '../components/layout/PageHeader';
 import { Card, CardBody, CardHeader } from '../components/ui/Card';
 import { Badge, StatusDot } from '../components/ui/Badge';
 import { Button, buttonClasses, IconButton } from '../components/ui/Button';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import {
   EmptyState,
   ErrorState,
@@ -222,14 +223,24 @@ export function NotificationsPage() {
         }
       />
 
-      {channelsResource.error && !channels ? (
-        <ErrorState error={channelsResource.error} onRetry={channelsResource.reload} />
-      ) : !channels ? (
-        <PageSkeleton>
-          <Skeleton className="h-40 rounded-lg" />
-          <Skeleton className="h-64 rounded-lg" />
-        </PageSkeleton>
-      ) : (
+      <ContentTransition
+        transitionKey="page"
+        ready={channels !== null || channelsResource.error !== null}
+        skeleton={
+          <PageSkeleton>
+            <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
+              <Skeleton className="h-64 rounded-lg" />
+              <div className="space-y-5">
+                <Skeleton className="h-64 rounded-lg" />
+                <Skeleton className="h-40 rounded-lg" />
+              </div>
+            </div>
+          </PageSkeleton>
+        }
+      >
+        {channelsResource.error && !channels ? (
+          <ErrorState error={channelsResource.error} onRetry={channelsResource.reload} />
+        ) : channels ? (
         <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
           <div className="space-y-5">
             <Card className="overflow-hidden">
@@ -238,7 +249,9 @@ export function NotificationsPage() {
                 description="Named Discord and Telegram destinations. Domains choose which channels receive their events."
                 actions={
                   channels.length > 0 ? (
-                    <Badge tone="neutral">{pluralize(channels.length, 'channel')}</Badge>
+                    <Badge tone="neutral" className="tabular-nums">
+                      {pluralize(channels.length, 'channel')}
+                    </Badge>
                   ) : undefined
                 }
               />
@@ -297,7 +310,7 @@ export function NotificationsPage() {
                                   <Badge
                                     tone="ok"
                                     dot
-                                    className="cursor-default"
+                                    className="cursor-default tabular-nums"
                                   >
                                     {entry.domains} {entry.domains === 1 ? 'domain' : 'domains'}
                                   </Badge>
@@ -456,7 +469,8 @@ export function NotificationsPage() {
             </Card>
           </div>
         </div>
-      )}
+        ) : null}
+      </ContentTransition>
 
       {modal && (
         <ChannelFormModal

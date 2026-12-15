@@ -86,7 +86,7 @@ export function Collapsible({
           aria-controls={contentId}
           onClick={() => onOpenChange(!open)}
           className={cn(
-            'group flex w-full items-center gap-3 text-left transition-colors duration-[var(--ez-motion-fast)] hover:bg-raised/50',
+            'group flex w-full items-center gap-3 text-left transition-colors duration-[var(--ez-motion-fast)] hover:bg-raised/50 motion-reduce:transition-none',
             headerClassName
           )}
         >

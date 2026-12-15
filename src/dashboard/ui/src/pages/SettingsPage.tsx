@@ -37,6 +37,7 @@ import { HubPanel } from '../components/settings/HubPanel';
 import { UpdatePanel } from '../components/settings/UpdatePanel';
 import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import { CopyButton } from '../components/ui/CopyButton';
 import { Button, buttonClasses } from '../components/ui/Button';
 import { FormGrid, Select, Switch, TextInput } from '../components/ui/Field';
@@ -500,305 +501,296 @@ export function SettingsPage() {
     </InlineAlert>
   );
 
-  const renderGeneral = () => {
-    if (settings.error && !settings.data) {
-      return (
+  const renderGeneral = () => (
+    <ContentTransition
+      transitionKey="general"
+      ready={Boolean(settings.data && general) || settings.error != null}
+      skeleton={
+        <PageSkeleton>
+          <Skeleton className="h-[440px] rounded-lg" />
+          <Skeleton className="h-40 rounded-lg" />
+        </PageSkeleton>
+      }
+    >
+      {settings.error && !settings.data ? (
         <ErrorState
           error={settings.error}
           title="Could not read the settings"
           onRetry={settings.reload}
         />
-      );
-    }
-    if (!settings.data || !general) {
-      return (
-        <PageSkeleton>
-          <Skeleton className="h-64 rounded-lg" />
-          <Skeleton className="h-40 rounded-lg" />
-        </PageSkeleton>
-      );
-    }
-
-    return (
-      <div className="space-y-5">
-        <Card className="overflow-hidden">
-          <div className="h-0.5 w-full bg-accent/50" aria-hidden="true" />
-          <CardHeader
-            icon={<Settings2 className="size-4" aria-hidden="true" />}
-            title="Application configuration"
-            description="Where nginx lives, which port the dashboard answers on, and the address Let’s Encrypt knows you by."
-          />
-          <CardBody className="space-y-5">
-            {restartNotice}
-            <FormGrid>
-              <TextInput
-                label="Dashboard port"
-                type="number"
-                min={1}
-                max={65535}
-                inputMode="numeric"
-                value={general.port}
-                onChange={(event) =>
-                  setGeneral({ ...general, port: event.target.value })
-                }
-                error={generalTouched ? portError : null}
-                hint="Takes effect after the dashboard restarts."
-              />
-              <TextInput
-                label="ACME email"
-                type="email"
-                value={general.acmeEmail}
-                onChange={(event) =>
-                  setGeneral({ ...general, acmeEmail: event.target.value })
-                }
-                error={generalTouched ? emailError : null}
-                hint="Used when ordering certificates. Usually not shown to anyone."
-                placeholder="admin@example.com"
-              />
-              <TextInput
-                label="Nginx directory"
-                value={general.nginxDir}
-                onChange={(event) =>
-                  setGeneral({ ...general, nginxDir: event.target.value })
-                }
-                error={generalTouched ? nginxDirError : null}
-                hint="Where nginx.conf is located."
-                className="font-mono"
-                spellCheck={false}
-              />
-              <TextInput
-                label="SSL settings directory"
-                value={general.sslDir}
-                onChange={(event) =>
-                  setGeneral({ ...general, sslDir: event.target.value })
-                }
-                error={generalTouched ? sslDirError : null}
-                hint="Default directory for certificates the dashboard manages."
-                className="font-mono"
-                spellCheck={false}
-              />
-              {deployDirSupported && (
+      ) : settings.data && general ? (
+        <div className="space-y-5">
+          <Card className="overflow-hidden">
+            <div className="h-0.5 w-full bg-accent/50" aria-hidden="true" />
+            <CardHeader
+              icon={<Settings2 className="size-4" aria-hidden="true" />}
+              title="Application configuration"
+              description="Where nginx lives, which port the dashboard answers on, and the address Let’s Encrypt knows you by."
+            />
+            <CardBody className="space-y-5">
+              {restartNotice}
+              <FormGrid>
                 <TextInput
-                  label="Deployments folder"
-                  value={general.deployDir}
+                  label="Dashboard port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  inputMode="numeric"
+                  value={general.port}
                   onChange={(event) =>
-                    setGeneral({ ...general, deployDir: event.target.value })
+                    setGeneral({ ...general, port: event.target.value })
                   }
-                  hint={
-                    <>
-                      Where <strong className="font-medium">new</strong> deployed apps are created.
-                      Apps that already exist stay where they are — move one from its “Domain &
-                      folder” tab. Leave empty for the default
-                      {settings.data.deployDirDefault ? ` (${settings.data.deployDirDefault})` : ''}.
-                    </>
+                  error={generalTouched ? portError : null}
+                  hint="Takes effect after the dashboard restarts."
+                />
+                <TextInput
+                  label="ACME email"
+                  type="email"
+                  value={general.acmeEmail}
+                  onChange={(event) =>
+                    setGeneral({ ...general, acmeEmail: event.target.value })
                   }
-                  placeholder={settings.data.deployDirDefault}
+                  error={generalTouched ? emailError : null}
+                  hint="Used when ordering certificates. Usually not shown to anyone."
+                  placeholder="admin@example.com"
+                />
+                <TextInput
+                  label="Nginx directory"
+                  value={general.nginxDir}
+                  onChange={(event) =>
+                    setGeneral({ ...general, nginxDir: event.target.value })
+                  }
+                  error={generalTouched ? nginxDirError : null}
+                  hint="Where nginx.conf is located."
                   className="font-mono"
                   spellCheck={false}
                 />
-              )}
-              {uiSupported && (
-                <Select
-                  label="Dashboard interface"
-                  value={general.ui}
+                <TextInput
+                  label="SSL settings directory"
+                  value={general.sslDir}
                   onChange={(event) =>
-                    setGeneral({ ...general, ui: event.target.value as DashboardUi })
+                    setGeneral({ ...general, sslDir: event.target.value })
                   }
-                  hint="Applies the next time the dashboard starts."
-                >
-                  <option value="new">New — this dashboard</option>
-                  <option value="classic">Classic — the older page</option>
-                </Select>
-              )}
-            </FormGrid>
-            {autoRenewSupported && (
-              <div className="space-y-4 border-t border-line pt-5">
-                <Switch
-                  checked={general.autoRenew}
-                  onChange={(checked) => setGeneral({ ...general, autoRenew: checked })}
-                  label="Renew certificates automatically"
-                  description={
-                    <>
-                      The background service renews HTTP-validated certificates before they
-                      expire, without stopping nginx. Wildcard and other DNS-validated
-                      certificates need a TXT record added by hand, so they only get a warning.
-                    </>
-                  }
+                  error={generalTouched ? sslDirError : null}
+                  hint="Default directory for certificates the dashboard manages."
+                  className="font-mono"
+                  spellCheck={false}
                 />
-                {general.autoRenew && (
-                  <FormGrid>
-                    <TextInput
-                      label="Renew this many days before expiry"
-                      type="number"
-                      min={autoRenewMin}
-                      max={autoRenewMax}
-                      inputMode="numeric"
-                      value={general.autoRenewDays}
-                      onChange={(event) =>
-                        setGeneral({ ...general, autoRenewDays: event.target.value })
-                      }
-                      error={generalTouched ? autoRenewDaysError : null}
-                      hint={
-                        general.acmeEmail.trim()
-                          ? 'A failed attempt is retried on the next check, and you are notified either way.'
-                          : 'Set an ACME email above — renewal cannot run without one.'
-                      }
-                    />
-                  </FormGrid>
+                {deployDirSupported && (
+                  <TextInput
+                    label="Deployments folder"
+                    value={general.deployDir}
+                    onChange={(event) =>
+                      setGeneral({ ...general, deployDir: event.target.value })
+                    }
+                    hint={
+                      <>
+                        Where <strong className="font-medium">new</strong> deployed apps are created.
+                        Apps that already exist stay where they are — move one from its “Domain &
+                        folder” tab. Leave empty for the default
+                        {settings.data.deployDirDefault ? ` (${settings.data.deployDirDefault})` : ''}.
+                      </>
+                    }
+                    placeholder={settings.data.deployDirDefault}
+                    className="font-mono"
+                    spellCheck={false}
+                  />
                 )}
-              </div>
-            )}
-          </CardBody>
-          <CardFooter>
-            <span className="text-2xs text-faint">
-              {generalDirty ? 'Unsaved changes' : 'All changes saved'}
-            </span>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!generalDirty}
-                onClick={() => {
-                  setGeneral(toGeneralDraft(settings.data as Settings));
-                  setGeneralTouched(false);
-                }}
-              >
-                Revert
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                loading={savingGeneral}
-                disabled={!generalDirty}
-                icon={<Save className="size-3.5" aria-hidden="true" />}
-                onClick={() => void saveGeneral()}
-              >
-                Save settings
-              </Button>
-            </div>
-          </CardFooter>
-        </Card>
-
-        <Card className="overflow-hidden">
-          <CardHeader
-            icon={<ServerCog className="size-4" aria-hidden="true" />}
-            title={
-              <span className="inline-flex flex-wrap items-center gap-2">
-                Background service
-                {serviceView && (
-                  <Badge tone={serviceView.running ? 'ok' : 'warn'} dot>
-                    {serviceStateLabel(serviceView)}
-                  </Badge>
-                )}
-                {service?.dev && <Badge tone="warn">dev data dir</Badge>}
-              </span>
-            }
-            description="Runs monitoring and notifications without this dashboard open."
-            actions={
-              <Link to="/processes" className={buttonClasses('secondary', 'sm')}>
-                Open Processes
-              </Link>
-            }
-          />
-          <CardBody>
-            {serviceError && !service ? (
-              <InlineAlert tone="warning" title="Could not read the service state">
-                {serviceError.message}{' '}
-                <button
-                  type="button"
-                  className="font-medium underline underline-offset-2"
-                  onClick={reloadService}
-                >
-                  Try again
-                </button>
-              </InlineAlert>
-            ) : !service ? (
-              <div className="flex items-center gap-2 py-4 text-sm text-muted">
-                <Spinner />
-                Checking the background service…
-              </div>
-            ) : serviceView ? (
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-                <div>
-                  <div className="text-2xs font-medium uppercase tracking-wider text-faint">
-                    Status
-                  </div>
-                  <div
-                    className={cn(
-                      'mt-0.5 text-sm font-medium',
-                      serviceView.running ? 'text-ok' : 'text-warn'
-                    )}
+                {uiSupported && (
+                  <Select
+                    label="Dashboard interface"
+                    value={general.ui}
+                    onChange={(event) =>
+                      setGeneral({ ...general, ui: event.target.value as DashboardUi })
+                    }
+                    hint="Applies the next time the dashboard starts."
                   >
-                    {serviceStateLabel(serviceView)}
-                  </div>
-                  {serviceView.stoppedByUser && serviceView.stoppedAtLabel && (
-                    <div className="mt-0.5 text-2xs text-faint">
-                      Stopped {serviceView.stoppedAtLabel}
-                    </div>
+                    <option value="new">New — this dashboard</option>
+                    <option value="classic">Classic — the older page</option>
+                  </Select>
+                )}
+              </FormGrid>
+              {autoRenewSupported && (
+                <div className="space-y-4 border-t border-line pt-5">
+                  <Switch
+                    checked={general.autoRenew}
+                    onChange={(checked) => setGeneral({ ...general, autoRenew: checked })}
+                    label="Renew certificates automatically"
+                    description={
+                      <>
+                        The background service renews HTTP-validated certificates before they
+                        expire, without stopping nginx. Wildcard and other DNS-validated
+                        certificates need a TXT record added by hand, so they only get a warning.
+                      </>
+                    }
+                  />
+                  {general.autoRenew && (
+                    <FormGrid>
+                      <TextInput
+                        label="Renew this many days before expiry"
+                        type="number"
+                        min={autoRenewMin}
+                        max={autoRenewMax}
+                        inputMode="numeric"
+                        value={general.autoRenewDays}
+                        onChange={(event) =>
+                          setGeneral({ ...general, autoRenewDays: event.target.value })
+                        }
+                        error={generalTouched ? autoRenewDaysError : null}
+                        hint={
+                          general.acmeEmail.trim()
+                            ? 'A failed attempt is retried on the next check, and you are notified either way.'
+                            : 'Set an ACME email above — renewal cannot run without one.'
+                        }
+                      />
+                    </FormGrid>
                   )}
                 </div>
-                <div>
-                  <div className="text-2xs font-medium uppercase tracking-wider text-faint">
-                    Mode
-                  </div>
-                  <div className="mt-0.5 text-sm font-medium text-ink" title={serviceView.mechanismDetail}>
-                    {serviceView.mechanismLabel}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-2xs font-medium uppercase tracking-wider text-faint">
-                    Starts
-                  </div>
-                  <div className="mt-0.5 text-sm font-medium text-ink">{serviceView.startsAtLabel}</div>
-                </div>
-                <div>
-                  <div className="text-2xs font-medium uppercase tracking-wider text-faint">
-                    PM2 (your apps)
-                  </div>
-                  <div className="mt-0.5 text-sm font-medium text-ink">
-                    {service.pm2.installed === null
-                      ? 'Checking…'
-                      : service.pm2.installed
-                        ? service.pm2.version ?? 'Installed'
-                        : 'Not installed'}
-                  </div>
-                  {service.probes?.pending ? (
-                    <div className="mt-0.5 text-2xs text-faint">Measuring…</div>
-                  ) : service.probes?.refreshing ? (
-                    <div className="mt-0.5 text-2xs text-faint">Refreshing…</div>
-                  ) : null}
-                </div>
+              )}
+            </CardBody>
+            <CardFooter>
+              <span className="text-2xs text-faint">
+                {generalDirty ? 'Unsaved changes' : 'All changes saved'}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={!generalDirty}
+                  onClick={() => {
+                    setGeneral(toGeneralDraft(settings.data as Settings));
+                    setGeneralTouched(false);
+                  }}
+                >
+                  Revert
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={savingGeneral}
+                  disabled={!generalDirty}
+                  icon={<Save className="size-3.5" aria-hidden="true" />}
+                  onClick={() => void saveGeneral()}
+                >
+                  Save settings
+                </Button>
               </div>
-            ) : null}
-          </CardBody>
-        </Card>
-      </div>
-    );
-  };
+            </CardFooter>
+          </Card>
+
+          <Card className="overflow-hidden">
+            <CardHeader
+              icon={<ServerCog className="size-4" aria-hidden="true" />}
+              title={
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  Background service
+                  {serviceView && (
+                    <Badge tone={serviceView.running ? 'ok' : 'warn'} dot>
+                      {serviceStateLabel(serviceView)}
+                    </Badge>
+                  )}
+                  {service?.dev && <Badge tone="warn">dev data dir</Badge>}
+                </span>
+              }
+              description="Runs monitoring and notifications without this dashboard open."
+              actions={
+                <Link to="/processes" className={buttonClasses('secondary', 'sm')}>
+                  Open Processes
+                </Link>
+              }
+            />
+            <CardBody>
+              <ContentTransition
+                transitionKey="service"
+                ready={service != null || serviceError != null}
+                skeleton={
+                  <PageSkeleton>
+                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                      <Skeleton className="h-10 rounded-md" />
+                      <Skeleton className="h-10 rounded-md" />
+                      <Skeleton className="h-10 rounded-md" />
+                      <Skeleton className="h-10 rounded-md" />
+                    </div>
+                  </PageSkeleton>
+                }
+              >
+                {serviceError && !service ? (
+                  <InlineAlert tone="warning" title="Could not read the service state">
+                    {serviceError.message}{' '}
+                    <button
+                      type="button"
+                      className="font-medium underline underline-offset-2"
+                      onClick={reloadService}
+                    >
+                      Try again
+                    </button>
+                  </InlineAlert>
+                ) : service && serviceView ? (
+                  <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                    <div>
+                      <div className="text-2xs font-medium uppercase tracking-wider text-faint">
+                        Status
+                      </div>
+                      <div
+                        className={cn(
+                          'mt-0.5 text-sm font-medium',
+                          serviceView.running ? 'text-ok' : 'text-warn'
+                        )}
+                      >
+                        {serviceStateLabel(serviceView)}
+                      </div>
+                      {serviceView.stoppedByUser && serviceView.stoppedAtLabel && (
+                        <div className="mt-0.5 text-2xs text-faint">
+                          Stopped {serviceView.stoppedAtLabel}
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-2xs font-medium uppercase tracking-wider text-faint">
+                        Mode
+                      </div>
+                      <div className="mt-0.5 text-sm font-medium text-ink" title={serviceView.mechanismDetail}>
+                        {serviceView.mechanismLabel}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-2xs font-medium uppercase tracking-wider text-faint">
+                        Starts
+                      </div>
+                      <div className="mt-0.5 text-sm font-medium text-ink">{serviceView.startsAtLabel}</div>
+                    </div>
+                    <div>
+                      <div className="text-2xs font-medium uppercase tracking-wider text-faint">
+                        PM2 (your apps)
+                      </div>
+                      <div className="mt-0.5 text-sm font-medium text-ink">
+                        {service.pm2.installed === null
+                          ? 'Checking…'
+                          : service.pm2.installed
+                            ? service.pm2.version ?? 'Installed'
+                            : 'Not installed'}
+                      </div>
+                      {service.probes?.pending ? (
+                        <div className="mt-0.5 text-2xs text-faint">Measuring…</div>
+                      ) : service.probes?.refreshing ? (
+                        <div className="mt-0.5 text-2xs text-faint">Refreshing…</div>
+                      ) : null}
+                    </div>
+                  </div>
+                ) : null}
+              </ContentTransition>
+            </CardBody>
+          </Card>
+        </div>
+      ) : null}
+    </ContentTransition>
+  );
 
   const renderAccess = () => {
-    if (settings.error && !settings.data) {
-      return (
-        <ErrorState
-          error={settings.error}
-          title="Could not read the settings"
-          onRetry={settings.reload}
-        />
-      );
-    }
-    if (!settings.data || !access) {
-      return (
-        <PageSkeleton>
-          <Skeleton className="h-72 rounded-lg" />
-          <Skeleton className="h-40 rounded-lg" />
-        </PageSkeleton>
-      );
-    }
-
     // The server decides whether this request is a direct local request.
     // A loopback draft alone does not make a proxied browser local.
-    const canUseNoPassword = settings.data.canUseNoPassword;
-    const livePasswordProblem = access.password
+    const canUseNoPassword = settings.data?.canUseNoPassword ?? false;
+    const livePasswordProblem = access?.password
       ? validatePassword(access.password, minPasswordLength) ??
         (access.confirm && access.password !== access.confirm
           ? 'The two passwords do not match.'
@@ -807,243 +799,262 @@ export function SettingsPage() {
     const shownPasswordError = passwordError ?? (accessTouched ? livePasswordProblem : null);
 
     return (
-      <div className="space-y-5">
-        <Card className="overflow-hidden">
-          <div className="h-0.5 w-full bg-accent/50" aria-hidden="true" />
-          <CardHeader
-            icon={<KeyRound className="size-4" aria-hidden="true" />}
-            title="Access and authentication"
-            description="Who can reach the dashboard, and how they prove who they are."
+      <ContentTransition
+        transitionKey="access"
+        ready={Boolean(settings.data && access) || settings.error != null}
+        skeleton={
+          <PageSkeleton>
+            <Skeleton className="h-72 rounded-lg" />
+            <Skeleton className="h-40 rounded-lg" />
+          </PageSkeleton>
+        }
+      >
+        {settings.error && !settings.data ? (
+          <ErrorState
+            error={settings.error}
+            title="Could not read the settings"
+            onRetry={settings.reload}
           />
-          <CardBody className="space-y-5">
-            {restartNotice}
-            {accessError && (
-              <InlineAlert tone="danger" title="Could not save access settings">
-                {accessError}
-              </InlineAlert>
-            )}
-
-            <FormGrid>
-              <Select
-                label="Listen on"
-                value={access.bind}
-                onChange={(event) => {
-                  const bind = event.target.value;
-                  setAccess({
-                    ...access,
-                    bind,
-                  });
-                }}
-                hint={
-                  access.auth === 'none'
-                    ? 'Locked to this machine while there is no password.'
-                    : 'Remote access goes through an HTTPS proxy or secure tunnel on this machine.'
-                }
-              >
-                {BIND_CHOICES.map((choice) => (
-                  <option
-                    key={choice.value}
-                    value={choice.value}
-                  >
-                    {choice.label}
-                  </option>
-                ))}
-                {!BIND_CHOICES.some((choice) => choice.value === access.bind) && (
-                  <option value={access.bind}>{bindLabel(access.bind)}</option>
+        ) : settings.data && access ? (
+          <div className="space-y-5">
+            <Card className="overflow-hidden">
+              <div className="h-0.5 w-full bg-accent/50" aria-hidden="true" />
+              <CardHeader
+                icon={<KeyRound className="size-4" aria-hidden="true" />}
+                title="Access and authentication"
+                description="Who can reach the dashboard, and how they prove who they are."
+              />
+              <CardBody className="space-y-5">
+                {restartNotice}
+                {accessError && (
+                  <InlineAlert tone="danger" title="Could not save access settings">
+                    {accessError}
+                  </InlineAlert>
                 )}
-              </Select>
 
-              <Select
-                label="Authentication"
-                value={access.auth}
-                onChange={(event) => {
-                  const mode = event.target.value as AuthMode;
-                  setAccess({
-                    ...access,
-                    auth: mode,
-                    bind: mode === 'none' ? '127.0.0.1' : access.bind,
-                  });
-                  setPasswordError(null);
-                }}
-                hint={
-                  access.auth === 'none'
-                    ? 'No login — reachable from this machine only.'
-                    : !settings.data.hasPassword && !access.password
-                      ? 'No password set yet — set one below.'
-                      : 'A password is required to sign in.'
-                }
-              >
-                <option value="password">Password required</option>
-                <option value="none" disabled={!canUseNoPassword}>
-                  No password (this machine only)
-                </option>
-              </Select>
-            </FormGrid>
+                <FormGrid>
+                  <Select
+                    label="Listen on"
+                    value={access.bind}
+                    onChange={(event) => {
+                      const bind = event.target.value;
+                      setAccess({
+                        ...access,
+                        bind,
+                      });
+                    }}
+                    hint={
+                      access.auth === 'none'
+                        ? 'Locked to this machine while there is no password.'
+                        : 'Remote access goes through an HTTPS proxy or secure tunnel on this machine.'
+                    }
+                  >
+                    {BIND_CHOICES.map((choice) => (
+                      <option
+                        key={choice.value}
+                        value={choice.value}
+                      >
+                        {choice.label}
+                      </option>
+                    ))}
+                    {!BIND_CHOICES.some((choice) => choice.value === access.bind) && (
+                      <option value={access.bind}>{bindLabel(access.bind)}</option>
+                    )}
+                  </Select>
 
-            {access.auth === 'none' && (
-              <InlineAlert tone="warning" title="No login">
-                Anyone who can reach this machine can open the dashboard. Listening is fixed to
-                127.0.0.1 so that is only this machine, not the network.
-              </InlineAlert>
-            )}
+                  <Select
+                    label="Authentication"
+                    value={access.auth}
+                    onChange={(event) => {
+                      const mode = event.target.value as AuthMode;
+                      setAccess({
+                        ...access,
+                        auth: mode,
+                        bind: mode === 'none' ? '127.0.0.1' : access.bind,
+                      });
+                      setPasswordError(null);
+                    }}
+                    hint={
+                      access.auth === 'none'
+                        ? 'No login — reachable from this machine only.'
+                        : !settings.data.hasPassword && !access.password
+                          ? 'No password set yet — set one below.'
+                          : 'A password is required to sign in.'
+                    }
+                  >
+                    <option value="password">Password required</option>
+                    <option value="none" disabled={!canUseNoPassword}>
+                      No password (this machine only)
+                    </option>
+                  </Select>
+                </FormGrid>
 
-            <div className="max-w-md space-y-4 border-t border-line pt-4">
-              <TextInput
-                label="New password"
-                type="password"
-                autoComplete="new-password"
-                value={access.password}
-                onChange={(event) => {
-                  setAccess({ ...access, password: event.target.value });
-                  setPasswordError(null);
-                }}
-                error={shownPasswordError}
-                hint={`Leave blank to keep the current password. At least ${minPasswordLength} characters.`}
-              />
-              <TextInput
-                label="Confirm new password"
-                type="password"
-                autoComplete="new-password"
-                value={access.confirm}
-                onChange={(event) => {
-                  setAccess({ ...access, confirm: event.target.value });
-                  setPasswordError(null);
-                }}
-              />
-            </div>
-          </CardBody>
-          <CardFooter>
-            <span className="text-2xs text-faint">
-              {accessDirty ? 'Unsaved changes' : 'All changes saved'}
-            </span>
-            <div className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!accessDirty}
-                onClick={() => {
-                  setAccess(toAccessDraft(settings.data as Settings));
-                  setAccessTouched(false);
-                  setAccessError(null);
-                  setPasswordError(null);
-                }}
-              >
-                Revert
-              </Button>
-              <Button
-                variant="primary"
-                size="sm"
-                loading={savingAccess}
-                disabled={!accessDirty}
-                icon={<Save className="size-3.5" aria-hidden="true" />}
-                onClick={() => void saveAccess()}
-              >
-                Save access
-              </Button>
-            </div>
-          </CardFooter>
-        </Card>
+                {access.auth === 'none' && (
+                  <InlineAlert tone="warning" title="No login">
+                    Anyone who can reach this machine can open the dashboard. Listening is fixed to
+                    127.0.0.1 so that is only this machine, not the network.
+                  </InlineAlert>
+                )}
 
-        {settings.data.platform !== 'win32' && (
-          <Card className="overflow-hidden">
-            <div
-              className={cn(
-                'h-0.5 w-full',
-                permissions.data?.configured ? 'bg-ok/60' : 'bg-warn/60'
-              )}
-              aria-hidden="true"
-            />
-            <CardHeader
-              icon={<ShieldCheck className="size-4" aria-hidden="true" />}
-              title="Linux permissions"
-              description="Passwordless sudo for nginx and systemctl."
-              actions={
-                permissions.data ? (
-                  <Badge tone={permissions.data.configured ? 'ok' : 'warn'} dot>
-                    {permissions.data.configured ? 'Configured' : 'Required'}
-                  </Badge>
-                ) : undefined
-              }
-            />
-            <CardBody>
-              {permissions.error && !permissions.data ? (
-                <ErrorState
-                  error={permissions.error}
-                  title="Could not read the permission state"
-                  onRetry={permissions.reload}
-                  className="border-0"
-                />
-              ) : !permissions.data ? (
-                <div className="flex items-center gap-2 py-4 text-sm text-muted">
-                  <Spinner />
-                  Checking sudoers…
+                <div className="max-w-md space-y-4 border-t border-line pt-4">
+                  <TextInput
+                    label="New password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={access.password}
+                    onChange={(event) => {
+                      setAccess({ ...access, password: event.target.value });
+                      setPasswordError(null);
+                    }}
+                    error={shownPasswordError}
+                    hint={`Leave blank to keep the current password. At least ${minPasswordLength} characters.`}
+                  />
+                  <TextInput
+                    label="Confirm new password"
+                    type="password"
+                    autoComplete="new-password"
+                    value={access.confirm}
+                    onChange={(event) => {
+                      setAccess({ ...access, confirm: event.target.value });
+                      setPasswordError(null);
+                    }}
+                  />
                 </div>
-              ) : permissions.data.configured ? (
-                <p className="text-sm text-muted">
-                  Passwordless sudo is configured. The dashboard can reload nginx and call
-                  systemctl without stopping to ask for a password.
-                </p>
-              ) : (
-                <div className="max-w-2xl space-y-4">
-                  <p className="text-sm text-muted">
-                    The dashboard needs passwordless sudo to control nginx and systemctl. Generate
-                    the exact commands below, then run them once in a terminal on this server —
-                    sudo asks for your password there, never in this browser.
-                  </p>
-                  {permissionError && (
-                    <InlineAlert tone="danger" title="Setup commands were not prepared">
-                      {permissionError}
-                    </InlineAlert>
+              </CardBody>
+              <CardFooter>
+                <span className="text-2xs text-faint">
+                  {accessDirty ? 'Unsaved changes' : 'All changes saved'}
+                </span>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={!accessDirty}
+                    onClick={() => {
+                      setAccess(toAccessDraft(settings.data as Settings));
+                      setAccessTouched(false);
+                      setAccessError(null);
+                      setPasswordError(null);
+                    }}
+                  >
+                    Revert
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    loading={savingAccess}
+                    disabled={!accessDirty}
+                    icon={<Save className="size-3.5" aria-hidden="true" />}
+                    onClick={() => void saveAccess()}
+                  >
+                    Save access
+                  </Button>
+                </div>
+              </CardFooter>
+            </Card>
+
+            {settings.data.platform !== 'win32' && (
+              <Card className="overflow-hidden">
+                <div
+                  className={cn(
+                    'h-0.5 w-full',
+                    permissions.data?.configured ? 'bg-ok/60' : 'bg-warn/60'
                   )}
-                  {setupResult && setupResult.commands.length > 0 && (
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-3">
-                        <p className="text-xs font-medium text-ink">Run these in a terminal</p>
-                        <CopyButton
-                          value={setupResult.commands.join('\n')}
-                          label="Copy commands"
-                          withText
-                        />
+                  aria-hidden="true"
+                />
+                <CardHeader
+                  icon={<ShieldCheck className="size-4" aria-hidden="true" />}
+                  title="Linux permissions"
+                  description="Passwordless sudo for nginx and systemctl."
+                  actions={
+                    permissions.data ? (
+                      <Badge tone={permissions.data.configured ? 'ok' : 'warn'} dot>
+                        {permissions.data.configured ? 'Configured' : 'Required'}
+                      </Badge>
+                    ) : undefined
+                  }
+                />
+                <CardBody>
+                  {permissions.error && !permissions.data ? (
+                    <ErrorState
+                      error={permissions.error}
+                      title="Could not read the permission state"
+                      onRetry={permissions.reload}
+                      className="border-0"
+                    />
+                  ) : !permissions.data ? (
+                    <div className="flex items-center gap-2 py-4 text-sm text-muted">
+                      <Spinner />
+                      Checking sudoers…
+                    </div>
+                  ) : permissions.data.configured ? (
+                    <p className="text-sm text-muted">
+                      Passwordless sudo is configured. The dashboard can reload nginx and call
+                      systemctl without stopping to ask for a password.
+                    </p>
+                  ) : (
+                    <div className="max-w-2xl space-y-4">
+                      <p className="text-sm text-muted">
+                        The dashboard needs passwordless sudo to control nginx and systemctl. Generate
+                        the exact commands below, then run them once in a terminal on this server —
+                        sudo asks for your password there, never in this browser.
+                      </p>
+                      {permissionError && (
+                        <InlineAlert tone="danger" title="Setup commands were not prepared">
+                          {permissionError}
+                        </InlineAlert>
+                      )}
+                      {setupResult && setupResult.commands.length > 0 && (
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-3">
+                            <p className="text-xs font-medium text-ink">Run these in a terminal</p>
+                            <CopyButton
+                              value={setupResult.commands.join('\n')}
+                              label="Copy commands"
+                              withText
+                            />
+                          </div>
+                          <pre className="overflow-auto rounded-md border border-line bg-canvas p-3.5 font-mono text-2xs leading-relaxed text-ink">
+                            {setupResult.commands.join('\n')}
+                          </pre>
+                        </div>
+                      )}
+                      {setupResult && setupResult.refusedDirs.length > 0 && (
+                        <InlineAlert tone="warning" title="These folders need root by hand">
+                          <ul className="mt-1.5 space-y-1">
+                            {setupResult.refusedDirs.map(({ dir, reason }) => (
+                              <li key={dir}>
+                                <code className="font-mono text-2xs">{dir}</code> — {reason}
+                              </li>
+                            ))}
+                          </ul>
+                        </InlineAlert>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          variant="primary"
+                          loading={settingUpPermissions}
+                          onClick={() => void setupPermissions()}
+                        >
+                          Generate setup commands
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          icon={<RefreshCw className="size-4" aria-hidden="true" />}
+                          loading={permissions.loading}
+                          onClick={checkPermissions}
+                        >
+                          Check again
+                        </Button>
                       </div>
-                      <pre className="overflow-auto rounded-md border border-line bg-canvas p-3.5 font-mono text-2xs leading-relaxed text-ink">
-                        {setupResult.commands.join('\n')}
-                      </pre>
                     </div>
                   )}
-                  {setupResult && setupResult.refusedDirs.length > 0 && (
-                    <InlineAlert tone="warning" title="These folders need root by hand">
-                      <ul className="mt-1.5 space-y-1">
-                        {setupResult.refusedDirs.map(({ dir, reason }) => (
-                          <li key={dir}>
-                            <code className="font-mono text-2xs">{dir}</code> — {reason}
-                          </li>
-                        ))}
-                      </ul>
-                    </InlineAlert>
-                  )}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      variant="primary"
-                      loading={settingUpPermissions}
-                      onClick={() => void setupPermissions()}
-                    >
-                      Generate setup commands
-                    </Button>
-                    <Button
-                      variant="secondary"
-                      icon={<RefreshCw className="size-4" aria-hidden="true" />}
-                      loading={permissions.loading}
-                      onClick={checkPermissions}
-                    >
-                      Check again
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </CardBody>
-          </Card>
-        )}
-      </div>
+                </CardBody>
+              </Card>
+            )}
+          </div>
+        ) : null}
+      </ContentTransition>
     );
   };
 

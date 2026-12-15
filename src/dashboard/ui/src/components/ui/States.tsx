@@ -24,7 +24,7 @@ export function Skeleton({ className }: { className?: string }) {
 
 export function PageSkeleton({ children }: { children: ReactNode }) {
   return (
-    <div className="page-enter space-y-5" aria-busy="true" aria-label="Loading">
+    <div className="space-y-5" aria-busy="true" aria-label="Loading">
       {children}
     </div>
   );

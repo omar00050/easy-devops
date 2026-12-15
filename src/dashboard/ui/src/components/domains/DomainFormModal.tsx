@@ -40,6 +40,7 @@ import { useConfirm, useResource } from '../../hooks/useResource';
 import { Modal } from '../ui/Modal';
 import { Collapsible } from '../ui/Collapsible';
 import { Button } from '../ui/Button';
+import { ContentTransition } from '../ui/ContentTransition';
 import { CopyButton } from '../ui/CopyButton';
 import {
   FieldHint,
@@ -553,6 +554,12 @@ export function DomainFormModal({
   const toast = useToast();
   const confirm = useConfirm();
   const formId = useId();
+  /**
+   * What this form is about: the domain being edited, or `create`. The parent
+   * keys the modal with the same value, so a form opened for another domain
+   * starts from that domain's data, never the previous one's.
+   */
+  const formKey = editing ? editing.name : 'create';
 
   const [form, setForm] = useState<DomainInput>(() =>
     editing ? formFromDomain(editing) : defaults()
@@ -1431,75 +1438,83 @@ export function DomainFormModal({
             open={sections.notifications ?? false}
             onToggle={() => setSections((c) => ({ ...c, notifications: !c.notifications }))}
           >
-            {channels.loading && !channels.data ? (
-              <div className="space-y-2">
-                <Skeleton className="h-14 rounded-md" />
-                <Skeleton className="h-14 rounded-md" />
-                <Skeleton className="h-14 rounded-md" />
-              </div>
-            ) : channels.error && !channels.data ? (
-              <InlineAlert
-                tone="warning"
-                title="Could not load notification channels"
-                action={
-                  <Button variant="ghost" size="sm" onClick={channels.reload}>
-                    Retry
-                  </Button>
-                }
-              >
-                {channels.error.message}
-              </InlineAlert>
-            ) : (channels.data ?? []).length === 0 ? (
-              <ChannelPicker
-                channels={[]}
-                value={[]}
-                onChange={() => undefined}
-                label="Channels"
-                emptyHref="/notifications"
-                disabled={busy}
-              />
-            ) : (
-              <EventToggles
-                label="Events"
-                disabled={busy}
-                items={NOTIFICATION_EVENTS.map((event) => ({
-                  ...event,
-                  enabled: form.notifications[event.id].enabled,
-                }))}
-                onChange={(id, enabled) => setNotification(id, { enabled })}
-                onToggleAll={(enabled) => {
-                  for (const event of NOTIFICATION_EVENTS) {
-                    setNotification(event.id, { enabled });
+            <ContentTransition
+              transitionKey={formKey}
+              ready={channels.data != null || channels.error != null}
+              skeleton={
+                <div className="space-y-2">
+                  <Skeleton className="h-14 rounded-md" />
+                  <Skeleton className="h-14 rounded-md" />
+                  <Skeleton className="h-14 rounded-md" />
+                </div>
+              }
+            >
+              {channels.data != null ? (
+                channels.data.length === 0 ? (
+                  <ChannelPicker
+                    channels={[]}
+                    value={[]}
+                    onChange={() => undefined}
+                    label="Channels"
+                    emptyHref="/notifications"
+                    disabled={busy}
+                  />
+                ) : (
+                  <EventToggles
+                    label="Events"
+                    disabled={busy}
+                    items={NOTIFICATION_EVENTS.map((event) => ({
+                      ...event,
+                      enabled: form.notifications[event.id].enabled,
+                    }))}
+                    onChange={(id, enabled) => setNotification(id, { enabled })}
+                    onToggleAll={(enabled) => {
+                      for (const event of NOTIFICATION_EVENTS) {
+                        setNotification(event.id, { enabled });
+                      }
+                    }}
+                  >
+                    {(event) => {
+                      const routing = form.notifications[event.id];
+                      return (
+                        <>
+                          <div className="mt-3 border-t border-line pt-3">
+                            <ChannelPicker
+                              channels={channels.data ?? []}
+                              value={routing.channelIds}
+                              onChange={(channelIds) =>
+                                setNotification(event.id, { channelIds })
+                              }
+                              label={`${event.label} channels`}
+                              emptyHref="/notifications"
+                              compact
+                              disabled={busy}
+                            />
+                          </div>
+                          {routing.channelIds.length === 0 && (
+                            <p className="mt-2 text-2xs text-faint">
+                              No channels selected — the event is recorded but not delivered.
+                            </p>
+                          )}
+                        </>
+                      );
+                    }}
+                  </EventToggles>
+                )
+              ) : channels.error ? (
+                <InlineAlert
+                  tone="warning"
+                  title="Could not load notification channels"
+                  action={
+                    <Button variant="ghost" size="sm" onClick={channels.reload}>
+                      Retry
+                    </Button>
                   }
-                }}
-              >
-                {(event) => {
-                  const routing = form.notifications[event.id];
-                  return (
-                    <>
-                      <div className="mt-3 border-t border-line pt-3">
-                        <ChannelPicker
-                          channels={channels.data ?? []}
-                          value={routing.channelIds}
-                          onChange={(channelIds) =>
-                            setNotification(event.id, { channelIds })
-                          }
-                          label={`${event.label} channels`}
-                          emptyHref="/notifications"
-                          compact
-                          disabled={busy}
-                        />
-                      </div>
-                      {routing.channelIds.length === 0 && (
-                        <p className="mt-2 text-2xs text-faint">
-                          No channels selected — the event is recorded but not delivered.
-                        </p>
-                      )}
-                    </>
-                  );
-                }}
-              </EventToggles>
-            )}
+                >
+                  {channels.error.message}
+                </InlineAlert>
+              ) : null}
+            </ContentTransition>
           </FormSection>
         )}
       </form>

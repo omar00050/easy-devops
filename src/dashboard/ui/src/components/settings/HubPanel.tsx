@@ -18,6 +18,7 @@ import { useRealtime } from '../../app/RealtimeProvider';
 import { Card, CardBody, CardHeader } from '../ui/Card';
 import { Badge, StatusDot, type Tone } from '../ui/Badge';
 import { Button } from '../ui/Button';
+import { ContentTransition } from '../ui/ContentTransition';
 import { TextArea } from '../ui/Field';
 import {
   ErrorState,
@@ -287,15 +288,7 @@ export function HubPanel() {
         </CardBody>
       );
     }
-    if (!hub.data) {
-      return (
-        <CardBody className="space-y-3">
-          <Skeleton className="h-5 w-48" />
-          <Skeleton className="h-24 rounded-md" />
-          <Skeleton className="h-40 rounded-md" />
-        </CardBody>
-      );
-    }
+    if (!hub.data) return null;
 
     const data = hub.data;
     const label = STATUS_LABEL[data.status] ?? 'Unknown state';
@@ -530,7 +523,19 @@ export function HubPanel() {
           </Button>
         }
       />
-      {content}
+      <ContentTransition
+        transitionKey="hub"
+        ready={hub.data != null || hub.error != null}
+        skeleton={
+          <CardBody className="space-y-3">
+            <Skeleton className="h-5 w-48" />
+            <Skeleton className="h-24 rounded-md" />
+            <Skeleton className="h-40 rounded-md" />
+          </CardBody>
+        }
+      >
+        {content}
+      </ContentTransition>
       {hub.loading && hub.data && (
         <div className="flex items-center gap-2 border-t border-line px-4 py-2 text-2xs text-faint sm:px-5">
           <Spinner />

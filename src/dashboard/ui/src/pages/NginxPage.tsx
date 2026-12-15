@@ -23,6 +23,7 @@ import { PageHeader } from '../components/layout/PageHeader';
 import { Card, CardBody } from '../components/ui/Card';
 import { Badge, StatusDot } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import { CopyButton } from '../components/ui/CopyButton';
 import { Select } from '../components/ui/Field';
 import {
@@ -88,6 +89,7 @@ export function NginxPage() {
   } | null>(null);
 
   const [selected, setSelected] = useState<string | null>(null);
+  const [loadedFile, setLoadedFile] = useState<string | null>(null);
   const [content, setContent] = useState('');
   const [original, setOriginal] = useState('');
   const [loadingFile, setLoadingFile] = useState(false);
@@ -161,6 +163,8 @@ export function NginxPage() {
       setContent('');
       setOriginal('');
     } finally {
+      // The result (text or error) belongs to this filename from now on.
+      setLoadedFile(filename);
       setLoadingFile(false);
     }
   }
@@ -241,7 +245,13 @@ export function NginxPage() {
   }, [content]);
 
   const running = Boolean(status?.running);
-  const initialLoading = !status && (statusResource.loading || Boolean(statusResource.error));
+  const statusReady = status !== null || statusResource.error !== null;
+  // A file is ready only once its own text arrived; while switching, the
+  // previous file is dimmed and never presented as the new one.
+  const configListSettled =
+    configsResource.data !== null || configsResource.error !== null;
+  const configReady =
+    configListSettled && (selected === null || loadedFile === selected);
   const logsValue = logs.lines.join('\n');
 
   return (
@@ -265,14 +275,20 @@ export function NginxPage() {
         }
       />
 
-      {statusResource.error && !status ? (
-        <ErrorState error={statusResource.error} onRetry={statusResource.reload} />
-      ) : initialLoading ? (
-        <PageSkeleton>
-          <Skeleton className="h-24 rounded-lg" />
-          <Skeleton className="h-[380px] rounded-lg" />
-        </PageSkeleton>
-      ) : (
+      <ContentTransition
+        transitionKey="page"
+        ready={statusReady}
+        skeleton={
+          <PageSkeleton>
+            <Skeleton className="h-24 rounded-lg" />
+            <Skeleton className="h-[500px] rounded-lg" />
+            <Skeleton className="h-[570px] rounded-lg" />
+          </PageSkeleton>
+        }
+      >
+        {statusResource.error && !status ? (
+          <ErrorState error={statusResource.error} onRetry={statusResource.reload} />
+        ) : status ? (
         <div className="space-y-5">
           {statusResource.error && status && (
             <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
@@ -308,7 +324,7 @@ export function NginxPage() {
                       {running ? 'nginx is running' : 'nginx is stopped'}
                     </h2>
                     {status?.pid !== null && status?.pid !== undefined && running && (
-                      <Badge tone="neutral">pid {status.pid}</Badge>
+                      <Badge tone="neutral" className="tabular-nums">pid {status.pid}</Badge>
                     )}
                   </div>
                   <p className="mt-0.5 font-mono text-xs text-muted">
@@ -443,23 +459,22 @@ export function NginxPage() {
               </div>
             </div>
 
+            <ContentTransition
+              transitionKey={selected ?? 'none'}
+              ready={configReady}
+              skeleton={
+                <div className="p-4 sm:p-5">
+                  <Skeleton className="h-[480px]" />
+                </div>
+              }
+            >
             {configsResource.error && !configsResource.data ? (
               <div className="p-4 sm:p-5">
                 <ErrorState error={configsResource.error} onRetry={configsResource.reload} />
               </div>
-            ) : !configsResource.data ? (
-              <div className="space-y-2 p-4 sm:p-5">
-                <Skeleton className="h-5 w-48" />
-                <Skeleton className="h-[300px]" />
-              </div>
-            ) : configsResource.data.length === 0 ? (
+            ) : !configsResource.data ? null : configsResource.data.length === 0 ? (
               <div className="px-4 py-14 text-center text-sm text-muted sm:px-5">
                 No configuration files were found.
-              </div>
-            ) : loadingFile ? (
-              <div className="flex h-[360px] items-center justify-center gap-2 text-sm text-muted">
-                <RefreshCw className="spin size-4" aria-hidden="true" />
-                Loading configuration…
               </div>
             ) : configError ? (
               <div className="p-4 sm:p-5">
@@ -506,6 +521,7 @@ export function NginxPage() {
                 />
               </div>
             )}
+            </ContentTransition>
 
             {configResult && (
               <div
@@ -557,7 +573,7 @@ export function NginxPage() {
                   {logs.paused ? 'Paused' : logs.connected ? 'Live' : 'Connecting…'}
                 </span>
                 {logs.paused && logs.missed > 0 && (
-                  <Badge tone="warn">{logs.missed} new</Badge>
+                  <Badge tone="warn" className="tabular-nums">{logs.missed} new</Badge>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -626,7 +642,8 @@ export function NginxPage() {
             )}
           </Card>
         </div>
-      )}
+        ) : null}
+      </ContentTransition>
     </>
   );
 }

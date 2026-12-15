@@ -30,8 +30,9 @@ import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { Select, TextInput } from '../ui/Field';
 import { CopyButton } from '../ui/CopyButton';
+import { ContentTransition } from '../ui/ContentTransition';
 import { Modal } from '../ui/Modal';
-import { EmptyState, ErrorState, InlineAlert, Skeleton, Spinner } from '../ui/States';
+import { EmptyState, ErrorState, InlineAlert, PageSkeleton, Skeleton } from '../ui/States';
 import { Tabs, TabPanel } from '../ui/Tabs';
 import { useToast } from '../ui/Toast';
 import { DomainFolderTab, EzJsonTab } from './AppSetupTabs';
@@ -137,52 +138,64 @@ function RunLog({ appId, run }: { appId: string; run: DeployRun }) {
   const current = detail.data ?? run;
 
   return (
-    <div className="space-y-2.5">
-      {running && (
-        <p className="text-sm font-medium text-ink" aria-live="polite">
-          {runStageLabel(current)}…
-        </p>
-      )}
-      <RunSteps run={current} />
-      {current.error && (
-        <InlineAlert
-          tone={current.status === 'rolled_back' ? 'warning' : 'danger'}
-          title={
-            current.status === 'rolled_back'
-              ? 'The new release was not healthy — the previous one is running again'
-              : `Failed while: ${runStageLabel(current).toLowerCase()}`
-          }
-        >
-          {current.error}
-          {current.status !== 'failed' && current.reason ? (
-            <span className="mt-1 block">{current.reason}</span>
-          ) : null}
-        </InlineAlert>
-      )}
-      {current.warnings?.map((warning) => (
-        <InlineAlert key={warning} tone="warning">
-          {warning}
-        </InlineAlert>
-      ))}
-      {current.status === 'failed' && <RollbackReport run={current} />}
-      {detail.error && !detail.data ? (
-        <ErrorState error={detail.error} onRetry={detail.reload} title="Could not load the log" />
-      ) : (
-        <pre
-          ref={preRef}
-          onScroll={(event) => {
-            const el = event.currentTarget;
-            pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-          }}
-          className="h-[42vh] overflow-auto whitespace-pre-wrap break-all rounded-md border border-line bg-canvas p-3.5 font-mono text-2xs leading-relaxed text-muted"
-          aria-label="Deployment log"
-          aria-busy={running}
-        >
-          {detail.data?.logTruncated && '… earlier output is not shown …\n'}
-          {log || (detail.loading ? 'Loading…' : 'No output yet.')}
-        </pre>
-      )}
-    </div>
+    <ContentTransition
+      transitionKey={run.id}
+      ready={detail.data?.id === run.id || (detail.error != null && !detail.loading)}
+      skeleton={
+        <PageSkeleton>
+          <Skeleton className="h-5 w-40 rounded" />
+          <Skeleton className="h-9 rounded-md" />
+          <Skeleton className="h-[42vh] rounded-md" />
+        </PageSkeleton>
+      }
+    >
+      <div className="space-y-2.5">
+        {running && (
+          <p className="text-sm font-medium text-ink" aria-live="polite">
+            {runStageLabel(current)}…
+          </p>
+        )}
+        <RunSteps run={current} />
+        {current.error && (
+          <InlineAlert
+            tone={current.status === 'rolled_back' ? 'warning' : 'danger'}
+            title={
+              current.status === 'rolled_back'
+                ? 'The new release was not healthy — the previous one is running again'
+                : `Failed while: ${runStageLabel(current).toLowerCase()}`
+            }
+          >
+            {current.error}
+            {current.status !== 'failed' && current.reason ? (
+              <span className="mt-1 block">{current.reason}</span>
+            ) : null}
+          </InlineAlert>
+        )}
+        {current.warnings?.map((warning) => (
+          <InlineAlert key={warning} tone="warning">
+            {warning}
+          </InlineAlert>
+        ))}
+        {current.status === 'failed' && <RollbackReport run={current} />}
+        {detail.error && !detail.data ? (
+          <ErrorState error={detail.error} onRetry={detail.reload} title="Could not load the log" />
+        ) : (
+          <pre
+            ref={preRef}
+            onScroll={(event) => {
+              const el = event.currentTarget;
+              pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+            }}
+            className="h-[42vh] overflow-auto whitespace-pre-wrap break-all rounded-md border border-line bg-canvas p-3.5 font-mono text-2xs leading-relaxed text-muted"
+            aria-label="Deployment log"
+            aria-busy={running}
+          >
+            {detail.data?.logTruncated && '… earlier output is not shown …\n'}
+            {log || (detail.loading ? 'Loading…' : 'No output yet.')}
+          </pre>
+        )}
+      </div>
+    </ContentTransition>
   );
 }
 
@@ -233,7 +246,7 @@ function ActivityTab({ app, initialRunId }: { app: DeployAppDetail; initialRunId
                 </div>
                 <div className="mt-1 flex items-center justify-between gap-2 text-2xs text-muted">
                   <span>{TRIGGER_LABELS[r.trigger] ?? r.trigger}</span>
-                  <span title={formatDateTime(r.startedAt)}>
+                  <span className="tabular-nums" title={formatDateTime(r.startedAt)}>
                     {timeAgo(r.startedAt)} · {runDuration(r)}
                   </span>
                 </div>
@@ -417,10 +430,24 @@ function GithubTab({
     }
   };
 
+  const skeleton = (
+    <PageSkeleton>
+      <Skeleton className="h-40 rounded-md" />
+      <Skeleton className="h-24 rounded-md" />
+      <Skeleton className="h-64 rounded-md" />
+    </PageSkeleton>
+  );
+
   if (setup.error && !setup.data) {
-    return <ErrorState error={setup.error} onRetry={setup.reload} />;
+    return (
+      <ContentTransition transitionKey={app.id} ready={true} skeleton={skeleton}>
+        <ErrorState error={setup.error} onRetry={setup.reload} />
+      </ContentTransition>
+    );
   }
-  if (!setup.data) return <Skeleton className="h-64 rounded-lg" />;
+  if (!setup.data) {
+    return <ContentTransition transitionKey={app.id} ready={false} skeleton={skeleton} />;
+  }
 
   const data = setup.data;
   const hasToken = app.hook.hasToken || token !== null;
@@ -473,7 +500,12 @@ function GithubTab({
   };
 
   return (
-    <div className="space-y-5">
+    <ContentTransition
+      transitionKey={app.id}
+      ready={true}
+      skeleton={skeleton}
+      className="space-y-5"
+    >
       <div className="rounded-md border border-line bg-inset/40 p-3.5">
         <h4 className="text-sm font-medium text-ink">How it works</h4>
         <ol className="mt-2 list-decimal space-y-1 pl-4 text-xs text-muted">
@@ -715,7 +747,7 @@ function GithubTab({
         <code className="font-mono">ez.json</code> to the repository. Without one, a Node project
         is deployed from its <code className="font-mono">package.json</code> scripts.
       </InlineAlert>
-    </div>
+    </ContentTransition>
   );
 }
 
@@ -904,82 +936,103 @@ export function AppDetailModal({
         }
         description={app ? `${app.repoUrl} · ${app.branch}` : undefined}
       >
-        {detail.error && !app ? (
-          <ErrorState error={detail.error} onRetry={detail.reload} />
-        ) : !app ? (
-          <div className="flex items-center gap-2.5 py-10 text-sm text-muted">
-            <Spinner /> Loading…
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {app.warnings?.map((warning) => (
-              <InlineAlert key={warning} tone="warning">
-                {warning}
-              </InlineAlert>
-            ))}
-            <Tabs
-              ariaLabel="App sections"
-              value={tab}
-              onChange={setTab}
-              items={[
-                { id: 'activity', label: 'Deployments', count: app.runs.length },
-                { id: 'releases', label: 'Releases', count: app.releases.length },
-                { id: 'setup', label: 'Domain & folder' },
-                { id: 'env', label: 'Environment' },
-                { id: 'github', label: 'GitHub Actions' },
-                { id: 'ezjson', label: 'ez.json' },
-              ]}
-            />
-            <TabPanel id="activity" value={tab}>
-              <ActivityTab app={app} initialRunId={app.activeRunId ?? null} />
-            </TabPanel>
-            <TabPanel id="releases" value={tab}>
-              <ReleasesTab
-                app={app}
-                onRollback={(r) => void rollback(r)}
-                onDelete={(r) => void removeRelease(r)}
-                deleting={deletingRelease}
-                busy={acting || Boolean(app.deploying)}
+        <ContentTransition
+          transitionKey={appId ?? 'closed'}
+          ready={app != null || (detail.error != null && !detail.loading)}
+          skeleton={
+            <PageSkeleton>
+              <div className="flex flex-wrap gap-1.5">
+                <Skeleton className="h-9 w-28 rounded-md" />
+                <Skeleton className="h-9 w-24 rounded-md" />
+                <Skeleton className="h-9 w-32 rounded-md" />
+                <Skeleton className="h-9 w-28 rounded-md" />
+                <Skeleton className="h-9 w-36 rounded-md" />
+                <Skeleton className="h-9 w-20 rounded-md" />
+              </div>
+              <div className="grid gap-4 lg:grid-cols-[17rem_minmax(0,1fr)]">
+                <Skeleton className="h-[52vh] rounded-md" />
+                <div className="space-y-2.5">
+                  <Skeleton className="h-5 w-40 rounded" />
+                  <Skeleton className="h-8 rounded-md" />
+                  <Skeleton className="h-[42vh] rounded-md" />
+                </div>
+              </div>
+            </PageSkeleton>
+          }
+        >
+          {detail.error && !app ? (
+            <ErrorState error={detail.error} onRetry={detail.reload} />
+          ) : app ? (
+            <div className="space-y-4">
+              {app.warnings?.map((warning) => (
+                <InlineAlert key={warning} tone="warning">
+                  {warning}
+                </InlineAlert>
+              ))}
+              <Tabs
+                ariaLabel="App sections"
+                value={tab}
+                onChange={setTab}
+                items={[
+                  { id: 'activity', label: 'Deployments', count: app.runs.length },
+                  { id: 'releases', label: 'Releases', count: app.releases.length },
+                  { id: 'setup', label: 'Domain & folder' },
+                  { id: 'env', label: 'Environment' },
+                  { id: 'github', label: 'GitHub Actions' },
+                  { id: 'ezjson', label: 'ez.json' },
+                ]}
               />
-            </TabPanel>
-            <TabPanel id="setup" value={tab}>
-              <DomainFolderTab
-                app={app}
-                meta={meta}
-                onChanged={() => {
-                  detail.reload();
-                  onChanged();
-                }}
-                onDelete={() => onDelete(app)}
-              />
-            </TabPanel>
-            <TabPanel id="env" value={tab}>
-              <EnvironmentTab app={app} onEdit={() => setEditingEnv(true)} />
-            </TabPanel>
-            <TabPanel id="ezjson" value={tab}>
-              <EzJsonTab app={app} locations={meta.ezFileLocations} />
-            </TabPanel>
-            <TabPanel id="github" value={tab}>
-              <GithubTab
-                app={app}
-                hook={hook}
-                onConfigureHook={onConfigureHook}
-                onChanged={() => {
-                  detail.reload();
-                  onChanged();
-                }}
-              />
-            </TabPanel>
-            {!hook.enabled && tab !== 'github' && app.hook.hasToken && (
-              <InlineAlert tone="warning" title="The deploy hook is switched off">
-                <span className="inline-flex items-center gap-1.5">
-                  <ShieldAlert className="size-3.5" aria-hidden="true" />
-                  This app has a deploy token, but nothing is listening for it.
-                </span>
-              </InlineAlert>
-            )}
-          </div>
-        )}
+              <TabPanel id="activity" value={tab}>
+                <ActivityTab app={app} initialRunId={app.activeRunId ?? null} />
+              </TabPanel>
+              <TabPanel id="releases" value={tab}>
+                <ReleasesTab
+                  app={app}
+                  onRollback={(r) => void rollback(r)}
+                  onDelete={(r) => void removeRelease(r)}
+                  deleting={deletingRelease}
+                  busy={acting || Boolean(app.deploying)}
+                />
+              </TabPanel>
+              <TabPanel id="setup" value={tab}>
+                <DomainFolderTab
+                  app={app}
+                  meta={meta}
+                  onChanged={() => {
+                    detail.reload();
+                    onChanged();
+                  }}
+                  onDelete={() => onDelete(app)}
+                />
+              </TabPanel>
+              <TabPanel id="env" value={tab}>
+                <EnvironmentTab app={app} onEdit={() => setEditingEnv(true)} />
+              </TabPanel>
+              <TabPanel id="ezjson" value={tab}>
+                <EzJsonTab app={app} locations={meta.ezFileLocations} />
+              </TabPanel>
+              <TabPanel id="github" value={tab}>
+                <GithubTab
+                  app={app}
+                  hook={hook}
+                  onConfigureHook={onConfigureHook}
+                  onChanged={() => {
+                    detail.reload();
+                    onChanged();
+                  }}
+                />
+              </TabPanel>
+              {!hook.enabled && tab !== 'github' && app.hook.hasToken && (
+                <InlineAlert tone="warning" title="The deploy hook is switched off">
+                  <span className="inline-flex items-center gap-1.5">
+                    <ShieldAlert className="size-3.5" aria-hidden="true" />
+                    This app has a deploy token, but nothing is listening for it.
+                  </span>
+                </InlineAlert>
+              )}
+            </div>
+          ) : null}
+        </ContentTransition>
       </Modal>
       {app && (
         <AppFormModal

@@ -140,6 +140,10 @@
   --ez-ease: cubic-bezier(0.2, 0, 0, 1);
   --ez-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
+  /* How long a content transition waits before showing a skeleton, so a fast
+     load never flashes one. Mirrored by the Hub's globals.css in its own task. */
+  --ez-skeleton-delay: 300ms;
+
   /* Layout */
   --ez-sidebar-width: 232px;
   --ez-topbar-height: 56px;

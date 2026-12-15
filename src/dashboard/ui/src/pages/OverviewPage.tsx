@@ -37,6 +37,7 @@ import { PageHeader } from '../components/layout/PageHeader';
 import { Card } from '../components/ui/Card';
 import { Badge, StatusDot, type Tone } from '../components/ui/Badge';
 import { Button, buttonClasses } from '../components/ui/Button';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import {
   ErrorState,
   InlineAlert,
@@ -106,7 +107,12 @@ function StatCard({
               {label}
             </div>
             <div className="mt-1.5 flex items-center gap-2">
-              <span className={cn('text-2xl font-semibold tracking-tight', TONE_TEXT[tone])}>
+              <span
+                className={cn(
+                  'text-2xl font-semibold tracking-tight tabular-nums',
+                  TONE_TEXT[tone]
+                )}
+              >
                 {value}
               </span>
               {(tone === 'ok' || tone === 'bad' || tone === 'warn') && (
@@ -331,364 +337,380 @@ export function OverviewPage() {
         }
       />
 
-      {resource.error && !data ? (
-        <ErrorState error={resource.error} onRetry={resource.reload} />
-      ) : !data ? (
-        <PageSkeleton>
-          <Skeleton className="h-28 w-full rounded-lg" />
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            {[0, 1, 2, 3].map((key) => (
-              <Skeleton key={key} className="h-[92px] rounded-lg" />
-            ))}
-          </div>
-          <div className="grid gap-4 xl:grid-cols-3">
-            <Skeleton className="h-64 rounded-lg xl:col-span-2" />
-            <Skeleton className="h-64 rounded-lg" />
-          </div>
-        </PageSkeleton>
-      ) : (
-        <div className="space-y-4">
-          {resource.error && (
-            <InlineAlert
-              tone="warning"
-              title="Showing the last known state"
-              action={
-                <Button variant="ghost" size="sm" onClick={resource.reload}>
-                  Try again
-                </Button>
-              }
-            >
-              {resource.error.message}
-            </InlineAlert>
-          )}
-
-          <Card className="relative overflow-hidden">
-            <div
-              className="status-sheen pointer-events-none absolute inset-x-0 top-0 h-px overflow-hidden"
-              aria-hidden="true"
-            />
-            <div className="flex flex-col gap-5 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-start gap-4">
-                <div
-                  className={cn(
-                    'relative isolate mt-0.5 flex size-11 shrink-0 items-center justify-center rounded-full border',
-                    critical > 0
-                      ? 'border-bad/30 bg-bad-soft text-bad'
-                      : issues.length > 0
-                        ? 'border-warn/30 bg-warn-soft text-warn'
-                        : 'border-ok/30 bg-ok-soft text-ok'
-                  )}
-                >
-                  <span
-                    className={cn(
-                      'pointer-events-none absolute -inset-3 -z-10 rounded-full blur-lg',
-                      critical > 0 ? 'bg-bad/25' : issues.length > 0 ? 'bg-warn/25' : 'bg-ok/25'
-                    )}
-                    aria-hidden="true"
-                  />
-                  {critical > 0 || issues.length > 0 ? (
-                    <TriangleAlert className="size-5" aria-hidden="true" />
-                  ) : (
-                    <CheckCircle2 className="size-5" aria-hidden="true" />
-                  )}
-                  <span
-                    className={cn(
-                      'absolute -inset-px rounded-full border',
-                      critical > 0
-                        ? 'border-bad/20'
-                        : issues.length > 0
-                          ? 'border-warn/20'
-                          : 'border-ok/20'
-                    )}
-                    aria-hidden="true"
-                  />
-                </div>
-
-                <div aria-live="polite">
-                  <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-faint">
-                    System status
-                  </div>
-                  <div className="mt-0.5 text-lg font-semibold tracking-tight text-ink">
-                    {critical > 0
-                      ? 'Attention needed'
-                      : issues.length > 0
-                        ? 'A few things to check'
-                        : 'All systems healthy'}
-                  </div>
-                  <div className="mt-0.5 text-xs text-muted">
-                    {nginx?.running ? 'nginx running' : 'nginx stopped'}
-                    {' · '}
-                    {pluralize(domains.length, 'domain')}
-                    {' · '}
-                    {pluralize(certs.length, 'certificate')}
-                    {issues.length > 0 && (
-                      <>
-                        {' · '}
-                        <span className={critical > 0 ? 'text-bad' : 'text-warn'}>
-                          {pluralize(issues.length, 'item')} need attention
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3 sm:flex-col sm:items-end">
-                <Badge tone={healthy ? 'ok' : critical > 0 ? 'bad' : 'warn'} dot>
-                  {healthy ? 'Healthy' : critical > 0 ? 'Degraded' : 'Check'}
-                </Badge>
-                <span className="text-2xs text-faint">
-                  Checked {data.nginx ? 'live' : '—'}
-                  {nginx?.version ? ` · ${nginx.version}` : ''}
-                </span>
+      <ContentTransition
+        transitionKey="page"
+        ready={data != null || resource.error != null}
+        skeleton={
+          <PageSkeleton>
+            <Skeleton className="h-28 w-full rounded-lg" />
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              {[0, 1, 2, 3].map((key) => (
+                <Skeleton key={key} className="h-[92px] rounded-lg" />
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Skeleton className="h-8 w-28 rounded-md" />
+              <Skeleton className="h-8 w-36 rounded-md" />
+              <Skeleton className="h-8 w-32 rounded-md" />
+            </div>
+            <div className="grid gap-4 xl:grid-cols-3">
+              <Skeleton className="h-64 rounded-lg xl:col-span-2" />
+              <div className="space-y-4">
+                <Skeleton className="h-28 rounded-lg" />
+                <Skeleton className="h-32 rounded-lg" />
               </div>
             </div>
-          </Card>
+          </PageSkeleton>
+        }
+      >
+        {data ? (
+          <div className="space-y-4">
+            {resource.error && (
+              <InlineAlert
+                tone="warning"
+                title="Showing the last known state"
+                action={
+                  <Button variant="ghost" size="sm" onClick={resource.reload}>
+                    Try again
+                  </Button>
+                }
+              >
+                {resource.error.message}
+              </InlineAlert>
+            )}
 
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <StatCard
-              label="Nginx"
-              value={nginx ? (nginx.running ? 'Active' : 'Offline') : 'Unknown'}
-              hint={
-                nginx?.running
-                  ? `PID ${nginx.pid ?? '—'}${nginx.version ? ` · ${nginx.version}` : ''}`
-                  : 'Traffic is not being proxied.'
-              }
-              icon={Server}
-              tone={nginx ? (nginx.running ? 'ok' : 'bad') : 'neutral'}
-              pulse={nginx?.running === true}
-              to="/nginx"
-            />
-            <StatCard
-              label="Domains"
-              value={`${enabledDomains}/${domains.length}`}
-              hint={
-                domains.length === 0
-                  ? 'No domains configured yet.'
-                  : enabledDomains === domains.length
-                    ? 'All domains enabled.'
-                    : `${domains.length - enabledDomains} disabled.`
-              }
-              icon={Globe2}
-              tone={domains.length === 0 ? 'neutral' : enabledDomains > 0 ? 'accent' : 'warn'}
-              to="/domains"
-            />
-            <StatCard
-              label="Certificates"
-              value={String(certs.length)}
-              hint={certHint}
-              icon={ShieldCheck}
-              tone={badCerts.length > 0 ? 'bad' : expiring.length > 0 ? 'warn' : certs.length > 0 ? 'ok' : 'neutral'}
-              to="/ssl"
-            />
-            <StatCard
-              label="Background service"
-              value={!serviceView ? 'Unknown' : serviceView.running ? 'Running' : 'Stopped'}
-              hint={
-                !serviceView
-                  ? 'Checking…'
-                  : serviceView.running
-                    ? serviceView.startsAt === 'unknown'
-                      ? serviceView.mechanismDetail
-                      : `${serviceView.mechanismLabel} · starts ${serviceView.startsAtLabel.toLowerCase()}`
-                    : serviceView.stoppedByUser
-                      ? serviceView.installed
-                        ? `You stopped it${
-                            serviceView.stoppedAtLabel ? ` on ${serviceView.stoppedAtLabel}` : ''
-                          }; it starts again automatically.`
-                        : 'You stopped it; start it to resume monitoring.'
-                      : serviceView.installed
-                        ? 'Monitoring runs in this window.'
-                        : 'Not installed; monitoring runs in this window.'
-              }
-              icon={Boxes}
-              tone={!serviceView ? 'neutral' : serviceView.running ? 'ok' : 'warn'}
-              pulse={serviceView?.running === true}
-              to="/processes"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Link to="/domains?new=1" className={buttonClasses('primary', 'sm')}>
-              <Plus className="size-3.5" aria-hidden="true" />
-              Add domain
-            </Link>
-            <Link to="/ssl?new=1" className={buttonClasses('secondary', 'sm')}>
-              <ShieldCheck className="size-3.5" aria-hidden="true" />
-              Issue certificate
-            </Link>
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={reloading}
-              disabled={!nginx?.running}
-              icon={<RefreshCw className="size-3.5" aria-hidden="true" />}
-              onClick={reloadNginx}
-            >
-              Reload nginx
-            </Button>
-          </div>
-
-          <div className="grid gap-4 xl:grid-cols-3">
-            <Card className="xl:col-span-2">
-              <div className="flex items-center justify-between border-b border-line px-4 py-3 sm:px-5">
-                <div>
-                  <h2 className="text-sm font-semibold text-ink">Domain health</h2>
-                  <p className="mt-0.5 text-xs text-muted">
-                    Backends are checked on connect and every 60 seconds.
-                  </p>
-                </div>
-                <Link to="/domains" className="text-2xs font-medium text-muted hover:text-ink">
-                  Manage
-                </Link>
-              </div>
-              {domains.length === 0 ? (
-                <div className="flex flex-col items-center gap-3 px-5 py-10 text-center">
-                  <Globe2 className="size-5 text-faint" aria-hidden="true" />
-                  <div>
-                    <div className="text-sm font-medium text-ink">No domains yet</div>
-                    <p className="mt-1 text-xs text-muted">
-                      Add a domain to put a backend behind nginx.
-                    </p>
+            <Card className="relative overflow-hidden">
+              <div
+                className="status-sheen pointer-events-none absolute inset-x-0 top-0 h-px overflow-hidden"
+                aria-hidden="true"
+              />
+              <div className="flex flex-col gap-5 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-4">
+                  <div
+                    className={cn(
+                      'relative isolate mt-0.5 flex size-11 shrink-0 items-center justify-center rounded-full border',
+                      critical > 0
+                        ? 'border-bad/30 bg-bad-soft text-bad'
+                        : issues.length > 0
+                          ? 'border-warn/30 bg-warn-soft text-warn'
+                          : 'border-ok/30 bg-ok-soft text-ok'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none absolute -inset-3 -z-10 rounded-full blur-lg',
+                        critical > 0 ? 'bg-bad/25' : issues.length > 0 ? 'bg-warn/25' : 'bg-ok/25'
+                      )}
+                      aria-hidden="true"
+                    />
+                    {critical > 0 || issues.length > 0 ? (
+                      <TriangleAlert className="size-5" aria-hidden="true" />
+                    ) : (
+                      <CheckCircle2 className="size-5" aria-hidden="true" />
+                    )}
+                    <span
+                      className={cn(
+                        'absolute -inset-px rounded-full border',
+                        critical > 0
+                          ? 'border-bad/20'
+                          : issues.length > 0
+                            ? 'border-warn/20'
+                            : 'border-ok/20'
+                      )}
+                      aria-hidden="true"
+                    />
                   </div>
-                  <Link to="/domains?new=1" className={buttonClasses('primary', 'sm')}>
-                    Add your first domain
-                  </Link>
+
+                  <div aria-live="polite">
+                    <div className="text-2xs font-semibold uppercase tracking-[0.14em] text-faint">
+                      System status
+                    </div>
+                    <div className="mt-0.5 text-lg font-semibold tracking-tight text-ink">
+                      {critical > 0
+                        ? 'Attention needed'
+                        : issues.length > 0
+                          ? 'A few things to check'
+                          : 'All systems healthy'}
+                    </div>
+                    <div className="mt-0.5 text-xs text-muted">
+                      {nginx?.running ? 'nginx running' : 'nginx stopped'}
+                      {' · '}
+                      {pluralize(domains.length, 'domain')}
+                      {' · '}
+                      {pluralize(certs.length, 'certificate')}
+                      {issues.length > 0 && (
+                        <>
+                          {' · '}
+                          <span className={critical > 0 ? 'text-bad' : 'text-warn'}>
+                            {pluralize(issues.length, 'item')} need attention
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="border-b border-line text-left text-2xs uppercase tracking-wider text-faint">
-                        <th className="px-4 py-2 font-medium sm:px-5">Domain</th>
-                        <th className="hidden px-3 py-2 font-medium sm:table-cell">Target</th>
-                        <th className="px-3 py-2 font-medium">Health</th>
-                        <th className="hidden px-3 py-2 font-medium md:table-cell">Certificate</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {domains.map((domain) => {
-                        const entry = health.get(domain.name);
-                        return (
-                          <tr
-                            key={domain.name}
-                            className="border-b border-line/60 last:border-0 hover:bg-raised/40"
-                          >
-                            <td className="px-4 py-2.5 sm:px-5">
-                              <Link
-                                to={`/domains?domain=${encodeURIComponent(domain.name)}`}
-                                className="flex items-center gap-2 font-medium text-ink hover:text-accent-text"
-                              >
-                                <span className="truncate">{domain.name}</span>
-                                {!domain.enabled && <Badge tone="neutral">Disabled</Badge>}
-                              </Link>
-                            </td>
-                            <td className="hidden px-3 py-2.5 font-mono text-2xs text-muted sm:table-cell">
-                              {domain.backendHost}:{domain.port}
-                            </td>
-                            <td className="px-3 py-2.5">
-                              <HealthBadge entry={entry} />
-                            </td>
-                            <td className="hidden px-3 py-2.5 text-2xs md:table-cell">
-                              {domain.ssl.enabled ? (
-                                domain.daysLeft !== null ? (
-                                  <CertMeter days={domain.daysLeft} />
-                                ) : (
-                                  <span className="text-muted">Unknown</span>
-                                )
-                              ) : (
-                                <span className="text-faint">Not enabled</span>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+
+                <div className="flex items-center gap-3 sm:flex-col sm:items-end">
+                  <Badge tone={healthy ? 'ok' : critical > 0 ? 'bad' : 'warn'} dot>
+                    {healthy ? 'Healthy' : critical > 0 ? 'Degraded' : 'Check'}
+                  </Badge>
+                  <span className="text-2xs text-faint">
+                    Checked {data.nginx ? 'live' : '—'}
+                    {nginx?.version ? ` · ${nginx.version}` : ''}
+                  </span>
                 </div>
-              )}
-              {domainHealth === null && domains.length > 0 && (
-                <div className="border-t border-line px-4 py-2 text-2xs text-faint sm:px-5">
-                  Waiting for the first health check…
-                </div>
-              )}
+              </div>
             </Card>
 
-            <div className="space-y-4">
-              <Card>
-                <div className="flex items-center justify-between border-b border-line px-4 py-3">
-                  <h2 className="text-sm font-semibold text-ink">Needs attention</h2>
-                  <span className="text-2xs text-faint">{issues.length}</span>
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <StatCard
+                label="Nginx"
+                value={nginx ? (nginx.running ? 'Active' : 'Offline') : 'Unknown'}
+                hint={
+                  nginx?.running
+                    ? `PID ${nginx.pid ?? '—'}${nginx.version ? ` · ${nginx.version}` : ''}`
+                    : 'Traffic is not being proxied.'
+                }
+                icon={Server}
+                tone={nginx ? (nginx.running ? 'ok' : 'bad') : 'neutral'}
+                pulse={nginx?.running === true}
+                to="/nginx"
+              />
+              <StatCard
+                label="Domains"
+                value={`${enabledDomains}/${domains.length}`}
+                hint={
+                  domains.length === 0
+                    ? 'No domains configured yet.'
+                    : enabledDomains === domains.length
+                      ? 'All domains enabled.'
+                      : `${domains.length - enabledDomains} disabled.`
+                }
+                icon={Globe2}
+                tone={domains.length === 0 ? 'neutral' : enabledDomains > 0 ? 'accent' : 'warn'}
+                to="/domains"
+              />
+              <StatCard
+                label="Certificates"
+                value={String(certs.length)}
+                hint={certHint}
+                icon={ShieldCheck}
+                tone={badCerts.length > 0 ? 'bad' : expiring.length > 0 ? 'warn' : certs.length > 0 ? 'ok' : 'neutral'}
+                to="/ssl"
+              />
+              <StatCard
+                label="Background service"
+                value={!serviceView ? 'Unknown' : serviceView.running ? 'Running' : 'Stopped'}
+                hint={
+                  !serviceView
+                    ? 'Checking…'
+                    : serviceView.running
+                      ? serviceView.startsAt === 'unknown'
+                        ? serviceView.mechanismDetail
+                        : `${serviceView.mechanismLabel} · starts ${serviceView.startsAtLabel.toLowerCase()}`
+                      : serviceView.stoppedByUser
+                        ? serviceView.installed
+                          ? `You stopped it${
+                              serviceView.stoppedAtLabel ? ` on ${serviceView.stoppedAtLabel}` : ''
+                            }; it starts again automatically.`
+                          : 'You stopped it; start it to resume monitoring.'
+                        : serviceView.installed
+                          ? 'Monitoring runs in this window.'
+                          : 'Not installed; monitoring runs in this window.'
+                }
+                icon={Boxes}
+                tone={!serviceView ? 'neutral' : serviceView.running ? 'ok' : 'warn'}
+                pulse={serviceView?.running === true}
+                to="/processes"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Link to="/domains?new=1" className={buttonClasses('primary', 'sm')}>
+                <Plus className="size-3.5" aria-hidden="true" />
+                Add domain
+              </Link>
+              <Link to="/ssl?new=1" className={buttonClasses('secondary', 'sm')}>
+                <ShieldCheck className="size-3.5" aria-hidden="true" />
+                Issue certificate
+              </Link>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={reloading}
+                disabled={!nginx?.running}
+                icon={<RefreshCw className="size-3.5" aria-hidden="true" />}
+                onClick={reloadNginx}
+              >
+                Reload nginx
+              </Button>
+            </div>
+
+            <div className="grid gap-4 xl:grid-cols-3">
+              <Card className="xl:col-span-2">
+                <div className="flex items-center justify-between border-b border-line px-4 py-3 sm:px-5">
+                  <div>
+                    <h2 className="text-sm font-semibold text-ink">Domain health</h2>
+                    <p className="mt-0.5 text-xs text-muted">
+                      Backends are checked on connect and every 60 seconds.
+                    </p>
+                  </div>
+                  <Link to="/domains" className="text-2xs font-medium text-muted hover:text-ink">
+                    Manage
+                  </Link>
                 </div>
-                {issues.length === 0 ? (
-                  <div className="flex items-center gap-2.5 px-4 py-5 text-xs text-muted">
-                    <CheckCircle2 className="size-4 text-ok" aria-hidden="true" />
-                    Nothing needs attention right now.
+                {domains.length === 0 ? (
+                  <div className="flex flex-col items-center gap-3 px-5 py-10 text-center">
+                    <Globe2 className="size-5 text-faint" aria-hidden="true" />
+                    <div>
+                      <div className="text-sm font-medium text-ink">No domains yet</div>
+                      <p className="mt-1 text-xs text-muted">
+                        Add a domain to put a backend behind nginx.
+                      </p>
+                    </div>
+                    <Link to="/domains?new=1" className={buttonClasses('primary', 'sm')}>
+                      Add your first domain
+                    </Link>
                   </div>
                 ) : (
-                  <div className="max-h-[280px] overflow-y-auto">
-                    {issues.map((issue) => (
-                      <Link
-                        key={issue.id}
-                        to={issue.to}
-                        className="group flex items-start gap-2.5 border-b border-line/60 px-4 py-2.5 last:border-0 hover:bg-raised/50"
-                      >
-                        <StatusDot
-                          tone={issue.tone}
-                          className="mt-1"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium text-ink">{issue.title}</div>
-                          <div className="mt-0.5 text-2xs text-muted">{issue.detail}</div>
-                        </div>
-                        <ChevronRight
-                          className="mt-0.5 size-3.5 shrink-0 text-faint transition-transform group-hover:translate-x-0.5"
-                          aria-hidden="true"
-                        />
-                      </Link>
-                    ))}
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b border-line text-left text-2xs uppercase tracking-wider text-faint">
+                          <th className="px-4 py-2 font-medium sm:px-5">Domain</th>
+                          <th className="hidden px-3 py-2 font-medium sm:table-cell">Target</th>
+                          <th className="px-3 py-2 font-medium">Health</th>
+                          <th className="hidden px-3 py-2 font-medium md:table-cell">Certificate</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {domains.map((domain) => {
+                          const entry = health.get(domain.name);
+                          return (
+                            <tr
+                              key={domain.name}
+                              className="border-b border-line/60 last:border-0 hover:bg-raised/40"
+                            >
+                              <td className="px-4 py-2.5 sm:px-5">
+                                <Link
+                                  to={`/domains?domain=${encodeURIComponent(domain.name)}`}
+                                  className="flex items-center gap-2 font-medium text-ink hover:text-accent-text"
+                                >
+                                  <span className="truncate">{domain.name}</span>
+                                  {!domain.enabled && <Badge tone="neutral">Disabled</Badge>}
+                                </Link>
+                              </td>
+                              <td className="hidden px-3 py-2.5 font-mono text-2xs text-muted sm:table-cell">
+                                {domain.backendHost}:{domain.port}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <HealthBadge entry={entry} />
+                              </td>
+                              <td className="hidden px-3 py-2.5 text-2xs md:table-cell">
+                                {domain.ssl.enabled ? (
+                                  domain.daysLeft !== null ? (
+                                    <CertMeter days={domain.daysLeft} />
+                                  ) : (
+                                    <span className="text-muted">Unknown</span>
+                                  )
+                                ) : (
+                                  <span className="text-faint">Not enabled</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {domainHealth === null && domains.length > 0 && (
+                  <div className="border-t border-line px-4 py-2 text-2xs text-faint sm:px-5">
+                    Waiting for the first health check…
                   </div>
                 )}
               </Card>
 
-              <Card>
-                <div className="flex items-center justify-between border-b border-line px-4 py-3">
-                  <h2 className="text-sm font-semibold text-ink">Recent events</h2>
-                  <Link to="/notifications" className="text-2xs font-medium text-muted hover:text-ink">
-                    All events
-                  </Link>
-                </div>
-                {notifications.length === 0 ? (
-                  <div className="px-4 py-5 text-xs text-muted">
-                    No events since this tab opened. Alerts from nginx, certificates and domain
-                    health appear here live.
+              <div className="space-y-4">
+                <Card>
+                  <div className="flex items-center justify-between border-b border-line px-4 py-3">
+                    <h2 className="text-sm font-semibold text-ink">Needs attention</h2>
+                    <span className="inline-block min-w-4 text-right text-2xs tabular-nums text-faint">
+                      {issues.length}
+                    </span>
                   </div>
-                ) : (
-                  <div className="event-timeline">
-                    {notifications.slice(0, 6).map((event) => {
-                      const { icon: Icon, tone } = eventIcon(event);
-                      return (
-                        <div
-                          key={event.id}
-                          className="flex items-start gap-2.5 border-b border-line/60 px-4 py-2.5 last:border-0"
+                  {issues.length === 0 ? (
+                    <div className="flex items-center gap-2.5 px-4 py-5 text-xs text-muted">
+                      <CheckCircle2 className="size-4 text-ok" aria-hidden="true" />
+                      Nothing needs attention right now.
+                    </div>
+                  ) : (
+                    <div className="max-h-[280px] overflow-y-auto">
+                      {issues.map((issue) => (
+                        <Link
+                          key={issue.id}
+                          to={issue.to}
+                          className="group flex items-start gap-2.5 border-b border-line/60 px-4 py-2.5 last:border-0 hover:bg-raised/50"
                         >
-                          <span className="relative z-10 mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border border-line bg-raised">
-                            <Icon className={cn('size-3', tone)} aria-hidden="true" />
-                          </span>
+                          <StatusDot
+                            tone={issue.tone}
+                            className="mt-1"
+                          />
                           <div className="min-w-0 flex-1">
-                            <div className="text-xs leading-snug text-ink">{event.message}</div>
-                            <div className="mt-0.5 text-2xs text-faint">{timeAgo(event.timestamp)}</div>
+                            <div className="text-xs font-medium text-ink">{issue.title}</div>
+                            <div className="mt-0.5 text-2xs text-muted">{issue.detail}</div>
                           </div>
-                        </div>
-                      );
-                    })}
+                          <ChevronRight
+                            className="mt-0.5 size-3.5 shrink-0 text-faint transition-transform group-hover:translate-x-0.5"
+                            aria-hidden="true"
+                          />
+                        </Link>
+                      ))}
+                    </div>
+                  )}
+                </Card>
+
+                <Card>
+                  <div className="flex items-center justify-between border-b border-line px-4 py-3">
+                    <h2 className="text-sm font-semibold text-ink">Recent events</h2>
+                    <Link to="/notifications" className="text-2xs font-medium text-muted hover:text-ink">
+                      All events
+                    </Link>
                   </div>
-                )}
-              </Card>
+                  {notifications.length === 0 ? (
+                    <div className="px-4 py-5 text-xs text-muted">
+                      No events since this tab opened. Alerts from nginx, certificates and domain
+                      health appear here live.
+                    </div>
+                  ) : (
+                    <div className="event-timeline">
+                      {notifications.slice(0, 6).map((event) => {
+                        const { icon: Icon, tone } = eventIcon(event);
+                        return (
+                          <div
+                            key={event.id}
+                            className="flex items-start gap-2.5 border-b border-line/60 px-4 py-2.5 last:border-0"
+                          >
+                            <span className="relative z-10 mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border border-line bg-raised">
+                              <Icon className={cn('size-3', tone)} aria-hidden="true" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs leading-snug text-ink">{event.message}</div>
+                              <div className="mt-0.5 text-2xs text-faint">{timeAgo(event.timestamp)}</div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </Card>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        ) : (
+          <ErrorState error={resource.error} onRetry={resource.reload} />
+        )}
+      </ContentTransition>
     </>
   );
 }

@@ -6,6 +6,7 @@ import { cn } from '../../lib/cn';
 import { useConfirm } from '../../hooks/useResource';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
+import { ContentTransition } from '../ui/ContentTransition';
 import { FieldHint, TextInput } from '../ui/Field';
 import { InlineAlert } from '../ui/States';
 
@@ -166,14 +167,15 @@ export function ChannelFormModal({
         </>
       }
     >
-      <form
-        id="channel-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
-        className="space-y-4"
-      >
+      <ContentTransition transitionKey={channel?.id ?? 'new'} ready>
+        <form
+          id="channel-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+          className="space-y-4"
+        >
         {failure && (
           <InlineAlert tone="danger" title="Could not save the channel">
             {failure}
@@ -291,7 +293,8 @@ export function ChannelFormModal({
             />
           </div>
         )}
-      </form>
+        </form>
+      </ContentTransition>
     </Modal>
   );
 }

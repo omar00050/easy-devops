@@ -1,5 +1,6 @@
 import { useRef, type KeyboardEvent, type ReactNode } from 'react';
 import { cn } from '../../lib/cn';
+import { ContentTransition } from './ContentTransition';
 
 export interface TabItem {
   id: string;
@@ -79,7 +80,7 @@ export function Tabs({
             {item.count !== undefined && (
               <span
                 className={cn(
-                  'rounded-pill px-1.5 py-0.5 text-2xs',
+                  'inline-block min-w-6 rounded-pill px-1.5 py-0.5 text-center text-2xs tabular-nums',
                   selected ? 'bg-accent-soft text-accent-text' : 'bg-inset text-faint'
                 )}
               >
@@ -104,8 +105,13 @@ export function TabPanel({
 }) {
   if (id !== value) return null;
   return (
-    <div role="tabpanel" id={`panel-${id}`} aria-labelledby={`tab-${id}`} className="page-enter">
-      {children}
+    <div role="tabpanel" id={`panel-${id}`} aria-labelledby={`tab-${id}`}>
+      {/* A tab panel is local content that is already at hand: it fades in with
+          the shared transition, keyed by the tab id, and never shows a
+          skeleton. The tab list itself changes at once. */}
+      <ContentTransition transitionKey={id} ready>
+        {children}
+      </ContentTransition>
     </div>
   );
 }

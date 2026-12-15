@@ -189,6 +189,32 @@
   animation: ez-fade-in var(--ez-motion-fast) var(--ez-ease) both;
 }
 
+/* Content transitions (lib/contentTransition.js, ContentTransition.tsx). The
+   old content fades out, the new content and the skeleton fade in. Opacity
+   only — never a transform — so loading never reflows the page. */
+@keyframes ez-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.ez-content-leaving {
+  animation: ez-fade-out var(--ez-motion-fast) var(--ez-ease) both;
+  pointer-events: none;
+}
+
+.ez-content-reserve {
+  visibility: hidden;
+}
+
+.ez-content-enter,
+.ez-skeleton-enter {
+  animation: ez-fade-in var(--ez-motion-fast) var(--ez-ease) both;
+}
+
 .live-dot {
   position: relative;
 }
@@ -274,6 +300,7 @@
 .stat-card {
   position: relative;
   overflow: hidden;
+  font-variant-numeric: tabular-nums;
   transition:
     transform var(--ez-motion-base) var(--ez-ease-out),
     border-color var(--ez-motion-fast) var(--ez-ease-out),
@@ -329,6 +356,22 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  /* Content just appears: no fade out, no fade in, no skeleton entrance. This
+     also covers the route, panel, drawer, toast and dialog entrances. */
+  .ez-content-leaving,
+  .ez-content-reserve,
+  .ez-content-enter,
+  .ez-skeleton-enter,
+  .page-enter,
+  .panel-enter,
+  .drawer-enter,
+  .toast-enter,
+  .fade-enter,
+  .ez-dialog {
+    animation: none !important;
+    transition: none !important;
   }
 
   .skeleton {

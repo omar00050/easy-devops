@@ -29,6 +29,7 @@ import { Card } from '../components/ui/Card';
 import { Badge, StatusDot } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { Checkbox } from '../components/ui/Field';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import { Modal } from '../components/ui/Modal';
 import {
   EmptyState,
@@ -251,7 +252,7 @@ export function DomainsPage() {
         description="Reverse-proxy hosts, their backends and their nginx configuration."
         meta={
           data ? (
-            <span className="text-2xs text-faint">
+            <span className="text-2xs tabular-nums text-faint">
               {counts.all} total · {counts.enabled} enabled
             </span>
           ) : undefined
@@ -279,233 +280,259 @@ export function DomainsPage() {
         }
       />
 
-      {resource.error && !data ? (
-        <ErrorState error={resource.error} onRetry={resource.reload} />
-      ) : !data ? (
-        <PageSkeleton>
-          <Skeleton className="h-14 rounded-lg" />
-          <Skeleton className="h-[320px] rounded-lg" />
-        </PageSkeleton>
-      ) : data.length === 0 ? (
-        <Card>
-          <EmptyState
-            icon={<Globe2 className="size-5" aria-hidden="true" />}
-            title="No domains yet"
-            description="Add a domain and Easy DevOps writes its nginx config, tests it, and reloads nginx."
-            action={
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Plus className="size-3.5" aria-hidden="true" />}
-                onClick={openCreate}
-              >
-                Add your first domain
-              </Button>
-            }
-          />
-        </Card>
-      ) : (
-        <div className="space-y-3">
-          {resource.error && (
-            <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
-              Showing the last known list. {resource.error.message}{' '}
-              <button
-                type="button"
-                className="font-medium text-ink underline-offset-2 hover:underline"
-                onClick={resource.reload}
-              >
-                Try again
-              </button>
-            </div>
-          )}
-
-          <Card className="overflow-hidden">
-            <div className="flex flex-col gap-3 border-b border-line p-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="relative w-full sm:max-w-xs">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
-                  aria-label="Search domains"
-                  placeholder="Search domain or backend…"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  className="h-9 w-full rounded-md border border-line bg-canvas pl-8 pr-3 text-sm text-ink placeholder:text-faint transition-colors duration-[var(--ez-motion-fast)] hover:border-line-strong focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
-                />
+      <ContentTransition
+        transitionKey="page"
+        ready={data != null || resource.error != null}
+        skeleton={
+          <PageSkeleton>
+            <Card className="overflow-hidden">
+              <div className="flex flex-col gap-3 border-b border-line p-3 sm:flex-row sm:items-center sm:justify-between">
+                <Skeleton className="h-9 w-full rounded-md sm:max-w-xs" />
+                <div className="flex flex-wrap gap-1.5">
+                  <Skeleton className="h-6 w-[68px] rounded-pill" />
+                  <Skeleton className="h-6 w-[86px] rounded-pill" />
+                  <Skeleton className="h-6 w-[86px] rounded-pill" />
+                </div>
               </div>
-              <div role="group" aria-label="Filter domains" className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    ['all', 'All', counts.all],
-                    ['enabled', 'Enabled', counts.enabled],
-                    ['disabled', 'Disabled', counts.disabled],
-                  ] as const
-                ).map(([id, label, count]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    aria-pressed={filter === id}
-                    onClick={() => setFilter(id)}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-pill border px-2.5 py-1 text-xs transition-colors duration-[var(--ez-motion-fast)]',
-                      filter === id
-                        ? 'border-accent/50 bg-accent-soft text-accent-text'
-                        : 'border-line text-muted hover:border-line-strong hover:text-ink'
-                    )}
-                  >
-                    {label}
-                    <span
-                      className={cn(
-                        'rounded-pill px-1 text-2xs',
-                        filter === id ? 'bg-accent/15' : 'bg-inset text-faint'
-                      )}
-                    >
-                      {count}
-                    </span>
-                  </button>
+              <div className="divide-y divide-line">
+                {[0, 1, 2, 3].map((key) => (
+                  <div key={key} className="flex items-center gap-3 px-4 py-3">
+                    <Skeleton className="size-2.5 shrink-0 rounded-full" />
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <Skeleton className="h-3.5 w-48 max-w-[65%] rounded" />
+                      <Skeleton className="h-3 w-32 max-w-[45%] rounded" />
+                    </div>
+                    <Skeleton className="h-5 w-16 rounded-pill" />
+                  </div>
                 ))}
               </div>
-            </div>
+            </Card>
+          </PageSkeleton>
+        }
+      >
+        {!data ? (
+          <ErrorState error={resource.error} onRetry={resource.reload} />
+        ) : data.length === 0 ? (
+          <Card>
+            <EmptyState
+              icon={<Globe2 className="size-5" aria-hidden="true" />}
+              title="No domains yet"
+              description="Add a domain and Easy DevOps writes its nginx config, tests it, and reloads nginx."
+              action={
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<Plus className="size-3.5" aria-hidden="true" />}
+                  onClick={openCreate}
+                >
+                  Add your first domain
+                </Button>
+              }
+            />
+          </Card>
+        ) : (
+          <div className="space-y-3">
+            {resource.error && (
+              <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
+                Showing the last known list. {resource.error.message}{' '}
+                <button
+                  type="button"
+                  className="font-medium text-ink underline-offset-2 hover:underline"
+                  onClick={resource.reload}
+                >
+                  Try again
+                </button>
+              </div>
+            )}
 
-            {visible.length === 0 ? (
-              <EmptyState
-                title="No domains match"
-                description="Try a different search or show all domains."
-                action={
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setQuery('');
-                      setFilter('all');
-                    }}
-                  >
-                    Clear filters
-                  </Button>
-                }
-              />
-            ) : (
-              <ul className="divide-y divide-line">
-                {visible.map((domain) => {
-                  const entry = health.get(domain.name);
-                  const down = entry?.up === false;
-                  const busyHere = pending?.name === domain.name;
-                  const action = busyHere ? pending?.action : null;
-                  return (
-                    <li
-                      key={domain.name}
+            <Card className="overflow-hidden">
+              <div className="flex flex-col gap-3 border-b border-line p-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="relative w-full sm:max-w-xs">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-faint"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    aria-label="Search domains"
+                    placeholder="Search domain or backend…"
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    className="h-9 w-full rounded-md border border-line bg-canvas pl-8 pr-3 text-sm text-ink placeholder:text-faint transition-colors duration-[var(--ez-motion-fast)] hover:border-line-strong focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/25"
+                  />
+                </div>
+                <div role="group" aria-label="Filter domains" className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['all', 'All', counts.all],
+                      ['enabled', 'Enabled', counts.enabled],
+                      ['disabled', 'Disabled', counts.disabled],
+                    ] as const
+                  ).map(([id, label, count]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={filter === id}
+                      onClick={() => setFilter(id)}
                       className={cn(
-                        'group flex flex-col gap-2.5 px-4 py-3 transition-colors duration-[var(--ez-motion-fast)] hover:bg-raised/40 sm:flex-row sm:items-center sm:gap-4',
-                        !domain.enabled && 'opacity-60'
+                        'inline-flex items-center gap-1.5 rounded-pill border px-2.5 py-1 text-xs transition-colors duration-[var(--ez-motion-fast)]',
+                        filter === id
+                          ? 'border-accent/50 bg-accent-soft text-accent-text'
+                          : 'border-line text-muted hover:border-line-strong hover:text-ink'
                       )}
                     >
-                      <div className="flex min-w-0 flex-1 items-start gap-3">
-                        <StatusDot
-                          tone={!domain.enabled ? 'neutral' : down ? 'bad' : 'ok'}
-                          pulse={domain.enabled && !down}
-                          className="mt-1.5"
-                        />
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openEdit(domain.name)}
-                              className="max-w-full truncate text-left font-mono text-sm font-semibold text-ink transition-colors hover:text-accent-text"
-                            >
-                              {domain.name}
-                            </button>
-                            {domain.wildcard && <Badge tone="accent">wildcard</Badge>}
-                            {domain.www && <Badge tone="neutral">www</Badge>}
-                            {!domain.enabled && <Badge tone="neutral">disabled</Badge>}
-                            {domain.sslPathWarning && (
-                              <span
-                                className="inline-flex"
-                                title="Certificate paths contain backslashes, which nginx on Windows can fail to load. Open and save this domain to regenerate them with forward slashes."
+                      {label}
+                      <span
+                        className={cn(
+                          'inline-block min-w-4 rounded-pill px-1 text-center text-2xs tabular-nums',
+                          filter === id ? 'bg-accent/15' : 'bg-inset text-faint'
+                        )}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {visible.length === 0 ? (
+                <EmptyState
+                  title="No domains match"
+                  description="Try a different search or show all domains."
+                  action={
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setQuery('');
+                        setFilter('all');
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  }
+                />
+              ) : (
+                <ul className="divide-y divide-line">
+                  {visible.map((domain) => {
+                    const entry = health.get(domain.name);
+                    const down = entry?.up === false;
+                    const busyHere = pending?.name === domain.name;
+                    const action = busyHere ? pending?.action : null;
+                    return (
+                      <li
+                        key={domain.name}
+                        className={cn(
+                          'group flex flex-col gap-2.5 px-4 py-3 transition-colors duration-[var(--ez-motion-fast)] hover:bg-raised/40 sm:flex-row sm:items-center sm:gap-4',
+                          !domain.enabled && 'opacity-60'
+                        )}
+                      >
+                        <div className="flex min-w-0 flex-1 items-start gap-3">
+                          <StatusDot
+                            tone={!domain.enabled ? 'neutral' : down ? 'bad' : 'ok'}
+                            pulse={domain.enabled && !down}
+                            className="mt-1.5"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openEdit(domain.name)}
+                                className="max-w-full truncate text-left font-mono text-sm font-semibold text-ink transition-colors hover:text-accent-text"
                               >
-                                <Badge tone="warn">
-                                  <ShieldAlert className="size-3" aria-hidden="true" />
-                                  Backslash cert paths
-                                </Badge>
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
-                            <span className="max-w-full truncate font-mono">
-                              {targetLabel(domain)}
-                            </span>
-                            {domain.ssl.enabled && domain.ssl.redirect && (
-                              <>
-                                <span className="text-faint" aria-hidden="true">
-                                  ·
+                                {domain.name}
+                              </button>
+                              {domain.wildcard && <Badge tone="accent">wildcard</Badge>}
+                              {domain.www && <Badge tone="neutral">www</Badge>}
+                              {!domain.enabled && <Badge tone="neutral">disabled</Badge>}
+                              {domain.sslPathWarning && (
+                                <span
+                                  className="inline-flex"
+                                  title="Certificate paths contain backslashes, which nginx on Windows can fail to load. Open and save this domain to regenerate them with forward slashes."
+                                >
+                                  <Badge tone="warn">
+                                    <ShieldAlert className="size-3" aria-hidden="true" />
+                                    Backslash cert paths
+                                  </Badge>
                                 </span>
-                                <span>HTTP redirects to HTTPS</span>
-                              </>
-                            )}
+                              )}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
+                              <span className="max-w-full truncate font-mono">
+                                {targetLabel(domain)}
+                              </span>
+                              {domain.ssl.enabled && domain.ssl.redirect && (
+                                <>
+                                  <span className="text-faint" aria-hidden="true">
+                                    ·
+                                  </span>
+                                  <span>HTTP redirects to HTTPS</span>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
-                      </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5 pl-7 sm:w-52 sm:shrink-0 sm:pl-0">
-                        <SslBadge domain={domain} />
-                        <HealthBadge entry={entry} />
-                      </div>
+                        <div className="flex flex-wrap items-center gap-1.5 pl-7 sm:w-52 sm:shrink-0 sm:pl-0">
+                          <SslBadge domain={domain} />
+                          <HealthBadge entry={entry} />
+                        </div>
 
-                      <div className="flex shrink-0 items-center justify-end gap-1 pl-7 sm:pl-0">
-                        <IconButton
-                          label={domain.enabled ? `Disable ${domain.name}` : `Enable ${domain.name}`}
-                          size="sm"
-                          disabled={busyHere}
-                          onClick={() => toggleDomain(domain)}
-                          className="text-muted hover:text-ink"
-                        >
-                          {action === 'toggle' ? (
-                            <Loader2 className="spin size-3.5" aria-hidden="true" />
-                          ) : domain.enabled ? (
-                            <PowerOff className="size-3.5" aria-hidden="true" />
-                          ) : (
-                            <Power className="size-3.5" aria-hidden="true" />
-                          )}
-                        </IconButton>
-                        <IconButton
-                          label={`Reload nginx for ${domain.name}`}
-                          size="sm"
-                          disabled={busyHere}
-                          onClick={() => reloadDomain(domain)}
-                          className="text-muted hover:text-ink"
-                        >
-                          {action === 'reload' ? (
-                            <Loader2 className="spin size-3.5" aria-hidden="true" />
-                          ) : (
-                            <RefreshCw className="size-3.5" aria-hidden="true" />
-                          )}
-                        </IconButton>
-                        <IconButton
-                          label={`Edit ${domain.name}`}
-                          size="sm"
-                          onClick={() => openEdit(domain.name)}
-                          className="text-muted hover:text-accent-text"
-                        >
-                          <Pencil className="size-3.5" aria-hidden="true" />
-                        </IconButton>
-                        <IconButton
-                          label={`Delete ${domain.name}`}
-                          size="sm"
-                          onClick={() => requestDelete(domain)}
-                          className="text-muted hover:text-bad"
-                        >
-                          <Trash2 className="size-3.5" aria-hidden="true" />
-                        </IconButton>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </Card>
-        </div>
-      )}
+                        <div className="flex shrink-0 items-center justify-end gap-1 pl-7 sm:pl-0">
+                          <IconButton
+                            label={domain.enabled ? `Disable ${domain.name}` : `Enable ${domain.name}`}
+                            size="sm"
+                            disabled={busyHere}
+                            onClick={() => toggleDomain(domain)}
+                            className="text-muted hover:text-ink"
+                          >
+                            {action === 'toggle' ? (
+                              <Loader2 className="spin size-3.5" aria-hidden="true" />
+                            ) : domain.enabled ? (
+                              <PowerOff className="size-3.5" aria-hidden="true" />
+                            ) : (
+                              <Power className="size-3.5" aria-hidden="true" />
+                            )}
+                          </IconButton>
+                          <IconButton
+                            label={`Reload nginx for ${domain.name}`}
+                            size="sm"
+                            disabled={busyHere}
+                            onClick={() => reloadDomain(domain)}
+                            className="text-muted hover:text-ink"
+                          >
+                            {action === 'reload' ? (
+                              <Loader2 className="spin size-3.5" aria-hidden="true" />
+                            ) : (
+                              <RefreshCw className="size-3.5" aria-hidden="true" />
+                            )}
+                          </IconButton>
+                          <IconButton
+                            label={`Edit ${domain.name}`}
+                            size="sm"
+                            onClick={() => openEdit(domain.name)}
+                            className="text-muted hover:text-accent-text"
+                          >
+                            <Pencil className="size-3.5" aria-hidden="true" />
+                          </IconButton>
+                          <IconButton
+                            label={`Delete ${domain.name}`}
+                            size="sm"
+                            onClick={() => requestDelete(domain)}
+                            className="text-muted hover:text-bad"
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                          </IconButton>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </Card>
+          </div>
+        )}
+      </ContentTransition>
 
       {editor && (
         <DomainFormModal

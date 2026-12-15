@@ -9,6 +9,7 @@ import { Card, CardBody, CardFooter, CardHeader } from '../ui/Card';
 import { Badge, type Tone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { Collapsible } from '../ui/Collapsible';
+import { ContentTransition } from '../ui/ContentTransition';
 import { CopyButton } from '../ui/CopyButton';
 import {
   ErrorState,
@@ -292,14 +293,7 @@ export function UpdatePanel() {
         </CardBody>
       );
     }
-    if (!check.data) {
-      return (
-        <CardBody className="space-y-3">
-          <Skeleton className="h-5 w-56" />
-          <Skeleton className="h-20 rounded-md" />
-        </CardBody>
-      );
-    }
+    if (!check.data) return null;
 
     const { source, latest, reachable, updateAvailable } = check.data;
     const activeRun = running && run;
@@ -494,7 +488,18 @@ export function UpdatePanel() {
           </Button>
         }
       />
-      {content}
+      <ContentTransition
+        transitionKey="update"
+        ready={check.data != null || check.error != null}
+        skeleton={
+          <CardBody className="space-y-3">
+            <Skeleton className="h-5 w-56" />
+            <Skeleton className="h-20 rounded-md" />
+          </CardBody>
+        }
+      >
+        {content}
+      </ContentTransition>
       {check.loading && check.data && (
         <div className="flex items-center gap-2 border-t border-line px-4 py-2 text-2xs text-faint sm:px-5">
           <Spinner />

@@ -38,6 +38,7 @@ import { useLocalChange } from '../hooks/useLocalChange';
 import { PageHeader } from '../components/layout/PageHeader';
 import { Card } from '../components/ui/Card';
 import { Collapsible } from '../components/ui/Collapsible';
+import { ContentTransition } from '../components/ui/ContentTransition';
 import { Badge, StatusDot, type Tone } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
@@ -314,7 +315,7 @@ export function SslPage() {
         description="Let’s Encrypt certificates managed by this installation. Renewals keep nginx running where possible."
         meta={
           certs ? (
-            <span className="text-2xs text-faint">
+            <span className="text-2xs tabular-nums text-faint">
               {pluralize(counts.total, 'certificate')} · {counts.valid} valid
               {counts.notIssued > 0 ? ` · ${counts.notIssued} not issued` : ''}
             </span>
@@ -353,185 +354,208 @@ export function SslPage() {
         }
       />
 
-      {attention && (
-        <InlineAlert
-          tone={counts.expired > 0 || counts.unreadable > 0 ? 'danger' : 'warning'}
-          title="Certificates need attention"
-          className="mb-4"
-        >
-          {[
-            counts.expired > 0 ? `${counts.expired} expired` : null,
-            counts.expiring > 0 ? `${counts.expiring} expiring within 30 days` : null,
-            counts.unreadable > 0 ? `${counts.unreadable} unreadable` : null,
-          ]
-            .filter(Boolean)
-            .join(' · ')}
-          . Renewing uses the same domain; an unreadable certificate is replaced by a freshly
-          issued one.
-        </InlineAlert>
-      )}
-
-      {resource.error && !certs ? (
-        <ErrorState error={resource.error} onRetry={resource.reload} />
-      ) : !certs ? (
-        <PageSkeleton>
-          <Skeleton className="h-14 rounded-lg" />
-          <Skeleton className="h-[280px] rounded-lg" />
-        </PageSkeleton>
-      ) : certs.length === 0 ? (
-        <Card>
-          <EmptyState
-            icon={<ShieldCheck className="size-5" aria-hidden="true" />}
-            title="No certificates yet"
-            description="Issue a Let’s Encrypt certificate for a domain, then point the domain’s SSL settings at its files."
-            action={
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Plus className="size-3.5" aria-hidden="true" />}
-                onClick={openIssue}
+      <ContentTransition
+        transitionKey="page"
+        ready={certs != null || resource.error != null}
+        skeleton={
+          <PageSkeleton>
+            <Card className="overflow-hidden">
+              {[0, 1, 2, 3].map((key) => (
+                <div
+                  key={key}
+                  className="flex items-center gap-3 border-b border-line/60 px-4 py-3 last:border-0 sm:gap-4"
+                >
+                  <Skeleton className="size-2.5 shrink-0 rounded-full" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <Skeleton className="h-3.5 w-40 max-w-[60%] rounded" />
+                    <Skeleton className="h-3 w-56 max-w-[75%] rounded" />
+                  </div>
+                  <Skeleton className="h-5 w-16 rounded-pill" />
+                  <Skeleton className="h-7 w-16 rounded-md" />
+                </div>
+              ))}
+            </Card>
+          </PageSkeleton>
+        }
+      >
+        {!certs ? (
+          <ErrorState error={resource.error} onRetry={resource.reload} />
+        ) : (
+          <>
+            {attention && (
+              <InlineAlert
+                tone={counts.expired > 0 || counts.unreadable > 0 ? 'danger' : 'warning'}
+                title="Certificates need attention"
+                className="mb-4"
               >
-                Issue a certificate
-              </Button>
-            }
-          />
-        </Card>
-      ) : (
-        <div className="space-y-3">
-          {resource.error && (
-            <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
-              Showing the last known list. {resource.error.message}{' '}
-              <button
-                type="button"
-                className="font-medium text-ink underline-offset-2 hover:underline"
-                onClick={resource.reload}
-              >
-                Try again
-              </button>
-            </div>
-          )}
+                {[
+                  counts.expired > 0 ? `${counts.expired} expired` : null,
+                  counts.expiring > 0 ? `${counts.expiring} expiring within 30 days` : null,
+                  counts.unreadable > 0 ? `${counts.unreadable} unreadable` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+                . Renewing uses the same domain; an unreadable certificate is replaced by a freshly
+                issued one.
+              </InlineAlert>
+            )}
+            {certs.length === 0 ? (
+              <Card>
+                <EmptyState
+                  icon={<ShieldCheck className="size-5" aria-hidden="true" />}
+                  title="No certificates yet"
+                  description="Issue a Let’s Encrypt certificate for a domain, then point the domain’s SSL settings at its files."
+                  action={
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon={<Plus className="size-3.5" aria-hidden="true" />}
+                      onClick={openIssue}
+                    >
+                      Issue a certificate
+                    </Button>
+                  }
+                />
+              </Card>
+            ) : (
+              <div className="space-y-3">
+                {resource.error && (
+                  <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
+                    Showing the last known list. {resource.error.message}{' '}
+                    <button
+                      type="button"
+                      className="font-medium text-ink underline-offset-2 hover:underline"
+                      onClick={resource.reload}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                )}
 
-          <Card className="overflow-hidden">
-            <ul className="divide-y divide-line">
-              {certs.map((cert) => {
-                const status = CERT_STATUS[cert.status] ?? {
-                  label: cert.status,
-                  tone: 'neutral' as Tone,
-                };
-                const busyHere = renewing === cert.domain;
-                const unreadable = isUnreadable(cert.status);
-                const notIssued = cert.status === 'not_issued';
-                return (
-                  <li
-                    key={cert.domain}
-                    className="flex flex-col gap-2.5 px-4 py-3 transition-colors duration-[var(--ez-motion-fast)] hover:bg-raised/40 sm:flex-row sm:items-center sm:gap-4"
-                  >
-                    <div className="flex min-w-0 flex-1 items-start gap-3">
-                      <StatusDot
-                        tone={status.tone}
-                        pulse={cert.status === 'valid'}
-                        className="mt-1.5"
-                      />
-                      <div className="min-w-0">
-                        <div className="truncate font-mono text-sm font-semibold text-ink">
-                          {cert.domain}
-                        </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
-                          {unreadable ? (
-                            <span>Certificate files are unreadable</span>
-                          ) : notIssued ? (
-                            <span>No certificate has been issued for this domain yet</span>
-                          ) : (
-                            <>
-                              <span>Expires {formatDate(cert.expiry)}</span>
-                              <span className="text-faint" aria-hidden="true">
-                                ·
-                              </span>
-                              <span
-                                className={cn('font-mono font-medium', daysTone(cert.daysLeft))}
+                <Card className="overflow-hidden">
+                  <ul className="divide-y divide-line">
+                    {certs.map((cert) => {
+                      const status = CERT_STATUS[cert.status] ?? {
+                        label: cert.status,
+                        tone: 'neutral' as Tone,
+                      };
+                      const busyHere = renewing === cert.domain;
+                      const unreadable = isUnreadable(cert.status);
+                      const notIssued = cert.status === 'not_issued';
+                      return (
+                        <li
+                          key={cert.domain}
+                          className="flex flex-col gap-2.5 px-4 py-3 transition-colors duration-[var(--ez-motion-fast)] hover:bg-raised/40 sm:flex-row sm:items-center sm:gap-4"
+                        >
+                          <div className="flex min-w-0 flex-1 items-start gap-3">
+                            <StatusDot
+                              tone={status.tone}
+                              pulse={cert.status === 'valid'}
+                              className="mt-1.5"
+                            />
+                            <div className="min-w-0">
+                              <div className="truncate font-mono text-sm font-semibold text-ink">
+                                {cert.domain}
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
+                                {unreadable ? (
+                                  <span>Certificate files are unreadable</span>
+                                ) : notIssued ? (
+                                  <span>No certificate has been issued for this domain yet</span>
+                                ) : (
+                                  <>
+                                    <span>Expires {formatDate(cert.expiry)}</span>
+                                    <span className="text-faint" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span
+                                      className={cn('font-mono font-medium', daysTone(cert.daysLeft))}
+                                    >
+                                      {cert.daysLeft !== null
+                                        ? cert.daysLeft < 0
+                                          ? `${Math.abs(cert.daysLeft)}d overdue`
+                                          : `${cert.daysLeft}d`
+                                        : formatDaysLeft(cert.daysLeft)}
+                                    </span>
+                                    {cert.autoRenew && cert.autoRenew !== 'off' && (
+                                      <>
+                                        <span className="text-faint" aria-hidden="true">
+                                          ·
+                                        </span>
+                                        <span
+                                          title={
+                                            cert.autoRenew === 'auto'
+                                              ? 'The background service renews this certificate on its own.'
+                                              : cert.autoRenew === 'manual'
+                                                ? 'DNS-validated (wildcard) certificates need a TXT record added by hand, so they are not renewed automatically.'
+                                                : 'No enabled domain serves this certificate, so it is not renewed automatically.'
+                                          }
+                                          className={cert.autoRenew === 'manual' ? 'text-warn' : undefined}
+                                        >
+                                          {cert.autoRenew === 'auto'
+                                            ? `Auto-renews ${cert.autoRenewDays ?? 7}d before expiry`
+                                            : cert.autoRenew === 'manual'
+                                              ? 'Manual renewal (DNS)'
+                                              : 'Not in use'}
+                                        </span>
+                                      </>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 pl-7 sm:w-28 sm:shrink-0 sm:pl-0">
+                            <Badge tone={status.tone} dot>
+                              {status.label}
+                            </Badge>
+                          </div>
+
+                          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 pl-7 sm:pl-0">
+                            {notIssued ? (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={renewing !== null || removing !== null}
+                                onClick={() => openIssueFor(cert.domain)}
                               >
-                                {cert.daysLeft !== null
-                                  ? cert.daysLeft < 0
-                                    ? `${Math.abs(cert.daysLeft)}d overdue`
-                                    : `${cert.daysLeft}d`
-                                  : formatDaysLeft(cert.daysLeft)}
-                              </span>
-                              {cert.autoRenew && cert.autoRenew !== 'off' && (
-                                <>
-                                  <span className="text-faint" aria-hidden="true">
-                                    ·
-                                  </span>
-                                  <span
-                                    title={
-                                      cert.autoRenew === 'auto'
-                                        ? 'The background service renews this certificate on its own.'
-                                        : cert.autoRenew === 'manual'
-                                          ? 'DNS-validated (wildcard) certificates need a TXT record added by hand, so they are not renewed automatically.'
-                                          : 'No enabled domain serves this certificate, so it is not renewed automatically.'
-                                    }
-                                    className={cert.autoRenew === 'manual' ? 'text-warn' : undefined}
-                                  >
-                                    {cert.autoRenew === 'auto'
-                                      ? `Auto-renews ${cert.autoRenewDays ?? 7}d before expiry`
-                                      : cert.autoRenew === 'manual'
-                                        ? 'Manual renewal (DNS)'
-                                        : 'Not in use'}
-                                  </span>
-                                </>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 pl-7 sm:w-28 sm:shrink-0 sm:pl-0">
-                      <Badge tone={status.tone} dot>
-                        {status.label}
-                      </Badge>
-                    </div>
-
-                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5 pl-7 sm:pl-0">
-                      {notIssued ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={renewing !== null || removing !== null}
-                          onClick={() => openIssueFor(cert.domain)}
-                        >
-                          Issue
-                        </Button>
-                      ) : (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          loading={busyHere}
-                          disabled={renewing !== null || removing !== null}
-                          onClick={() => renewOne(cert)}
-                        >
-                          Renew
-                        </Button>
-                      )}
-                      {unreadable && (
-                        <Button
-                          variant="dangerGhost"
-                          size="sm"
-                          icon={<Trash2 className="size-3.5" aria-hidden="true" />}
-                          loading={removing === cert.domain}
-                          disabled={renewing !== null || removing !== null}
-                          onClick={() => removeOne(cert)}
-                        >
-                          Delete
-                        </Button>
-                      )}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          </Card>
-        </div>
-      )}
+                                Issue
+                              </Button>
+                            ) : (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                loading={busyHere}
+                                disabled={renewing !== null || removing !== null}
+                                onClick={() => renewOne(cert)}
+                              >
+                                Renew
+                              </Button>
+                            )}
+                            {unreadable && (
+                              <Button
+                                variant="dangerGhost"
+                                size="sm"
+                                icon={<Trash2 className="size-3.5" aria-hidden="true" />}
+                                loading={removing === cert.domain}
+                                disabled={renewing !== null || removing !== null}
+                                onClick={() => removeOne(cert)}
+                              >
+                                Delete
+                              </Button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </Card>
+              </div>
+            )}
+          </>
+        )}
+      </ContentTransition>
 
       {issueOpen && (
         <IssueCertificateModal

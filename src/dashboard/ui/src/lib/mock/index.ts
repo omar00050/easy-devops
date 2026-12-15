@@ -436,7 +436,20 @@ function notifyServiceChanged(): void {
 }
 
 function delay(ms?: number): Promise<void> {
-  const wait = ms ?? 140 + Math.random() * 180;
+  let preset = ms;
+  if (preset === undefined) {
+    // Browser review of slow loads only: `localStorage['ez-mock-delay']` (ms)
+    // overrides the default. Mock mode only; the production build never runs
+    // this adapter.
+    try {
+      const raw = window.localStorage.getItem('ez-mock-delay');
+      const parsed = raw === null ? Number.NaN : Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0) preset = parsed;
+    } catch {
+      /* localStorage can be unavailable. */
+    }
+  }
+  const wait = preset ?? 140 + Math.random() * 180;
   return new Promise((resolve) => setTimeout(resolve, wait));
 }
 
