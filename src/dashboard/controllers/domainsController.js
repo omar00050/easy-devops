@@ -17,6 +17,17 @@ import {
 } from '../../core/validators.js';
 import { getDomainNotifConfig, saveDomainNotifConfig } from '../../core/domainNotifier.js';
 import { renameWithRetryAsync } from '../../core/atomicState.js';
+import { isAccessDenied, sendAccessDenied } from '../lib/accessErrors.js';
+
+function sendHandEdited(res, error) {
+  return res.status(409).json({
+    error: 'hand_edited',
+    code: 'hand_edited',
+    message: error?.message ?? 'The nginx config for this domain was edited by hand.',
+    fix: 'Save with overwrite: true to replace the generated config, or keep the manual version '
+      + '(it is backed up first).',
+  });
+}
 
 /**
  * Maps a failed writeConfWithTest() result to an API error body, preserving
@@ -32,6 +43,10 @@ function applyErrorResponse(applied) {
     };
   }
   return { error: 'nginx config test failed', details: applied.error, output };
+}
+
+function isAppliedAccessDenied(applied) {
+  return isAccessDenied({ message: `${applied?.error ?? ''}\n${applied?.output ?? ''}` });
 }
 
 function certMissingBody({ certPath, keyPath }) {
@@ -81,6 +96,7 @@ class DomainsController {
       );
       res.json(result);
     } catch (error) {
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -179,6 +195,12 @@ class DomainsController {
         // retries once with escaped backslash cert paths before rolling back.
         const applied = await writeConfWithTest(domain);
         if (!applied.ok) {
+          if (isAppliedAccessDenied(applied)) {
+            return sendAccessDenied(
+              new Error(applied.output || applied.error || 'EACCES: permission denied'),
+              res,
+            );
+          }
           return res.status(500).json(applyErrorResponse(applied));
         }
 
@@ -196,6 +218,8 @@ class DomainsController {
         return res.status(201).json({ ...domain, notifications: getDomainNotifConfig(domain.name) });
       });
     } catch (error) {
+      if (error?.code === 'hand_edited') return sendHandEdited(res, error);
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -246,8 +270,9 @@ class DomainsController {
           return res.status(404).json({ error: `Domain not found: ${name}` });
         }
 
-        // name is immutable — merge everything except name, configFile, and notifications
-        const { name: _ignored, configFile: _cf, notifications, ...updates } = body;
+        // name is immutable — merge everything except name, configFile, notifications and the overwrite flag
+        const { name: _ignored, configFile: _cf, notifications, overwrite, ...updates } = body;
+        const allowOverwrite = overwrite === true;
 
         // Deep merge nested objects
         const updatedDomain = {
@@ -271,8 +296,14 @@ class DomainsController {
 
         // Shared core apply — snapshots the current file and restores it exactly
         // if every attempt fails, so no .bak juggling is needed here.
-        const applied = await writeConfWithTest(updatedDomain);
+        const applied = await writeConfWithTest(updatedDomain, { overwrite: allowOverwrite });
         if (!applied.ok) {
+          if (isAppliedAccessDenied(applied)) {
+            return sendAccessDenied(
+              new Error(applied.output || applied.error || 'EACCES: permission denied'),
+              res,
+            );
+          }
           return res.status(500).json(applyErrorResponse(applied));
         }
 
@@ -291,6 +322,8 @@ class DomainsController {
         return res.json({ ...updatedDomain, notifications: getDomainNotifConfig(name) });
       });
     } catch (error) {
+      if (error?.code === 'hand_edited') return sendHandEdited(res, error);
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -312,6 +345,7 @@ class DomainsController {
             await fs.unlink(domain.configFile);
           } catch (err) {
             if (err.code !== 'ENOENT') {
+              if (sendAccessDenied(err, res)) return;
               return res.status(500).json({ error: 'Failed to delete conf file', details: err.message });
             }
           }
@@ -332,6 +366,7 @@ class DomainsController {
         });
       });
     } catch (error) {
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -362,6 +397,7 @@ class DomainsController {
         try {
           await renameWithRetryAsync(enabledPath, disabledPath);
         } catch (err) {
+          if (sendAccessDenied(err, res)) return;
           return res.status(500).json({ error: 'Failed to rename config file', details: err.message });
         }
 
@@ -379,6 +415,7 @@ class DomainsController {
         try {
           await renameWithRetryAsync(disabledPath, enabledPath);
         } catch (err) {
+          if (sendAccessDenied(err, res)) return;
           return res.status(500).json({ error: 'Failed to rename config file', details: err.message });
         }
 
@@ -388,6 +425,9 @@ class DomainsController {
           // Roll back rename
           await renameWithRetryAsync(enabledPath, disabledPath).catch(() => {});
           const output = testResult.stderr || testResult.stdout;
+          if (isAccessDenied({ message: output })) {
+            return sendAccessDenied(new Error(output), res);
+          }
           const error = !isWindows && output.includes('password is required')
             ? 'Linux permissions not configured. Open Settings → Setup Linux Permissions.'
             : 'nginx config test failed';
@@ -404,6 +444,7 @@ class DomainsController {
         return res.json({ enabled: true });
       }
     } catch (error) {
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -421,6 +462,9 @@ class DomainsController {
       const testResult = await run(testCmd, { cwd: nginxDir });
       if (!isNginxTestOk(testResult)) {
         const output = testResult.stderr || testResult.stdout;
+        if (isAccessDenied({ message: output })) {
+          return sendAccessDenied(new Error(output), res);
+        }
         const error = !isWindows && output.includes('password is required')
           ? 'Linux permissions not configured. Open Settings → Setup Linux Permissions.'
           : 'nginx config test failed';
@@ -431,6 +475,9 @@ class DomainsController {
       const reloadResult = await run(reloadCmd, { cwd: nginxDir });
       if (!reloadResult.success) {
         const output = reloadResult.stderr || reloadResult.stdout;
+        if (isAccessDenied({ message: output })) {
+          return sendAccessDenied(new Error(output), res);
+        }
         const error = !isWindows && output.includes('password is required')
           ? 'Linux permissions not configured. Open Settings → Setup Linux Permissions.'
           : 'nginx reload failed';
@@ -439,6 +486,7 @@ class DomainsController {
 
       res.json({ message: 'nginx reloaded successfully' });
     } catch (error) {
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -448,6 +496,7 @@ class DomainsController {
       const config = getDomainNotifConfig(req.params.name);
       res.json(config);
     } catch (error) {
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -467,6 +516,7 @@ class DomainsController {
       // an unknown name is not an error: the answer is simply "not found".
       res.json(await findCertificateForDomain(name));
     } catch (error) {
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }
@@ -479,6 +529,7 @@ class DomainsController {
       if (error.message?.startsWith('Invalid') || error.message?.startsWith('Config') || error.message?.startsWith('Entry')) {
         return res.status(400).json({ error: error.message });
       }
+      if (sendAccessDenied(error, res)) return;
       next(error);
     }
   }

@@ -18,11 +18,12 @@ import { listAllCerts } from './cert-reader.js';
 import { findCertificateForDomain } from './cert-suggest.js';
 import { findDomain } from './domains-db.js';
 import { deleteCertificate } from './cert-usage.js';
+import { addChallengeLocation } from './nginx-apply.js';
 import { validateDomainName } from './validators.js';
 
 /** Shape shared by every SSL result so the Hub can render it uniformly. */
 function issuanceResult(domain, result) {
-  return {
+  const out = {
     ok: Boolean(result?.success),
     domain,
     error: result?.success ? null : (result?.error?.cause ?? 'Certificate operation failed'),
@@ -32,6 +33,15 @@ function issuanceResult(domain, result) {
     staging: Boolean(result?.staging),
     summary: describeIssuance(result),
   };
+  // A standalone attempt that would stop nginx is refused until the Hub sends
+  // allowStop: true. Surface the code, reason and fix so the Hub can ask.
+  if (!result?.success && (result?.code === 'needs_stop_confirmation'
+    || result?.error?.code === 'needs_stop_confirmation')) {
+    out.code = 'needs_stop_confirmation';
+    out.reason = result?.reason ?? result?.error?.cause ?? null;
+    out.fix = result?.error?.fix ?? null;
+  }
+  return out;
 }
 
 /**
@@ -120,8 +130,15 @@ export async function handleHubSslCommand(payload, options = {}) {
     onProgress = null,
     recheck = null,
     issueFn = issueCertificate,
+    renewFn = renewCertificate,
+    listCertsFn = listAllCerts,
     suggestFn = findCertificateForDomain,
+    deleteFn = deleteCertificate,
+    addChallengeLocationFn = addChallengeLocation,
   } = options ?? {};
+  // Only an explicit boolean true lets standalone stop nginx. A truthy string
+  // or number must never be enough for a brief outage.
+  const allowStop = payload?.allowStop === true;
   const config = loadConfig();
   const authorize = () => {
     if (typeof recheck === 'function') recheck();
@@ -143,10 +160,11 @@ export async function handleHubSslCommand(payload, options = {}) {
       // (a `www` certificate stays a `www` certificate), prepares the nginx
       // config, and reloads nginx afterwards.
       authorize();
-      const result = await renewCertificate(domain, {
+      const result = await renewFn(domain, {
         email: config.acmeEmail,
         opId: payload?.opId,
         onProgress: progressFor(domain),
+        allowStop,
       });
       const out = renewalResult(domain, result);
       if (out.ok) bumpHubRevision();
@@ -158,7 +176,7 @@ export async function handleHubSslCommand(payload, options = {}) {
     case 'renewAll': {
       if (!config.acmeEmail) return { ok: false, error: 'No acmeEmail configured on this server.' };
 
-      const certs = await listAllCerts();
+      const certs = await listCertsFn();
       const expiring = certs.filter((c) => c.daysLeft !== null && c.daysLeft < 30);
       if (expiring.length === 0) return { ok: true, renewed: [], message: 'Nothing is expiring within 30 days.' };
 
@@ -166,10 +184,11 @@ export async function handleHubSslCommand(payload, options = {}) {
 
       for (const cert of expiring) {
         authorize();
-        const result = await renewCertificate(cert.domain, {
+        const result = await renewFn(cert.domain, {
           email: config.acmeEmail,
           opId: payload?.opId,
           onProgress: progressFor(cert.domain),
+          allowStop,
         });
         renewed.push(renewalResult(cert.domain, result));
       }
@@ -216,6 +235,7 @@ export async function handleHubSslCommand(payload, options = {}) {
         email: config.acmeEmail,
         opId: payload?.opId,
         onProgress: progressFor(domain),
+        allowStop,
       });
 
       const out = newCertificateResult(domain, result);
@@ -255,24 +275,65 @@ export async function handleHubSslCommand(payload, options = {}) {
     case 'delete': {
       if (!domain) return { ok: false, error: 'domain is required' };
 
+      const inUse = typeof payload?.inUse === 'string' ? payload.inUse : 'refuse';
+      const replacement = typeof payload?.replacement === 'string' && payload.replacement.trim()
+        ? payload.replacement.trim()
+        : null;
       authorize();
-      const outcome = await deleteCertificate(domain);
+      const outcome = await deleteFn(domain, { inUse, replacement });
       if (outcome.code === 'cert_not_found') {
         return { ok: false, code: 'cert_not_found', domain: outcome.domain, error: `No certificate named ${outcome.domain} on this server.` };
       }
       if (outcome.code === 'cert_in_use') {
-        const names = outcome.usedBy.length ? outcome.usedBy.join(', ') : 'an nginx config';
+        const usedBy = Array.isArray(outcome.usedBy) ? outcome.usedBy : [];
+        const names = usedBy.length ? usedBy.join(', ') : 'an nginx config';
         return {
           ok: false,
           code: 'cert_in_use',
           domain: outcome.domain,
-          usedBy: outcome.usedBy,
+          usedBy,
+          // Additive 1.4.10 fields: the domains to change and the choices the
+          // Hub can offer. The 1.4.9 code and usedBy are kept for older Hubs.
+          domains: Array.isArray(outcome.domains) ? outcome.domains : usedBy,
+          choices: Array.isArray(outcome.choices)
+            ? outcome.choices
+            : ['renew', 'replace', 'remove-https'],
           // File names and line numbers only: the Hub never receives config
           // contents or full paths.
-          references: outcome.references.map((r) => ({ file: path.basename(r.file), line: r.line })),
+          references: Array.isArray(outcome.references)
+            ? outcome.references.map((r) => ({ file: path.basename(r.file), line: r.line }))
+            : [],
           error:
             `Certificate for ${outcome.domain} is still used by ${names}. ` +
             'Disable SSL on those domains (or disable the domains) before deleting it.',
+        };
+      }
+      if (outcome.code === 'invalid_option') {
+        return {
+          ok: false,
+          code: 'invalid_option',
+          domain: outcome.domain ?? domain,
+          choices: ['refuse', 'remove-https', 'replace'],
+          error: outcome.error ?? `Unknown inUse choice "${inUse}". Use "refuse", "remove-https" or "replace".`,
+        };
+      }
+      if (outcome.code === 'replacement_mismatch') {
+        return {
+          ok: false,
+          code: 'replacement_mismatch',
+          domain: outcome.domain,
+          replacement: outcome.replacement ?? replacement,
+          uncovered: Array.isArray(outcome.uncovered) ? outcome.uncovered : [],
+          mismatches: Array.isArray(outcome.mismatches) ? outcome.mismatches : [],
+          error: outcome.error ?? 'The replacement certificate does not cover every affected domain.',
+        };
+      }
+      if (outcome.code === 'hand_edited') {
+        return {
+          ok: false,
+          code: 'hand_edited',
+          domain: outcome.domain,
+          error: outcome.error ?? 'An affected nginx config was edited by hand; nothing was changed.',
         };
       }
       if (outcome.code === 'cert_not_managed') {
@@ -284,13 +345,64 @@ export async function handleHubSslCommand(payload, options = {}) {
             ?? 'This certificate was not recorded as created by Easy DevOps, so it was not deleted.',
         };
       }
-      if (outcome.code === 'delete_failed') {
-        return { ok: false, code: 'delete_failed', domain: outcome.domain, error: outcome.detail };
+      if (outcome.code === 'delete_failed' || outcome.ok === false) {
+        return {
+          ok: false,
+          code: outcome.code ?? 'delete_failed',
+          domain: outcome.domain,
+          restored: outcome.restored ?? undefined,
+          error: outcome.detail ?? outcome.error ?? 'The certificate could not be deleted safely.',
+        };
       }
 
       bumpHubRevision();
       console.log('[hubAgent] ssl delete:', outcome.domain, 'OK');
-      return { ok: true, domain: outcome.domain, deleted: true };
+      const result = { ok: true, domain: outcome.domain, deleted: true };
+      if (outcome.action) result.action = outcome.action;
+      if (Array.isArray(outcome.changedDomains)) result.changedDomains = outcome.changedDomains;
+      if (Array.isArray(outcome.domains)) result.domains = outcome.domains;
+      return result;
+    }
+
+    // ── One-click challenge location fix (G.5) ────────────────────────────
+    case 'fixChallenge': {
+      if (!domain) return { ok: false, error: 'domain is required' };
+      const nameError = validateDomainName(domain);
+      if (nameError) return { ok: false, error: `Invalid domain name: ${nameError}` };
+
+      const confirm = payload?.confirm === true;
+      authorize();
+      const result = await addChallengeLocationFn(domain, { confirm });
+      if (!confirm) {
+        return {
+          ok: true,
+          domain,
+          confirm: false,
+          diff: typeof result?.diff === 'string' ? result.diff : '',
+          mode: result?.mode ?? null,
+          changed: result?.changed === true,
+        };
+      }
+      if (!result || result.ok === false) {
+        return {
+          ok: false,
+          domain,
+          confirm: true,
+          code: result?.code ?? 'fix_challenge_failed',
+          diff: typeof result?.diff === 'string' ? result.diff : '',
+          backupId: result?.backupId ?? null,
+          error: result?.error ?? 'Could not apply the challenge location fix.',
+        };
+      }
+      bumpHubRevision();
+      console.log('[hubAgent] ssl fixChallenge:', domain, 'OK');
+      return {
+        ok: true,
+        domain,
+        confirm: true,
+        diff: typeof result.diff === 'string' ? result.diff : '',
+        backupId: result.backupId ?? null,
+      };
     }
 
     default:

@@ -22,6 +22,7 @@ import { warmProbes } from './controllers/processesController.js';
 import { stopSslController } from './controllers/sslController.js';
 import { initSocket, stopSocket } from './socketManager.js';
 import { requireLocalRequest, isLoopbackAddress } from './lib/localRequest.js';
+import { actionLogMiddleware } from './lib/actionLogMiddleware.js';
 import { SessionFileStore } from './lib/sessionStore.js';
 import { startJobs } from '../core/jobs/index.js';
 import { startDaemonBridge, daemonStatus } from './lib/daemonBridge.js';
@@ -177,6 +178,12 @@ app.use(express.static(path.join(__dirname, 'public'), { index: false }));
  * rule in place until restart.
  */
 app.use('/api', requireLocalRequest(currentBinding));
+
+// Records local mutating actions (POST/PUT/DELETE that finish 2xx) for the
+// Hub's action log. Only an explicit route table is recorded; auth routes and
+// unlisted paths never are. Mounted before the routers, after the session
+// middleware, so it can read the session's username when one exists.
+app.use('/api', actionLogMiddleware());
 
 app.use('/api', authRouter);
 app.use('/api/domains', domainsRouter);

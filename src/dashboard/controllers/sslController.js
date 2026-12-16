@@ -6,15 +6,44 @@ import {
   describeCertificate,
   getAutoRenewSettings,
   getAutoRenewState,
+  failingRenewals,
   autoRenewPlan,
 } from '../../core/cert-renewal.js';
 import { describeIssuance, prepareDomainForHttpChallenge } from '../../core/ssl-issuer.js';
+import { addChallengeLocation } from '../../core/nginx-apply.js';
 import { resolveOpId } from '../../core/ssl/progress.js';
 import { publish } from '../../core/jobs/bus.js';
 import { findDomain, getDomains } from '../../core/domains-db.js';
 import { loadConfig } from '../../core/config.js';
 import { deleteCertificate } from '../../core/cert-usage.js';
+import { sendAccessDenied } from '../lib/accessErrors.js';
 import { promises as dns } from 'dns';
+
+function needsStop(result) {
+  return result?.code === 'needs_stop_confirmation'
+    || result?.error?.code === 'needs_stop_confirmation';
+}
+
+function needsStopBody(result, extra = {}) {
+  const reason = result?.reason
+    ?? result?.error?.cause
+    ?? 'Standalone mode stops nginx for a few seconds to answer the ACME HTTP-01 challenge.';
+  const fix = result?.error?.fix
+    ?? 'Confirm the brief nginx stop (SSL page → Renew, confirm the brief stop; CLI: pass --allow-stop; API: allowStop: true), then retry.';
+  return {
+    error: 'needs_stop_confirmation',
+    code: 'needs_stop_confirmation',
+    reason,
+    fix,
+    ...(result?.mode ? { mode: result.mode } : {}),
+    ...extra,
+  };
+}
+
+function handleSslError(error, res, next) {
+  if (sendAccessDenied(error, res)) return;
+  next(error);
+}
 
 // In-memory DNS challenge state
 // Keyed by domain name. Entries are cleaned up when the ACME process exits
@@ -83,6 +112,7 @@ class SslController {
   async create(req, res, next) {
     try {
       const { domain, www = false, validationMethod = 'http', email = null } = req.body ?? {};
+      const allowStop = req.body?.allowStop === true;
 
       if (!domain || typeof domain !== 'string' || !domain.trim()) {
         return res.status(400).json({ error: 'domain is required' });
@@ -140,6 +170,7 @@ class SslController {
           www: !!www,
           validationMethod: 'dns',
           email: acmeEmail,
+          allowStop,
           onDnsChallenge,
           opId: progress.opId,
           onEvent: progress.onEvent,
@@ -157,6 +188,12 @@ class SslController {
                   keyPath: result.keyPath,
                   preflight: preflightChecks(result),
                 });
+              }
+              if (needsStop(result)) {
+                return res.status(409).json(needsStopBody(result, {
+                  opId: progress.opId,
+                  preflight: preflightChecks(result),
+                }));
               }
               const { step } = result.error ?? {};
               if (step === 'email configuration') {
@@ -220,6 +257,7 @@ class SslController {
         www: !!www,
         validationMethod: 'http',
         email: acmeEmail,
+        allowStop,
         opId: progress.opId,
         onEvent: progress.onEvent,
       });
@@ -241,7 +279,13 @@ class SslController {
         });
       }
 
-      const { step } = result.error;
+      if (needsStop(result)) {
+        return res.status(409).json(needsStopBody(result, {
+          opId: progress.opId,
+          preflight: preflightChecks(result),
+        }));
+      }
+      const { step } = result.error ?? {};
       if (step === 'email configuration') {
         return res.status(400).json({
           error: 'email_required',
@@ -266,7 +310,7 @@ class SslController {
         preflight: preflightChecks(result),
       });
     } catch (error) {
-      next(error);
+      handleSslError(error, res, next);
     }
   }
 
@@ -333,7 +377,7 @@ class SslController {
         preflight: preflightChecks(result),
       });
     } catch (error) {
-      next(error);
+      handleSslError(error, res, next);
     }
   }
 
@@ -356,7 +400,7 @@ class SslController {
 
       return res.json({ cancelled: true });
     } catch (error) {
-      next(error);
+      handleSslError(error, res, next);
     }
   }
 
@@ -374,14 +418,22 @@ class SslController {
 
       const withPlan = await Promise.all(certs.map(async (cert) => {
         let plan = 'off';
+        let served = null;
         try {
           if (cert.status !== 'not_issued' && cert.status !== 'unreadable') {
             const info = await describeCertificate(cert.domain);
             plan = autoRenewPlan({ certDomain: cert.domain, info, settings, domains, sslDir: config.sslDir });
+            served = info?.served ?? null;
           }
         } catch { /* unreadable certificate: report it as not handled */ }
 
         const last = state[cert.domain] ?? null;
+        const renewal = {
+          lastResult: last?.lastResult ?? null,
+          lastError: last?.lastError ?? null,
+          failures: Number(last?.failures) || 0,
+          lastAttemptAt: last?.lastAttemptAt ?? null,
+        };
         return {
           ...cert,
           autoRenew: plan,
@@ -393,12 +445,28 @@ class SslController {
               error: last.lastError ?? null,
             }
             : null,
+          renewal,
+          served,
         };
       }));
 
+      // Still an array, as in 1.4.9: every client reads it as one. The 1.4.10
+      // additions are per item (renewal, served); the failing list itself is
+      // GET /api/ssl/failing-renewals and GET /api/service.
       res.json(withPlan);
     } catch (error) {
-      next(error);
+      handleSslError(error, res, next);
+    }
+  }
+
+  /** GET /api/ssl/failing-renewals — the certificates whose last automatic renewal failed. */
+  failingRenewals(req, res, next) {
+    try {
+      let failing = [];
+      try { failing = failingRenewals(); } catch { failing = []; }
+      res.json({ failingRenewals: failing });
+    } catch (error) {
+      handleSslError(error, res, next);
     }
   }
 
@@ -407,36 +475,95 @@ class SslController {
       // core/cert-usage.js takes the directory name from listAllCerts(), never
       // from the URL, which also rules out path traversal; the Hub agent
       // deletes through the same function and refuses the same way.
-      const outcome = await deleteCertificate(req.params.domain);
+      const inUse = req.body?.inUse ?? req.query?.inUse ?? 'refuse';
+      const replacement = req.body?.replacement ?? req.query?.replacement ?? null;
+      const outcome = await deleteCertificate(req.params.domain, { inUse, replacement });
 
       if (outcome.code === 'cert_not_found') {
         return res.status(404).json({ error: `Certificate '${req.params.domain}' not found` });
       }
       if (outcome.code === 'cert_in_use') {
+        const usedBy = Array.isArray(outcome.usedBy) ? outcome.usedBy : [];
+        const domains = Array.isArray(outcome.domains) ? outcome.domains : usedBy;
+        const choices = Array.isArray(outcome.choices)
+          ? outcome.choices
+          : ['renew', 'replace', 'remove-https'];
         return res.status(409).json({
           error: 'cert_in_use',
+          code: 'cert_in_use',
           directory: outcome.directory,
-          usedBy: outcome.usedBy,
+          usedBy,
+          domains,
+          choices,
           references: outcome.references,
           hint:
             'At least one nginx config still points at this certificate. ' +
-            'Disable SSL on those domains (or remove the lines) before deleting it.',
+            'Renew it, replace it with another certificate, or remove HTTPS from those domains; ' +
+            'or pass inUse: "refuse" | "remove-https" | "replace" explicitly.',
         });
       }
       if (outcome.code === 'cert_not_managed') {
         return res.status(409).json({
           error: 'cert_not_managed',
+          code: 'cert_not_managed',
           detail: outcome.detail
             ?? 'This certificate was not recorded as created by Easy DevOps, so it was not deleted.',
         });
       }
-      if (outcome.code === 'delete_failed') {
-        return res.status(500).json({ error: 'delete_failed', detail: outcome.detail });
+      if (outcome.code === 'invalid_option') {
+        return res.status(400).json({
+          error: 'invalid_option',
+          code: 'invalid_option',
+          message: outcome.error,
+        });
+      }
+      if (outcome.code === 'hand_edited') {
+        return res.status(409).json({
+          error: 'hand_edited',
+          code: 'hand_edited',
+          domain: outcome.domain,
+          directory: outcome.directory,
+          files: outcome.files,
+          details: outcome.details,
+          message: outcome.error,
+        });
+      }
+      if (outcome.code === 'replacement_mismatch') {
+        return res.status(409).json({
+          error: 'replacement_mismatch',
+          code: 'replacement_mismatch',
+          domain: outcome.domain,
+          directory: outcome.directory,
+          replacement: outcome.replacement ?? null,
+          uncovered: outcome.uncovered,
+          mismatches: outcome.mismatches,
+          message: outcome.error,
+        });
+      }
+      if (outcome.ok !== true) {
+        const code = outcome.code ?? 'delete_failed';
+        const status = code === 'nginx_test_failed' || code === 'nginx_reload_failed'
+          ? 409
+          : 500;
+        return res.status(status).json({
+          error: code,
+          code,
+          domain: outcome.domain,
+          directory: outcome.directory,
+          detail: outcome.error ?? outcome.detail,
+          message: outcome.error ?? outcome.detail,
+          restored: outcome.restored,
+          reloaded: outcome.reloaded,
+        });
       }
 
-      res.json({ deleted: outcome.domain, directory: outcome.directory });
+      res.json({
+        deleted: outcome.domain,
+        directory: outcome.directory,
+        ...(outcome.action ? { action: outcome.action, changedDomains: outcome.changedDomains } : {}),
+      });
     } catch (error) {
-      next(error);
+      handleSslError(error, res, next);
     }
   }
 
@@ -469,6 +596,7 @@ class SslController {
       // certificate is the one being served.
       const result = await renewCertificate(domain, {
         email: config.acmeEmail,
+        allowStop: req.body?.allowStop === true,
         opId: progress.opId,
         onEvent: progress.onEvent,
       });
@@ -501,7 +629,14 @@ class SslController {
         });
       }
 
-      const { step } = result.error;
+      if (needsStop(result)) {
+        return res.status(409).json(needsStopBody(result, {
+          opId: progress.opId,
+          preflight: preflightChecks(result),
+        }));
+      }
+
+      const { step } = result.error ?? {};
       if (step === 'challenge setup') {
         return res.status(500).json({
           error: 'challenge_setup_failed',
@@ -527,7 +662,7 @@ class SslController {
         preflight: preflightChecks(result),
       });
     } catch (error) {
-      next(error);
+      handleSslError(error, res, next);
     }
   }
 
@@ -550,13 +685,38 @@ class SslController {
       const certs = await listAllCerts();
       const expiring = certs.filter(c => c.daysLeft !== null && c.daysLeft < 30);
       const results = [];
+      let stopAsked = null;
 
       for (const cert of expiring) {
         const result = await renewCertificate(cert.domain, {
           email: config.acmeEmail,
+          allowStop: req.body?.allowStop === true,
           opId: progress.opId,
           onEvent: progress.onEvent,
         });
+
+        if (needsStop(result)) {
+          const stop = needsStopBody(result, {
+            domain: cert.domain,
+            opId: progress.opId,
+            preflight: preflightChecks(result),
+          });
+          if (!stopAsked) stopAsked = stop;
+          results.push({
+            domain: cert.domain,
+            opId: progress.opId,
+            success: false,
+            certPath: null,
+            keyPath: null,
+            error: 'needs_stop_confirmation',
+            code: 'needs_stop_confirmation',
+            reason: stop.reason,
+            fix: stop.fix,
+            detail: stop.reason,
+            preflight: preflightChecks(result),
+          });
+          continue;
+        }
 
         if (!result.success && result.error?.step === 'challenge setup') {
           results.push({
@@ -602,9 +762,41 @@ class SslController {
         });
       }
 
+      if (stopAsked) {
+        return res.status(409).json({
+          ...stopAsked,
+          opId: progress.opId,
+          results,
+        });
+      }
+
       res.json(results);
     } catch (error) {
-      next(error);
+      handleSslError(error, res, next);
+    }
+  }
+
+  /**
+   * POST /api/ssl/fix-challenge/:domain { confirm? }
+   *
+   * Never writes unless confirm is exactly true. Preview returns the unified
+   * diff; confirm applies it through core/nginx-apply.js (backup, write,
+   * nginx -t, reload, restore + reload on failure).
+   */
+  async fixChallenge(req, res, next) {
+    try {
+      const confirm = req.body?.confirm === true;
+      const result = await addChallengeLocation(req.params.domain, { confirm });
+      if (confirm && result?.ok === false) {
+        return res.status(400).json({
+          error: 'fix_challenge_failed',
+          code: 'fix_challenge_failed',
+          ...result,
+        });
+      }
+      res.json(result);
+    } catch (error) {
+      handleSslError(error, res, next);
     }
   }
 }

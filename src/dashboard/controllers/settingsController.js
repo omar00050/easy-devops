@@ -89,6 +89,7 @@ class SettingsController {
 				sslAutoRenewDays: autoRenew.days,
 				sslAutoRenewDaysMin: MIN_AUTO_RENEW_DAYS,
 				sslAutoRenewDaysMax: MAX_AUTO_RENEW_DAYS,
+				pm2RestoreAfterReboot: config.pm2RestoreAfterReboot !== false,
 				// Where NEW deployed apps are created. Existing apps stay where they
 				// were created; moving one is an action on the Deployments page.
 				deployDir: deployRoot(),
@@ -116,7 +117,7 @@ class SettingsController {
 		try {
 			const {
 				dashboardPort, dashboardPassword, nginxDir, sslDir, acmeEmail, dashboardBindAddress,
-				dashboardAuth, dashboardUi, sslAutoRenew, sslAutoRenewDays, deployDir,
+				dashboardAuth, dashboardUi, sslAutoRenew, sslAutoRenewDays, deployDir, pm2RestoreAfterReboot,
 			} = req.body;
 
 			const current = loadConfig();
@@ -185,6 +186,9 @@ class SettingsController {
 				if (emailError) return res.status(400).json({ error: emailError });
 			}
 
+			if (pm2RestoreAfterReboot !== undefined && typeof pm2RestoreAfterReboot !== 'boolean') {
+				return res.status(400).json({ error: 'pm2RestoreAfterReboot must be true or false' });
+			}
 			if (sslAutoRenew !== undefined && typeof sslAutoRenew !== 'boolean') {
 				return res.status(400).json({ error: 'sslAutoRenew must be true or false' });
 			}
@@ -230,6 +234,7 @@ class SettingsController {
 			if (acmeEmail !== undefined) updates.acmeEmail = acmeEmail.trim();
 			if (deployDir !== undefined) updates.deployDir = resetDeployDir ? null : path.resolve(deployDir.trim());
 			if (sslAutoRenew !== undefined) updates.sslAutoRenew = sslAutoRenew;
+			if (pm2RestoreAfterReboot !== undefined) updates.pm2RestoreAfterReboot = pm2RestoreAfterReboot;
 			if (sslAutoRenewDays !== undefined) updates.sslAutoRenewDays = normalizeAutoRenewDays(sslAutoRenewDays);
 
 			saveConfig({ ...currentConfig, ...updates });

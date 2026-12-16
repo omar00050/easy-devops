@@ -128,6 +128,30 @@ export type CertStatus = 'valid' | 'expiring' | 'expired' | 'not_issued' | 'unre
  */
 export type CertAutoRenew = 'auto' | 'manual' | 'unused' | 'off';
 
+export interface CertificateRenewal {
+  lastResult: 'renewed' | 'failed' | null;
+  lastError: string | null;
+  failures: number;
+  lastAttemptAt: number | null;
+}
+
+export interface CertificateServed {
+  notAfter: string | null;
+  fingerprintMatches: boolean;
+}
+
+export interface FailingRenewal {
+  domain: string;
+  lastError: string | null;
+  failures: number;
+  lastAttemptAt: number | null;
+  lastResult: 'renewed' | 'failed' | null;
+}
+
+export interface FailingRenewalsResponse {
+  failingRenewals: FailingRenewal[];
+}
+
 export interface Certificate {
   domain: string;
   expiry: string | null;
@@ -143,6 +167,10 @@ export interface Certificate {
     result: 'renewed' | 'failed' | null;
     error: string | null;
   } | null;
+  /** Last automatic renewal attempt (1.4.10). */
+  renewal?: CertificateRenewal | null;
+  /** The certificate nginx actually serves for the domain (1.4.10). */
+  served?: CertificateServed | null;
 }
 
 /** One nginx config line that points into a certificate's directory. */
@@ -155,6 +183,8 @@ export interface CertConfigReference {
 export interface CertificateDeleteResult {
   deleted: string;
   directory: string;
+  action?: 'remove-https' | 'replace';
+  changedDomains?: string[];
 }
 
 export type SslSuggestionMatch = 'exact' | 'san' | 'wildcard';
@@ -184,6 +214,12 @@ export interface PreflightCheck {
   message: string;
   /** The one-line next step; present when there is something to do. */
   fix?: string;
+  /** One-click fix id, e.g. `add-challenge-location` (1.4.10). */
+  fixId?: string;
+  /** The config file a fix would touch, when the server names it. */
+  file?: string;
+  /** Why nginx did not route the challenge, when the server names it. */
+  reason?: string;
 }
 
 /** What `/api/ssl` checks before it spends a Let's Encrypt attempt (normalised view). */
@@ -213,6 +249,10 @@ export interface IssuanceFailure {
   stage?: string;
   /** The one-line remedy (2.16.0). */
   fix?: string;
+  /** One-click fix id, e.g. `add-challenge-location` (1.4.10). */
+  fixId?: string;
+  file?: string;
+  reason?: string;
   nginxRunning?: boolean;
   configSaved?: boolean;
 }
@@ -267,6 +307,23 @@ export interface SslCreateInput {
   email?: string | null;
   /** Optional client correlation id, `/^[A-Za-z0-9_-]{8,64}$/`. */
   opId?: string;
+  /** Only literal true lets a standalone challenge stop nginx (1.4.10). */
+  allowStop?: boolean;
+}
+
+export interface ChallengeFixPreview {
+  diff: string;
+  file: string;
+  mode: string;
+  changed: boolean;
+}
+
+export interface ChallengeFixResult {
+  ok: boolean;
+  diff: string;
+  file: string;
+  backupId: string | null;
+  error: string | null;
 }
 
 // ─── SSL live progress ───────────────────────────────────────────────────────
@@ -304,6 +361,9 @@ export interface NginxStatus {
 export interface NginxCommandResult {
   success: boolean;
   output: string;
+  /** Present on config save / restore answers (1.4.10). */
+  backupId?: string | null;
+  reloaded?: boolean;
 }
 
 export interface NginxConfig {
@@ -312,6 +372,66 @@ export interface NginxConfig {
 
 export interface NginxLogs {
   lines: string[];
+}
+
+export interface NginxConfigPreview {
+  diff: string;
+  exists: boolean;
+  status: 'managed' | 'hand-edited' | 'missing' | null;
+}
+
+export interface NginxBackup {
+  id: string;
+  path: string;
+  reason: string | null;
+  at: string | number | null;
+  size: number | null;
+  sha256: string | null;
+}
+
+export interface RejectUnknownConflict {
+  file: string;
+  port: number;
+  line: number;
+  distroDefault: boolean;
+}
+
+export interface UnknownHostEntry {
+  host: string;
+  count: number;
+  lastSeen: string | null;
+}
+
+export interface UnknownHostsSeen {
+  hosts: UnknownHostEntry[];
+  source: string;
+  note: string;
+}
+
+export interface RejectUnknownStatus {
+  enabled: boolean;
+  setting: boolean;
+  notice: boolean;
+  mode: 'reject_handshake' | 'self_signed' | null;
+  conflicts: RejectUnknownConflict[];
+  nginxVersion: string | null;
+  unknownHostsSeen?: UnknownHostsSeen;
+  hosts?: UnknownHostEntry[];
+  source?: string;
+  note?: string;
+}
+
+export interface RejectUnknownResult {
+  ok: boolean;
+  enabled: boolean;
+  mode?: 'reject_handshake' | 'self_signed' | null;
+  file?: string;
+  logPath?: string;
+  disabledDistroDefaults?: unknown[];
+  removed?: boolean;
+  distroDefault?: unknown;
+  note?: string;
+  [key: string]: unknown;
 }
 
 // ─── Processes & service ─────────────────────────────────────────────────────
@@ -506,6 +626,35 @@ export interface ServiceProbes {
   refreshing: boolean;
 }
 
+export interface ConfigDirAccessEntry {
+  dir: string;
+  status: string;
+  code: string | null;
+  op: string | null;
+}
+
+export interface ConfigDirAccess {
+  ok: boolean;
+  failures: ConfigDirAccessEntry[];
+  results?: ConfigDirAccessEntry[];
+  fix: string | null;
+}
+
+export interface OperatorConfigAccessDir {
+  dir: string;
+  status: string;
+  reason?: string | null;
+  restored?: boolean | null;
+}
+
+export interface OperatorConfigAccess {
+  ok: boolean;
+  dirs: OperatorConfigAccessDir[];
+  fix: string | null;
+  at?: string;
+  reason?: string;
+}
+
 export interface ServiceStatus {
   pm2: Pm2Info;
   dev: boolean;
@@ -514,6 +663,11 @@ export interface ServiceStatus {
   install: ServiceInstallInfo;
   /** Absent on a backend that predates the probes split. */
   probes?: ServiceProbes;
+  /** 1.4.10 additions; absent on older servers. */
+  configDirAccess?: ConfigDirAccess | null;
+  operatorConfigAccess?: OperatorConfigAccess | null;
+  failingRenewals?: FailingRenewal[];
+  pm2Boot?: string | null;
 }
 
 export type ServiceAction = 'start' | 'stop' | 'restart';
@@ -540,6 +694,8 @@ export interface Settings {
   sslAutoRenewDays?: number;
   sslAutoRenewDaysMin?: number;
   sslAutoRenewDaysMax?: number;
+  /** Restore the saved PM2 app list on the daemon's first start after a reboot. Absent on older servers. */
+  pm2RestoreAfterReboot?: boolean;
   /** Folder new deployed apps are created in. Absent before contract 2.6.0. */
   deployDir?: string;
   deployDirDefault?: string;
@@ -562,6 +718,7 @@ export interface SettingsUpdate {
   acmeEmail?: string;
   sslAutoRenew?: boolean;
   sslAutoRenewDays?: number;
+  pm2RestoreAfterReboot?: boolean;
   /** An absolute path, or '' to go back to the default. */
   deployDir?: string;
   dashboardBindAddress?: string;
@@ -1163,9 +1320,23 @@ export interface ApiErrorPayload {
   found?: string[];
   certPath?: string;
   keyPath?: string;
+  /** Machine-readable code some routes repeat beside `error` (1.4.10). */
+  code?: string;
+  fixId?: string;
+  file?: string;
   /** DELETE /api/ssl/:domain: certificate still referenced by nginx configs. */
   directory?: string;
   references?: CertConfigReference[];
+  domains?: string[];
+  usedBy?: string[];
+  choices?: string[];
+  replacement?: string | null;
+  uncovered?: string[];
+  mismatches?: unknown[];
+  files?: string[];
+  details?: unknown;
+  restored?: boolean;
+  reloaded?: boolean;
   retryAfterSeconds?: number;
   needsSetup?: boolean;
   authMode?: AuthMode;

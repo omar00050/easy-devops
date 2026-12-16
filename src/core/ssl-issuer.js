@@ -229,45 +229,132 @@ export async function prepareDomainForHttpChallenge(domain, run = defaultRun) {
   const { nginxDir } = loadConfig();
   const { confPath, text } = await readDomainConf(nginxDir, domain.name);
 
-  const missing = text === null;
-  const stale = text !== null && !hasChallengeLocation(text);
+  if (text === null) {
+    // Write an HTTP-only variant: at this point the certificate may not exist,
+    // and a 443 block pointing at a missing certificate fails nginx -t.
+    const httpOnly = { ...domain, ssl: { ...(domain.ssl ?? {}), enabled: false } };
 
-  if (!missing && !stale) {
+    const { writeConfWithTest } = await import('./nginx-apply.js');
+    const applied = await writeConfWithTest(httpOnly);
+
+    if (!applied.ok) {
+      return {
+        ok: false,
+        regenerated: false,
+        reason: 'no config existed',
+        error: applied.error ?? `nginx rejected the temporary HTTP config for ${domain.name}`,
+      };
+    }
+
+    const reloaded = await reloadNginx(run);
+    if (!reloaded.ok) {
+      return {
+        ok: false,
+        regenerated: true,
+        reason: 'config written but nginx reload failed',
+        error: reloaded.output,
+      };
+    }
+
+    return {
+      ok: true,
+      regenerated: true,
+      reason: `wrote a temporary HTTP-only config for ${domain.name} (${confPath})`,
+      error: null,
+    };
+  }
+
+  const apply = await import('./nginx-apply.js');
+
+  // 1.4.10: the challenge location is required on port 443 as well as 80.
+  const servedOn80 = hasChallengeLocation(text);
+  const servesOn443 = apply.confServes443Challenge(text, {
+    require443: domain?.ssl?.enabled === true,
+  });
+  if (servedOn80 && servesOn443) {
     return { ok: true, regenerated: false, reason: 'config already serves the challenge', error: null };
   }
 
-  // Write an HTTP-only variant: at this point the certificate may not exist,
-  // and a 443 block pointing at a missing certificate fails nginx -t.
-  const httpOnly = { ...domain, ssl: { ...(domain.ssl ?? {}), enabled: false } };
+  // Port 80 already routes the challenge, which is all 1.4.9 needed. The 443
+  // location is an improvement (Cloudflare "Always Use HTTPS"); failing to add
+  // it must never block a renewal that 1.4.9 would have attempted.
+  const proceedOn80 = (why) => ({
+    ok: true,
+    regenerated: false,
+    reason: `port 80 serves the challenge; ${why}`,
+    error: null,
+    note443: why,
+    fixId: 'add-challenge-location',
+  });
 
-  const { writeConfWithTest } = await import('./nginx-apply.js');
-  const applied = await writeConfWithTest(httpOnly);
-
-  if (!applied.ok) {
+  const verdict = apply.confStatusForDomain(domain);
+  if (verdict.status === 'hand-edited' && servedOn80) {
+    return proceedOn80('the config was edited by hand, so the port-443 challenge location was not added automatically');
+  }
+  if (verdict.status === 'hand-edited') {
+    const error = `The nginx config for ${domain.name} (${confPath}) was edited by hand, `
+      + 'so Easy DevOps will not rewrite it. Use the one-click fix '
+      + '(add-challenge-location) to insert the ACME challenge location, or add it '
+      + 'yourself, then try again.';
     return {
       ok: false,
       regenerated: false,
-      reason: missing ? 'no config existed' : 'config had no challenge location',
-      error: applied.error ?? `nginx rejected the temporary HTTP config for ${domain.name}`,
+      reason: 'hand-edited',
+      fix: 'add-challenge-location',
+      fixId: 'add-challenge-location',
+      error,
     };
   }
 
-  const reloaded = await reloadNginx(run);
-  if (!reloaded.ok) {
+  const reloadWithRun = async () => {
+    try {
+      const result = await run(nginxServiceReloadCmd(nginxDir), { cwd: nginxDir });
+      return { ok: result.success, output: combineOutput(result) };
+    } catch (err) {
+      return { ok: false, output: err?.message ?? String(err) };
+    }
+  };
+
+  const regenerated = await apply.regenerateManagedConfs({
+    reason: 'http-challenge',
+    domains: [domain],
+    deps: { run, reload: reloadWithRun },
+  });
+
+  if (servedOn80 && (!regenerated.ok || regenerated.skippedHandEdited?.some((entry) => entry.domain === domain.name))) {
+    return proceedOn80(`the port-443 challenge location could not be added (${firstLine(regenerated.error ?? 'edited by hand')})`);
+  }
+
+  if (regenerated.skippedHandEdited?.some((entry) => entry.domain === domain.name)) {
+    const error = `The nginx config for ${domain.name} (${confPath}) was edited by hand, `
+      + 'so Easy DevOps will not rewrite it. Use the one-click fix '
+      + '(add-challenge-location) to insert the ACME challenge location, then try again.';
     return {
       ok: false,
-      regenerated: true,
-      reason: 'config written but nginx reload failed',
-      error: reloaded.output,
+      regenerated: false,
+      reason: 'hand-edited',
+      fix: 'add-challenge-location',
+      fixId: 'add-challenge-location',
+      error,
     };
   }
 
+  if (!regenerated.ok) {
+    return {
+      ok: false,
+      regenerated: false,
+      reason: servedOn80 ? 'config had no challenge location on port 443' : 'config had no challenge location',
+      error: regenerated.error ?? `nginx rejected the regenerated configuration for ${domain.name}`,
+    };
+  }
+
+  const changed = Array.isArray(regenerated.regenerated) && regenerated.regenerated.length > 0;
   return {
     ok: true,
-    regenerated: true,
-    reason: missing
-      ? `wrote a temporary HTTP-only config for ${domain.name} (${confPath})`
-      : `regenerated ${confPath} to add the ACME challenge location`,
+    regenerated: changed,
+    reason: changed
+      ? `regenerated ${confPath} to add the ACME challenge location`
+      : 'config already serves the challenge',
     error: null,
   };
 }
@@ -362,44 +449,64 @@ function stopHeartbeat(timer) {
 }
 
 /**
- * Compares the certificate nginx serves with the file just written.
+ * Opens a TLS handshake to the local listener for `domainName` with SNI set to
+ * the domain, trying 127.0.0.1 first and ::1 when the IPv4 listener fails.
+ * `deps.host` pins a single host (tests, or an explicit target).
+ */
+async function fetchPeerCertificate(domainName, { timeoutMs = 5000, deps = {} } = {}) {
+  const connect = deps.tlsConnect ?? tls.connect;
+  const port = deps.port ?? 443;
+  const hosts = deps.host ? [deps.host] : ['127.0.0.1', '::1'];
+  let lastError = null;
+
+  for (const host of hosts) {
+    try {
+      const peer = await new Promise((resolve, reject) => {
+        let settled = false;
+        const socket = connect({
+          host,
+          port,
+          servername: domainName,
+          timeout: timeoutMs,
+          rejectUnauthorized: false,
+        });
+        const finish = (err, value) => {
+          if (settled) return;
+          settled = true;
+          try { socket.destroy(); } catch { /* already gone */ }
+          if (err) reject(err);
+          else resolve(value);
+        };
+        socket.once('secureConnect', () => finish(null, socket.getPeerCertificate(true)));
+        socket.once('timeout', () => finish(new Error('timed out')));
+        socket.once('error', (err) => finish(err));
+      });
+      if (peer?.raw) return peer;
+      lastError = new Error('the server did not present a certificate');
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError ?? new Error('could not connect');
+}
+
+/**
+ * Compares the certificate the local nginx serves with the file just written.
  *
- * A missing file, a refused connection or a timeout is reported as a skipped
- * check rather than a failed issuance: the certificate exists either way.
+ * A missing file, a refused connection or a timeout fails the verification;
+ * callers decide whether that fails the operation.
  *
  * @returns {Promise<{ ok: boolean, message: string }>}
  */
 export async function verifyServedCertificate(domainName, certPath, { timeoutMs = 5000, deps = {} } = {}) {
   const readFile = deps.readFile ?? fs.readFile;
-  const connect = deps.tlsConnect ?? tls.connect;
 
   try {
     const localPem = deps.localCertificate ?? await readFile(certPath, 'utf8');
     const local = new X509Certificate(localPem);
     const expected = local.fingerprint256.replace(/:/g, '').toLowerCase();
 
-    const peer = await new Promise((resolve, reject) => {
-      let settled = false;
-      const socket = connect({
-        host: deps.host ?? domainName,
-        port: deps.port ?? 443,
-        servername: domainName,
-        timeout: timeoutMs,
-        rejectUnauthorized: false,
-      });
-      const finish = (err, value) => {
-        if (settled) return;
-        settled = true;
-        try { socket.destroy(); } catch { /* already gone */ }
-        if (err) reject(err);
-        else resolve(value);
-      };
-      socket.once('secureConnect', () => finish(null, socket.getPeerCertificate(true)));
-      socket.once('timeout', () => finish(new Error('timed out')));
-      socket.once('error', (err) => finish(err));
-    });
-
-    if (!peer?.raw) return { ok: false, message: 'the server did not present a certificate' };
+    const peer = await fetchPeerCertificate(domainName, { timeoutMs, deps });
     const served = new X509Certificate(peer.raw);
     const actual = served.fingerprint256.replace(/:/g, '').toLowerCase();
     if (actual !== expected) {
@@ -411,6 +518,27 @@ export async function verifyServedCertificate(domainName, certPath, { timeoutMs 
     return { ok: true, message: 'the server is serving the new certificate' };
   } catch (err) {
     return { ok: false, message: `could not verify HTTPS: ${firstLine(err.message)}` };
+  }
+}
+
+/**
+ * Read-only handshake for display: what certificate the local listener serves
+ * for a domain. Never throws; returns null when unreachable.
+ *
+ * @returns {Promise<{ notAfter: string|null, fingerprint256: string }|null>}
+ */
+export async function probeServedCertificate(domainName, { timeoutMs = 5000, deps = {} } = {}) {
+  try {
+    const peer = await fetchPeerCertificate(domainName, { timeoutMs, deps });
+    if (!peer?.raw) return null;
+    const served = new X509Certificate(peer.raw);
+    const validTo = new Date(served.validTo);
+    return {
+      notAfter: Number.isNaN(validTo.getTime()) ? null : validTo.toISOString(),
+      fingerprint256: served.fingerprint256.replace(/:/g, '').toLowerCase(),
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -446,10 +574,9 @@ async function applyNginxAndVerify({
     nginxReloaded = Boolean(reloaded.ok);
   }
 
-  const proxied = Boolean(behindCloudflare || preflightInfo?.proxied);
-  if (proxied) {
-    report('https verified', 'skipped', "served by Cloudflare's edge");
-  } else if (!certPath) {
+  // Cloudflare-proxied domains are verified locally too: nginx's own listener
+  // is what must serve the new certificate before a renewal counts as done.
+  if (!certPath) {
     report('https verified', 'skipped', 'no certificate file to compare');
   } else {
     report('https verified', 'running');
@@ -488,6 +615,9 @@ async function applyNginxAndVerify({
  * @param {(event: Object) => void} [options.onEvent] Full progress payload
  * @param {(stage: string, status: string, detail?: string) => void} [options.onProgress]
  * @param {boolean} [options.manageNginx] Run the test/reload/verify stages here
+ * @param {boolean} [options.allowStandaloneFallback] Allow choosing standalone (default true)
+ * @param {boolean} [options.allowStop] Confirm that standalone may stop a running nginx
+ * @param {boolean} [options.unattended] Background renewal: never stop nginx
  * @param {number} [options.timeoutMs] Overall bound (testing only)
  * @param {Object} [options.deps] Injected collaborators (testing only)
  * @returns {Promise<{
@@ -533,6 +663,9 @@ async function issueCertificateLocked(domainName, options = {}) {
     onEvent = null,
     onProgress = null,
     manageNginx = true,
+    allowStandaloneFallback = true,
+    allowStop = false,
+    unattended = false,
     timeoutMs = ISSUANCE_TIMEOUT_MS,
     deps = {},
   } = options;
@@ -627,7 +760,12 @@ async function issueCertificateLocked(domainName, options = {}) {
   if (validationMethod !== 'dns') {
     try { nginxUp = await nginxRunning(run); } catch { nginxUp = false; }
   }
-  const requestedMode = modeOverride || config.sslChallengeMode || CHALLENGE_MODES.AUTO;
+  let requestedMode = modeOverride || config.sslChallengeMode || CHALLENGE_MODES.AUTO;
+  // An unattended run may never stop a running nginx, whatever the stored
+  // setting says — including an explicit 'standalone'.
+  if (validationMethod !== 'dns' && unattended && nginxUp) {
+    requestedMode = CHALLENGE_MODES.PROXY;
+  }
   const wantProxy = validationMethod !== 'dns'
     && (requestedMode === CHALLENGE_MODES.PROXY
       || (requestedMode === CHALLENGE_MODES.AUTO && nginxUp));
@@ -676,14 +814,18 @@ async function issueCertificateLocked(domainName, options = {}) {
   if (!preflightInfo.ok) {
     const summary = preflightInfo.detail || 'A preflight check failed.';
     const failedCheck = preflightInfo.results.find((entry) => entry.status === 'fail');
+    const fix = failedCheck?.fix || fixForAcmeError(summary, domainName);
+    const cause = allowStandaloneFallback === false
+      ? `automatic renewal does not stop nginx; renew by hand (SSL page → Renew, confirm the brief stop) or fix: ${fix}`
+      : summary;
     report('preflight', 'failed', firstLine(summary));
     return {
       ...base,
       mode: validationMethod === 'dns' ? 'dns-01' : preflightMode,
       preflight: preflightInfo,
-      error: buildError('preflight', summary, "No certificate was requested, so Let's Encrypt rate limits are untouched.", {
+      error: buildError('preflight', cause, "No certificate was requested, so Let's Encrypt rate limits are untouched.", {
         stage: 'preflight',
-        fix: failedCheck?.fix || fixForAcmeError(summary, domainName),
+        fix,
         nginxRunning: true,
         configSaved: false,
       }),
@@ -697,6 +839,45 @@ async function issueCertificateLocked(domainName, options = {}) {
       ? 'Checks passed with warnings'
       : 'All checks passed',
   );
+
+  // The preflight passed, so this run would now stop nginx to answer on port
+  // 80. Never do that without an explicit confirmation (or in automatic mode).
+  const wouldStopNginx = validationMethod !== 'dns' && !wantProxy && nginxUp;
+  if (wouldStopNginx && (unattended || allowStandaloneFallback === false)) {
+    const fix = "Set sslChallengeMode to proxy and make sure the domain's nginx config has the ACME challenge location, then retry.";
+    const cause = `automatic renewal does not stop nginx; renew by hand (SSL page → Renew, confirm the brief stop) or fix: ${fix}`;
+    return {
+      ...base,
+      mode: preflightMode,
+      preflight: preflightInfo,
+      error: buildError('challenge mode', cause, 'No certificate was issued. nginx was not stopped.', {
+        stage: 'challenge mode',
+        fix,
+        code: 'automatic_renewal_no_stop',
+        nginxRunning: true,
+        configSaved: false,
+      }),
+    };
+  }
+
+  if (wouldStopNginx && allowStop !== true) {
+    const reason = `Standalone mode stops nginx for a few seconds to answer the ACME HTTP-01 challenge for ${domainName}.`;
+    const fix = 'Confirm the brief nginx stop (SSL page → Renew, confirm the brief stop; CLI: pass --allow-stop; API: allowStop: true), then retry.';
+    return {
+      ...base,
+      mode: CHALLENGE_MODES.STANDALONE,
+      preflight: preflightInfo,
+      code: 'needs_stop_confirmation',
+      reason,
+      error: buildError('challenge mode', reason, 'No certificate was issued. nginx was not stopped.', {
+        stage: 'challenge mode',
+        fix,
+        code: 'needs_stop_confirmation',
+        nginxRunning: true,
+        configSaved: false,
+      }),
+    };
+  }
 
   // ─── Account, order and key material ──────────────────────────────────────
   let client;

@@ -9,7 +9,9 @@
 
 import { ApiError } from './errors';
 import type {
+  Certificate,
   DeployDomainLink,
+  FailingRenewal,
   PreflightCheck,
   PreflightResult,
   SslProgressEvent,
@@ -263,11 +265,17 @@ export function preflightFrom(value: unknown): PreflightResult | null {
     const status = check.status;
     if (!id) continue;
     if (status !== 'ok' && status !== 'warn' && status !== 'fail' && status !== 'skipped') continue;
+    const fixId = text(check.fixId);
+    const file = text(check.file);
+    const reason = text(check.reason);
     results.push({
       id,
       status,
       message: text(check.message) ?? id,
       fix: text(check.fix) ?? undefined,
+      ...(fixId ? { fixId } : {}),
+      ...(file ? { file } : {}),
+      ...(reason ? { reason } : {}),
     });
   }
 
@@ -346,4 +354,91 @@ export function linkResultStages(
   }
 
   return map;
+}
+
+
+/** True when a preflight check carries the one-click challenge-location fix. */
+export function hasChallengeFixInPreflight(preflight: PreflightResult | null): boolean {
+  return Boolean(preflight?.results.some((check) => check.fixId === 'add-challenge-location'));
+}
+
+function recordHasChallengeFix(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Record<string, unknown>;
+  if (record.fixId === 'add-challenge-location') return true;
+  if (record.fix === 'add-challenge-location') return true;
+  if (record.code === 'challenge_fix_available') return true;
+  if (record.error && typeof record.error === 'object') {
+    return recordHasChallengeFix(record.error);
+  }
+  return false;
+}
+
+/**
+ * The domain that can use the one-click challenge-location fix, when an SSL
+ * failure carries it either as a failed preflight check or in the error body
+ * (including a 409/422 from renew).
+ */
+export function challengeFixDomain(
+  value: unknown,
+  fallbackDomain?: string | null
+): string | null {
+  if (value == null) return null;
+  const preflight = preflightFrom(value);
+  if (preflight) {
+    for (const check of preflight.results) {
+      if (check.status === 'fail' && check.fixId === 'add-challenge-location') {
+        return preflightCheckTarget(check.id) ?? fallbackDomain ?? null;
+      }
+    }
+  }
+  if (value instanceof ApiError) {
+    if (recordHasChallengeFix(value.payload)) return fallbackDomain ?? null;
+    return null;
+  }
+  if (recordHasChallengeFix(value)) return fallbackDomain ?? null;
+  return null;
+}
+
+/** The failing-renewal rows derived from GET /api/ssl when the dedicated endpoint is unavailable. */
+export function failingRenewalsFromCerts(certs: readonly Certificate[]): FailingRenewal[] {
+  return certs
+    .filter((cert) => cert.renewal?.lastResult === 'failed')
+    .map((cert) => ({
+      domain: cert.domain,
+      lastError: cert.renewal?.lastError ?? null,
+      failures: cert.renewal?.failures ?? 0,
+      lastAttemptAt: cert.renewal?.lastAttemptAt ?? null,
+      lastResult: cert.renewal?.lastResult ?? null,
+    }));
+}
+
+/** Days left for a failing-renewal row, read from the certificate list when present. */
+export function failingRenewalDaysLeft(
+  item: FailingRenewal,
+  certs: readonly Certificate[] | null | undefined
+): number | null {
+  return certs?.find((cert) => cert.domain === item.domain)?.daysLeft ?? null;
+}
+
+/** Urgent when any failing certificate has 3 days left or fewer. */
+export function failingRenewalsUrgent(
+  items: readonly FailingRenewal[],
+  certs: readonly Certificate[] | null | undefined
+): boolean {
+  return items.some((item) => {
+    const days = failingRenewalDaysLeft(item, certs);
+    return days !== null && days <= 3;
+  });
+}
+
+/** True when nginx serves a certificate whose expiry differs from the stored file. */
+export function servedCertificateDiffers(cert: Certificate): boolean {
+  const served = cert.served;
+  if (!served || !served.notAfter) return false;
+  if (!cert.expiry) return true;
+  const stored = Date.parse(cert.expiry);
+  const servedAt = Date.parse(served.notAfter);
+  if (Number.isFinite(stored) && Number.isFinite(servedAt)) return stored !== servedAt;
+  return served.notAfter !== cert.expiry;
 }

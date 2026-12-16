@@ -9,6 +9,7 @@ import { runFile } from '../shell.js';
 import { validateDomainName } from '../validators.js';
 import { recoverCertificateFiles } from './certificate-transaction.js';
 import { renameWithRetryAsync } from '../atomicState.js';
+import { dbGet } from '../db.js';
 
 const aclScript = fileURLToPath(new URL('./key-permissions.ps1', import.meta.url));
 
@@ -25,8 +26,31 @@ async function statIfPresent(file) {
   }
 }
 
+/** An account SID (a user, never a group): S-1-5-21-… or S-1-12-1-…. */
+const OPERATOR_SID = /^S-1-(?:5-21|12-1)(?:-\d+){2,}$/;
+
+/**
+ * The operator recorded at install/repair (Windows Server mode), whose
+ * non-elevated dashboard and CLI must read the keys too (1.4.10 G.1). Null
+ * when none is recorded or the record is unreadable.
+ */
+export function recordedOperatorSid() {
+  try {
+    const sid = dbGet('service-state')?.operator?.sid ?? null;
+    return typeof sid === 'string' && OPERATOR_SID.test(sid) ? sid : null;
+  } catch {
+    return null;
+  }
+}
+
 // Protect the managed leaf directory only. sslDir may already hold unrelated data.
-export async function protectKeyDirectory(sslDir, name, { create = true, server = isServerMode() } = {}) {
+export async function protectKeyDirectory(sslDir, name, {
+  create = true,
+  server = isServerMode(),
+  operatorSid = undefined,
+  runFile: runKeyScript = runFile,
+  log = () => {},
+} = {}) {
   if (name !== '.account' && (validateDomainName(name) || name.startsWith('*.')
       || (isWindows && /^(con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(name)))) {
     throw new Error('Choose a valid domain for the private key directory.');
@@ -55,7 +79,16 @@ export async function protectKeyDirectory(sslDir, name, { create = true, server 
     );
     const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', aclScript, dir];
     if (server) args.push('-ServerMode');
-    const result = await runFile(powershell, args);
+    const operator = server ? (operatorSid === undefined ? recordedOperatorSid() : operatorSid) : null;
+    if (operator && OPERATOR_SID.test(operator)) {
+      const withOperator = await runKeyScript(powershell, [...args, '-OperatorSid', operator]);
+      if (withOperator.success) return key;
+      // Fail safe: never leave a key less protected or an issuance failed
+      // because the operator could not be added. The 1.4.9 list is applied
+      // instead, and the reason is reported.
+      log(`  warning: could not add your account to the key permissions in ${dir}: ${String(withOperator.stderr ?? '').trim().slice(0, 200)}`);
+    }
+    const result = await runKeyScript(powershell, args);
     if (!result.success) throw new Error(`Cannot restrict private key access in ${dir}: ${result.stderr.trim()}`);
   } else {
     const directory = await fs.open(dir, constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -113,7 +146,7 @@ export async function loadAccountKey(sslDir, generate) {
 
 export async function repairPrivateKeys(sslDir, options = {}) {
   if (isWindows && options.server) {
-    const approved = await approvedGrantDirs(runFile);
+    const approved = await approvedGrantDirs(options.runFile ?? runFile);
     if (!approved.some(dir => path.relative(dir, sslDir) === '')) throw new Error('SSL directory lacks administrator approval');
   }
   if (!await statIfPresent(sslDir)) return;

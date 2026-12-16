@@ -9,6 +9,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
+import crypto from 'crypto';
 import { loadConfig } from './config.js';
 import { isWindows, toNginxPath, toEscapedNginxPath } from './platform.js';
 import { CLOUDFLARE_RANGES } from './cloudflare-ips.js';
@@ -64,6 +65,473 @@ export function buildChallengeLocation(port = DEFAULT_ACME_CHALLENGE_PORT) {
     ` proxy_set_header Host $host;`,
     ` }`,
   ].join('\n');
+}
+
+/**
+ * First line of every file generateConf() writes from 1.4.10 onward.
+ *
+ * The hash is the first 16 hex characters of sha256(body), where body is every
+ * byte after the header line. buildConf() returns the body WITHOUT this header;
+ * generateConf() (and withManagedHeader()) adds it. Callers that compare or
+ * inspect the generated body should keep using buildConf().
+ */
+export const MANAGED_HEADER_PREFIX = '# Managed by Easy DevOps. sha256:';
+
+/** Full sha256 of a config body, hex encoded. */
+function hashConfBody(body) {
+  return crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+}
+
+/**
+ * Adds the managed header to a config body.
+ * @param {string} body Config text without the header (buildConf() output)
+ * @returns {string}
+ */
+export function withManagedHeader(body) {
+  if (typeof body !== 'string') {
+    throw new TypeError('withManagedHeader expects the config text as a string. Pass buildConf(...) output.');
+  }
+  const digest = hashConfBody(body).slice(0, 16);
+  return `${MANAGED_HEADER_PREFIX}${digest}\n${body}`;
+}
+
+/**
+ * Which certificate path style a managed body was generated with, so a
+ * regeneration keeps it (Windows may have needed the escaped fallback).
+ * Null when it cannot be told.
+ */
+function matchingCertPathStyle(body, context = {}) {
+  const { domain, nginxDir, sslDir, options = {} } = context ?? {};
+  if (!domain || typeof domain !== 'object') return null;
+  try {
+    const wanted = normalizeConfWhitespace(body);
+    for (const certPathStyle of [CERT_PATH_STYLES.FORWARD, CERT_PATH_STYLES.ESCAPED]) {
+      for (const legacy149 of [false, true]) {
+        const candidate = buildConf(domain, nginxDir, sslDir, { ...options, certPathStyle, legacy149 });
+        if (normalizeConfWhitespace(candidate) === wanted) return certPathStyle;
+      }
+    }
+  } catch { /* cannot tell */ }
+  return null;
+}
+
+/** Collapses whitespace runs so legacy files compare independently of spacing. */
+function normalizeConfWhitespace(text) {
+  return String(text).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Classifies a domain config file as managed-unmodified or hand-edited.
+ *
+ * - A matching managed header hash is managed-unmodified.
+ * - A managed header whose hash does not match is hand-edited.
+ * - No header (a file written before 1.4.10): managed-unmodified only when
+ *   whitespace-normalised text equals the 1.4.9 legacy output or the current
+ *   generated output, trying both certificate path styles. Anything else is
+ *   hand-edited.
+ *
+ * Never throws on garbage input — garbage is simply hand-edited.
+ *
+ * @param {string} text
+ * @param {{ domain?: Object, nginxDir?: string, sslDir?: string, options?: Object }} [context]
+ * @returns {{ status: 'managed'|'hand-edited', reason: string }}
+ */
+export function confStatus(text, context = {}) {
+  if (typeof text !== 'string') {
+    return { status: 'hand-edited', reason: 'not a readable text config file' };
+  }
+
+  if (text.startsWith(MANAGED_HEADER_PREFIX)) {
+    const newline = text.indexOf('\n');
+    if (newline === -1) {
+      return {
+        status: 'hand-edited',
+        reason: 'the managed header is incomplete; regenerate the config or save it with overwrite',
+      };
+    }
+    const headerLine = text.slice(0, newline).replace(/\r$/, '');
+    const digest = headerLine.slice(MANAGED_HEADER_PREFIX.length).trim();
+    const body = text.slice(newline + 1);
+    const actual = hashConfBody(body).slice(0, 16);
+    if (/^[0-9a-f]{16}$/.test(digest) && digest === actual) {
+      return {
+        status: 'managed',
+        reason: 'the managed header hash matches the file',
+        certPathStyle: matchingCertPathStyle(body, context),
+      };
+    }
+    return {
+      status: 'hand-edited',
+      reason: 'the file has changed since Easy DevOps wrote it (the managed header hash does not match)',
+    };
+  }
+
+  const { domain, nginxDir, sslDir, options = {} } = context ?? {};
+  if (!domain || typeof domain !== 'object') {
+    return {
+      status: 'hand-edited',
+      reason: 'the file has no managed header and there is no domain to compare it with',
+    };
+  }
+
+  try {
+    const wanted = normalizeConfWhitespace(text);
+    for (const certPathStyle of [CERT_PATH_STYLES.FORWARD, CERT_PATH_STYLES.ESCAPED]) {
+      for (const legacy149 of [true, false]) {
+        const candidate = buildConf(domain, nginxDir, sslDir, {
+          ...options,
+          certPathStyle,
+          legacy149,
+        });
+        if (normalizeConfWhitespace(candidate) === wanted) {
+          return {
+            certPathStyle,
+            status: 'managed',
+            reason: legacy149
+              ? 'no header, but the file matches the 1.4.9 generated configuration'
+              : 'no header, but the file matches the generated configuration',
+          };
+        }
+      }
+    }
+  } catch {
+    // Invalid domain/path input cannot prove the file is generated.
+  }
+
+  return {
+    status: 'hand-edited',
+    reason: 'no managed header and the content does not match the generated configuration for this domain',
+  };
+}
+
+/** Filename of the catch-all server config in conf.d. */
+export const CATCHALL_FILENAME = '00-easy-devops-catchall.conf';
+
+/** Name of the log_format used by the catch-all config. */
+export const CATCHALL_LOG_FORMAT_NAME = 'easy_devops_unknown';
+
+/**
+ * Builds the catch-all config that rejects unknown Host names.
+ *
+ * A log_format directive is only valid in nginx's http context, so it cannot
+ * live inside a server block. The caller writes `httpLevel` at the top of the
+ * CATCHALL_FILENAME file, before `conf`: conf.d is included inside the http
+ * block, so that is http level and nginx.conf is never edited for it. The
+ * access_log in `conf` references that format name.
+ *
+ * @param {{ rejectHandshake?: boolean, certPath?: string, keyPath?: string, logPath?: string, ipv6?: boolean }} [options]
+ * @returns {{ conf: string, httpLevel: string }}
+ */
+export function buildCatchAllConf({
+  rejectHandshake = false,
+  certPath,
+  keyPath,
+  logPath,
+  ipv6 = true,
+} = {}) {
+  const lines = [
+    '# Easy DevOps — reject requests for domains that are not configured.',
+    '# Generated file: change it through Easy DevOps instead of editing by hand.',
+    '',
+    'server {',
+    ' listen 80 default_server;',
+  ];
+  if (ipv6) lines.push(' listen [::]:80 default_server;');
+  lines.push(' server_name _;');
+  let logPathLiteral = null;
+  if (logPath) {
+    logPathLiteral = literalPath(toNginxPath(String(logPath)));
+    lines.push(` access_log ${logPathLiteral} ${CATCHALL_LOG_FORMAT_NAME};`);
+  }
+  lines.push(' return 444;');
+  lines.push('}');
+  lines.push('');
+  lines.push('server {');
+  lines.push(' listen 443 ssl default_server;');
+  if (ipv6) lines.push(' listen [::]:443 ssl default_server;');
+  lines.push(' server_name _;');
+  if (rejectHandshake) {
+    lines.push(' ssl_reject_handshake on;');
+  } else {
+    if (!certPath || !keyPath) {
+      throw new Error(
+        'buildCatchAllConf needs certPath and keyPath when rejectHandshake is false. '
+        + 'Generate the catch-all certificate first, or use rejectHandshake on nginx 1.19.4 or newer.'
+      );
+    }
+    lines.push(` ssl_certificate ${literalPath(toNginxPath(String(certPath)))};`);
+    lines.push(` ssl_certificate_key ${literalPath(toNginxPath(String(keyPath)))};`);
+    lines.push(' return 444;');
+  }
+  if (logPathLiteral) lines.push(` access_log ${logPathLiteral} ${CATCHALL_LOG_FORMAT_NAME};`);
+  lines.push('}');
+  lines.push('');
+
+  const httpLevel = logPathLiteral
+    ? `log_format ${CATCHALL_LOG_FORMAT_NAME} '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent" host="$host"';`
+    : '';
+
+  return { conf: lines.join('\n'), httpLevel };
+}
+
+/**
+ * True when an nginx version string is at least 1.19.4 (ssl_reject_handshake).
+ * Garbage or missing strings return false.
+ * @param {string} versionString
+ * @returns {boolean}
+ */
+export function nginxSupportsRejectHandshake(versionString) {
+  if (typeof versionString !== 'string') return false;
+  const match = versionString.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return false;
+  const [major, minor, patch] = match.slice(1).map(Number);
+  if (![major, minor, patch].every(Number.isFinite)) return false;
+  if (major !== 1) return major > 1;
+  if (minor !== 19) return minor > 19;
+  return patch >= 4;
+}
+
+/** Replaces comments with spaces, keeping newlines so line numbers stay right. */
+function stripNginxComments(text) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < text.length) {
+    const ch = text[i];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < text.length && text[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/** Extracts the TCP port from an nginx `listen` address token. */
+function parseListenPort(spec) {
+  if (!spec || /^unix:/i.test(spec)) return null;
+  let match = spec.match(/^\[[^\]]+\](?::(\d+))?$/);
+  if (match) return match[1] ? Number(match[1]) : 80;
+  if (/^\d+$/.test(spec)) return Number(spec);
+  match = spec.match(/:(\d+)$/);
+  if (match) return Number(match[1]);
+  if (/^[^:]+$/.test(spec)) return 80;
+  return null;
+}
+
+/**
+ * Lists every `listen ... default_server;` (or legacy `default`) in a config,
+ * ignoring comments. Line numbers are 1-based.
+ * @param {string} text
+ * @returns {Array<{ port: number, line: number }>}
+ */
+export function findDefaultServers(text) {
+  if (typeof text !== 'string') return [];
+  const stripped = stripNginxComments(text);
+  const found = [];
+  const re = /\blisten\s+([^;]+);/g;
+  let match;
+  while ((match = re.exec(stripped)) !== null) {
+    const tokens = match[1].trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) continue;
+    const isDefault = tokens.slice(1).some((token) => token === 'default_server' || token === 'default');
+    if (!isDefault) continue;
+    const port = parseListenPort(tokens[0]);
+    if (port === null || !Number.isFinite(port)) continue;
+    const line = 1 + (stripped.slice(0, match.index).match(/\n/g)?.length ?? 0);
+    found.push({ port, line });
+  }
+  return found;
+}
+
+/** Splits nginx text into significant tokens, skipping comments. */
+function tokenizeNginx(text) {
+  const tokens = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const start = i;
+      i += 1;
+      let value = '';
+      while (i < text.length && text[i] !== quote) {
+        if (text[i] === '\\' && i + 1 < text.length) {
+          value += text[i + 1];
+          i += 2;
+        } else {
+          value += text[i];
+          i += 1;
+        }
+      }
+      if (i < text.length) i += 1;
+      tokens.push({ type: 'string', value, start, end: i });
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === ';') {
+      tokens.push({ type: 'symbol', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < text.length && !/[\s{};#]/.test(text[i])) i += 1;
+    tokens.push({ type: 'word', value: text.slice(start, i), start, end: i });
+  }
+  return tokens;
+}
+
+/**
+ * Parses server blocks well enough to find server_name directives, existing
+ * challenge locations, and the opening brace offsets. Comments and quoted
+ * strings are handled by tokenizeNginx; nested blocks are tracked by tokens.
+ */
+function parseNginxServerBlocks(text) {
+  const tokens = tokenizeNginx(text);
+  const blocks = [];
+  const stack = [];
+  let directive = [];
+  const nearestServer = () => {
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+      if (stack[i].type === 'server') return stack[i].block;
+    }
+    return null;
+  };
+
+  for (const token of tokens) {
+    if (token.type === 'word' || token.type === 'string') {
+      directive.push(token.value);
+      continue;
+    }
+    if (token.value === ';') {
+      if (stack[stack.length - 1]?.type === 'server'
+        && directive[0] === 'server_name') {
+        stack[stack.length - 1].block.serverNames.push(...directive.slice(1));
+      }
+      directive = [];
+      continue;
+    }
+    if (token.value === '{') {
+      if (directive.length === 1 && directive[0] === 'server') {
+        const block = {
+          openBrace: token.start,
+          closeBrace: null,
+          serverNames: [],
+          hasChallenge: false,
+        };
+        blocks.push(block);
+        stack.push({ type: 'server', block });
+      } else {
+        if (directive[0] === 'location'
+          && directive.includes('^~')
+          && directive.includes(ACME_CHALLENGE_PATH)) {
+          const server = nearestServer();
+          if (server) server.hasChallenge = true;
+        }
+        stack.push({ type: 'other' });
+      }
+      directive = [];
+      continue;
+    }
+    if (token.value === '}') {
+      const context = stack.pop();
+      if (context?.type === 'server') context.block.closeBrace = token.start;
+      directive = [];
+    }
+  }
+  return blocks;
+}
+
+function serverBlockMatchesName(block, names) {
+  return block.serverNames.some((token) => {
+    const serverName = String(token).toLowerCase();
+    return names.some((name) => {
+      if (serverName === name) return true;
+      return serverName.startsWith('*.') && name.endsWith(serverName.slice(1));
+    });
+  });
+}
+
+function insertionOffset(text, braceIndex, eol) {
+  let i = braceIndex + 1;
+  while (i < text.length && (text[i] === ' ' || text[i] === '\t')) i += 1;
+  if (text[i] === '\r' && text[i + 1] === '\n') return { offset: i + 2, inline: false };
+  if (text[i] === '\n') return { offset: i + 1, inline: false };
+  if (text[i] === '#') {
+    while (i < text.length && text[i] !== '\n' && text[i] !== '\r') i += 1;
+    if (text[i] === '\r' && text[i + 1] === '\n') return { offset: i + 2, inline: false };
+    if (text[i] === '\n') return { offset: i + 1, inline: false };
+    return { offset: i, inline: false };
+  }
+  return { offset: braceIndex + 1, inline: true, eol };
+}
+
+/**
+ * Textually inserts the ACME challenge location as the first line inside each
+ * server block whose server_name matches any of `names` and that lacks it.
+ *
+ * Pure: every byte outside the inserted location text is preserved, including
+ * comments, nested location braces and the file's line endings (LF or CRLF).
+ * `blocks` is the number of server blocks that received the location.
+ *
+ * @param {string} text
+ * @param {string|string[]} names
+ * @param {number} [port] Challenge listener port
+ * @returns {{ text: string, changed: boolean, blocks: number }}
+ */
+export function insertChallengeLocation(text, names, port) {
+  if (typeof text !== 'string') return { text, changed: false, blocks: 0 };
+  const wanted = (Array.isArray(names) ? names : [names])
+    .filter((name) => typeof name === 'string' && name.trim() !== '')
+    .map((name) => name.trim().toLowerCase());
+  if (wanted.length === 0) return { text, changed: false, blocks: 0 };
+
+  const blocks = parseNginxServerBlocks(text);
+  const targets = blocks.filter((block) => !block.hasChallenge
+    && serverBlockMatchesName(block, wanted));
+  if (targets.length === 0) return { text, changed: false, blocks: 0 };
+
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const challenge = buildChallengeLocation(port).split('\n').join(eol);
+  const edits = targets.map((block) => {
+    const where = insertionOffset(text, block.openBrace, eol);
+    const payload = where.inline ? `${eol}${challenge}${eol}` : `${challenge}${eol}`;
+    return { offset: where.offset, payload };
+  }).sort((a, b) => b.offset - a.offset);
+
+  let result = text;
+  for (const edit of edits) {
+    result = result.slice(0, edit.offset) + edit.payload + result.slice(edit.offset);
+  }
+  return { text: result, changed: true, blocks: edits.length };
 }
 
 /** Path prefix the deploy hook answers on. Shared with core/deploy/hookServer.js. */
@@ -414,14 +882,23 @@ export function migrateDomain(d) {
  * @param {Object} domain - Domain configuration object (v2 schema)
  * @param {string} nginxDir - Nginx directory path
  * @param {string} sslDir - SSL certificate directory path
+ * Returns the config BODY only: generateConf() adds the managed header around
+ * it. Pass { legacy149: true } to reproduce the exact 1.4.9 output (no 443
+ * challenge location and no header, with the header omitted by generateConf).
+ *
+ * @param {Object} domain - Domain configuration object (v2 schema)
+ * @param {string} nginxDir - Nginx directory path
+ * @param {string} sslDir - SSL certificate directory path
  * @param {Object} [options]
  * @param {string} [options.certPathStyle] - One of CERT_PATH_STYLES (default 'forward')
- * @returns {string} Complete nginx conf content for the domain
+ * @param {boolean} [options.legacy149] - Reproduce 1.4.9 output exactly
+ * @returns {string} Complete nginx conf body for the domain (no managed header)
  */
 export function buildConf(domain, nginxDir, sslDir, options = {}) {
   const error = nginxDomainError(domain) || nginxPathError(nginxDir, 'nginxDir') || nginxPathError(sslDir, 'sslDir');
   if (error) throw new NginxFieldError(error);
   const certPathStyle = options.certPathStyle ?? CERT_PATH_STYLES.FORWARD;
+  const legacy149 = options.legacy149 === true;
   const {
     name,
     port,
@@ -579,6 +1056,12 @@ ${challengeLocation}
     if (isWindows) mainBlock.push(` ${CERT_PATH_COMMENTS[certPathStyle]}`);
     mainBlock.push(` ssl_certificate ${certPath};`);
     mainBlock.push(` ssl_certificate_key ${keyPath};`);
+    // The port-443 block answers the ACME challenge too (before other
+    // locations), so HTTP-01 renewal works through the HTTPS redirect as well.
+    if (!legacy149) {
+      mainBlock.push(``);
+      mainBlock.push(challengeLocation);
+    }
   }
 
   // Performance: client_max_body_size
@@ -718,11 +1201,13 @@ export async function generateConf(domain, options = {}) {
   const { nginxDir, sslDir, acmeChallengePort } = config;
   const confDir = getConfDDir(nginxDir);
   const confPath = path.join(confDir, `${domain.name}.conf`);
-  const confContent = buildConf(domain, nginxDir, sslDir, {
+  const confBody = buildConf(domain, nginxDir, sslDir, {
     acmeChallengePort,
     deployHookPort: deployHookPortFor(domain.name, config),
     ...options,
   });
+  // legacy149 must reproduce the exact 1.4.9 file, header included.
+  const confContent = options.legacy149 === true ? confBody : withManagedHeader(confBody);
 
   // Ensure conf.d directory exists
   await fs.mkdir(confDir, { recursive: true });

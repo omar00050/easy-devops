@@ -10,14 +10,42 @@
 
 import { io } from 'socket.io-client';
 import { createHash } from 'crypto';
+import fs from 'fs';
 import os from 'os';
 import { dbGet } from '../db.js';
 import { loadConfig } from '../config.js';
 import { run } from '../shell.js';
-import { getStatus, start as nginxStart, stop as nginxStop, restart as nginxRestart, test as nginxTest, reload as nginxReload, listConfigs, getConfig, saveConfig, getLogs } from '../nginx-service.js';
+import {
+  getStatus,
+  start as nginxStart,
+  stop as nginxStop,
+  restart as nginxRestart,
+  test as nginxTest,
+  reload as nginxReload,
+  listConfigs,
+  getConfig,
+  saveConfig,
+  previewSave,
+  listConfigBackups,
+  restoreConfigBackup,
+  getLogs,
+} from '../nginx-service.js';
+import {
+  catchAllStatus,
+  enableCatchAll,
+  disableCatchAll,
+  unknownHostsSeen,
+} from '../nginx-catchall.js';
+import {
+  actionLogPath,
+  readActionsSince,
+  toActionLogPayload,
+  ACTION_LOG_FILE,
+} from '../actionLog.js';
+import { failingRenewals, getAutoRenewState, describeCertificate } from '../cert-renewal.js';
 import { publish } from '../jobs/bus.js';
 import { getLastDomainHealth, probeDomains, DOMAIN_HEALTH_POLL_MS } from '../jobs/monitors.js';
-import { isWindows, platformName, isDevDataDir, currentAccount } from '../platform.js';
+import { isWindows, platformName, isDevDataDir, currentAccount, getDataDir } from '../platform.js';
 import { listAllCerts, getCertExpiry } from '../cert-reader.js';
 import { backgroundServiceState, primeServiceFacts } from '../service/index.js';
 import { checkDrift } from '../service/versionDrift.js';
@@ -54,6 +82,7 @@ const RECONNECT_DELAY_MAX = 60_000;
 
 let socket = null;
 let intervals = [];
+let actionLogTailer = null;
 
 // socket.io-client does NOT auto-reconnect after a server-initiated
 // disconnect ("io server disconnect"), which is exactly what the hub does when
@@ -133,12 +162,65 @@ async function pushServerInfo({ target = socket } = {}) {
   } catch { /* non-fatal */ }
 }
 
-async function pushNginxStatus({ target = socket } = {}) {
+/**
+ * `unknownHostsSeen()` reads up to 20 MB of nginx logs. The nginx status push
+ * runs every 5 s, so the scan result is cached for five minutes; turning
+ * reject-unknown on or off invalidates it.
+ */
+const UNKNOWN_HOSTS_CACHE_MS = 5 * 60_000;
+let unknownHostsCache = { key: null, at: 0, value: null };
+
+function invalidateUnknownHostsCache() {
+  unknownHostsCache = { key: null, at: 0, value: null };
+}
+
+async function defaultUnknownHostsSeen() {
+  let key = 'default';
+  try {
+    const config = loadConfig();
+    key = `${getDataDir()}|${config.nginxDir ?? ''}`;
+  } catch { /* key stays generic */ }
+  const now = Date.now();
+  if (unknownHostsCache.value
+    && unknownHostsCache.key === key
+    && now - unknownHostsCache.at < UNKNOWN_HOSTS_CACHE_MS) {
+    return unknownHostsCache.value;
+  }
+  const value = await unknownHostsSeen({ days: 7 });
+  unknownHostsCache = { key, at: now, value };
+  return value;
+}
+
+export async function pushNginxStatus({ target = socket, deps = {} } = {}) {
   if (!target?.connected) return;
   try {
-    const status = await getStatus();
+    const readStatus = deps.getStatus ?? getStatus;
+    const status = await readStatus();
     if (!target.connected) return;
-    target.emit('nginx:status', { running: status.running, version: status.version ?? null });
+
+    let catchAll = null;
+    try {
+      const readCatchAll = deps.catchAllStatus ?? catchAllStatus;
+      catchAll = await readCatchAll({ version: status.version ?? null });
+    } catch { catchAll = null; }
+
+    let unknownHosts = null;
+    try {
+      unknownHosts = deps.unknownHostsSeen
+        ? await deps.unknownHostsSeen({ days: 7 })
+        : await defaultUnknownHostsSeen();
+    } catch { unknownHosts = null; }
+
+    if (!target.connected) return;
+    target.emit('nginx:status', {
+      running: status.running,
+      version: status.version ?? null,
+      // Additive 1.4.10 field: catch-all status plus the unknown hosts seen.
+      rejectUnknown: {
+        ...(catchAll && typeof catchAll === 'object' ? catchAll : {}),
+        unknownHosts,
+      },
+    });
   } catch { /* non-fatal */ }
 }
 
@@ -308,13 +390,25 @@ function appsFromListing(text) {
   }
 }
 
+/**
+ * The operator helper that lets the Hub control the operator's PM2 is planned
+ * for 1.4.11. Every service-account refusal (and the `pm2.fix` record shown
+ * beside it) says so, with the same sentence in both Hub commands.
+ */
+export const PM2_HELPER_PLANNED_NOTE = ' The operator helper that lets the Hub control PM2 is planned for 1.4.11.';
+
+export function withPm2HelperNote(fix, reason) {
+  if (reason !== 'service_account' || typeof fix !== 'string' || !fix.trim()) return fix ?? null;
+  return fix.includes('1.4.11') ? fix : `${fix}${PM2_HELPER_PLANNED_NOTE}`;
+}
+
 /** The contract's PM2 record: exactly the fields the Hub renders. */
 function pm2Record(state) {
   return {
     state: typeof state?.state === 'string' ? state.state : 'unavailable',
     reason: state?.reason ?? null,
     message: state?.message ?? null,
-    fix: state?.fix ?? null,
+    fix: withPm2HelperNote(state?.fix, state?.reason),
     user: state?.user ?? null,
   };
 }
@@ -461,6 +555,31 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
       versionDrift = null;
     }
 
+    // 1.4.10 additions: renewal health, operator folder access and the boot
+    // mechanism record. Every failure is unknown/null, never a false claim.
+    let renewals = null;
+    try {
+      const list = (deps.failingRenewals ?? failingRenewals)();
+      if (Array.isArray(list)) {
+        renewals = {
+          count: list.length,
+          first: list.slice(0, 5).map((entry) => ({
+            domain: entry?.domain ?? null,
+            lastError: entry?.lastError ?? null,
+          })),
+        };
+      }
+    } catch { renewals = null; }
+
+    let serviceRecord = {};
+    try {
+      serviceRecord = deps.readServiceState
+        ? (deps.readServiceState() ?? {})
+        : (dbGet('service-state') ?? {});
+    } catch { serviceRecord = {}; }
+    const operatorConfigAccess = projectOperatorConfigAccess(serviceRecord?.operatorConfigAccess);
+    const pm2Boot = typeof serviceRecord?.pm2Boot === 'string' ? serviceRecord.pm2Boot : null;
+
     if (!target.connected) return;
     target.emit('service:state', {
       // ── pre-1.4.9 fields, unchanged names and types ──────────────────────
@@ -489,8 +608,29 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
       serverMode: s.serverMode === true,
       runAs,
       pm2,
+      // ── 1.4.10 ───────────────────────────────────────────────────────────
+      failingRenewals: renewals,
+      operatorConfigAccess,
+      pm2Boot,
     });
   } catch { /* non-fatal */ }
+}
+
+/** Projects the recorded operator folder-access outcome to the Hub shape. */
+function projectOperatorConfigAccess(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const dirs = Array.isArray(raw.dirs)
+    ? raw.dirs.map((entry) => ({
+      dir: entry?.dir ?? null,
+      status: entry?.status ?? null,
+      reason: entry?.reason ?? null,
+    }))
+    : [];
+  return {
+    ok: raw.ok === true,
+    fix: raw.fix ?? null,
+    dirs,
+  };
 }
 
 /**
@@ -533,18 +673,50 @@ export async function pushProcesses({ target = socket, deps = {} } = {}) {
   }
 }
 
-async function pushCertExpiry({ target = socket } = {}) {
+export async function pushCertExpiry({ target = socket, deps = {} } = {}) {
   if (!target?.connected) return;
   try {
-    const certs = await listAllCerts({ includeUnusable: true });
+    const listCerts = deps.listCerts ?? listAllCerts;
+    const describe = deps.describeCertificate ?? describeCertificate;
+    const readState = deps.getAutoRenewState ?? getAutoRenewState;
+    const certs = await listCerts({ includeUnusable: true });
+    let renewState = {};
+    try {
+      const raw = readState();
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) renewState = raw;
+    } catch { renewState = {}; }
+
+    const rows = await Promise.all((Array.isArray(certs) ? certs : []).map(async (c) => {
+      let info = null;
+      try { info = await describe(c.domain); } catch { info = null; }
+      const servedRaw = info?.served;
+      const served = servedRaw && typeof servedRaw === 'object'
+        ? {
+          notAfter: servedRaw.notAfter ?? null,
+          fingerprintMatches: servedRaw.fingerprintMatches === true,
+        }
+        : null;
+      const st = renewState?.[c.domain] ?? {};
+      const failures = Number(st.failures);
+      const renewal = {
+        lastResult: typeof st.lastResult === 'string' ? st.lastResult : null,
+        lastError: typeof st.lastError === 'string' ? st.lastError : null,
+        failures: Number.isFinite(failures) ? failures : 0,
+        lastAttemptAt: typeof st.lastAttemptAt === 'number' ? st.lastAttemptAt : null,
+      };
+      return {
+        domain: c.domain,
+        expiresAt: c.expiry ?? null,
+        daysLeft: c.daysLeft ?? null,
+        status: c.status ?? null,
+        label: c.label ?? null,
+        renewal,
+        served,
+      };
+    }));
+
     if (!target.connected) return;
-    target.emit('cert:expiry', certs.map(c => ({
-      domain: c.domain,
-      expiresAt: c.expiry ?? null,
-      daysLeft: c.daysLeft ?? null,
-      status: c.status ?? null,
-      label: c.label ?? null,
-    })));
+    target.emit('cert:expiry', rows);
   } catch { /* non-fatal */ }
 }
 
@@ -598,12 +770,21 @@ export function createCommandProgress(
     isAllowed = () => true,
     isConnected = () => Boolean(target?.connected),
     getRevision = getHubRevision,
+    getServerId = () => {
+      try { return getHubLink()?.serverId ?? null; } catch { return null; }
+    },
     emit: deliver = (payload) => {
       if (target?.connected) target.emit('command:progress', payload);
     },
   } = {},
 ) {
   if (!requestId) return () => {};
+
+  let serverId = null;
+  try {
+    const value = getServerId();
+    if (typeof value === 'string' && value.trim()) serverId = value.trim();
+  } catch { serverId = null; }
 
   let windowStartedAt = 0;
   let sentInWindow = 0;
@@ -671,6 +852,7 @@ export function createCommandProgress(
       }
 
       const payload = { requestId, step: String(step), status, at: new Date().toISOString() };
+      if (serverId) payload.serverId = serverId;
       if (typeof detail === 'string' && detail) {
         payload.detail = detail.length > PROGRESS_DETAIL_MAX
           ? detail.slice(0, PROGRESS_DETAIL_MAX)
@@ -695,6 +877,123 @@ export function createCommandProgress(
       }
     } catch { /* never throw */ }
   };
+}
+
+// ─── Local action log tail (P1) ───────────────────────────────────────────────
+//
+// The dashboard and the CLI record local actions in <dataDir>/action-log.jsonl.
+// The agent usually runs in another process (the daemon), so it tails that file
+// while connected and emits each new entry as `action:log`. On connect it
+// starts at the current end of the file: history is never replayed.
+
+export const ACTION_LOG_POLL_MS = 5_000;
+export const ACTION_LOG_MAX_SEEN = 500;
+
+/**
+ * Builds a tailer for one connection. Exported so tests can drive it with a
+ * fake target and a scratch data directory.
+ *
+ * @param {Object} [opts]
+ */
+export function createActionLogTailer({
+  target = null,
+  getTarget = () => target,
+  dataDir = undefined,
+  pollMs = ACTION_LOG_POLL_MS,
+  readSince = readActionsSince,
+  toPayload = toActionLogPayload,
+  fsWatch = fs.watch,
+  watch = true,
+} = {}) {
+  let offset = null;
+  let timer = null;
+  let watcher = null;
+  const seen = new Set();
+  const dir = () => dataDir ?? getDataDir();
+  const currentTarget = () => (typeof getTarget === 'function' ? getTarget() : target) ?? target;
+
+  const remember = (id) => {
+    if (typeof id !== 'string' || !id) return false;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    if (seen.size > ACTION_LOG_MAX_SEEN) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) seen.delete(oldest);
+    }
+    return true;
+  };
+
+  const poll = () => {
+    if (offset === null) return;
+    try {
+      const { entries, offset: next } = readSince(offset, { dataDir: dir() });
+      if (Number.isInteger(next)) offset = next;
+      if (!Array.isArray(entries) || entries.length === 0) return;
+      const current = currentTarget();
+      for (const entry of entries) {
+        if (!remember(entry?.id)) continue;
+        if (!current?.connected) continue;
+        try { current.emit('action:log', toPayload(entry)); } catch { /* one bad emit must not stop the tail */ }
+      }
+    } catch { /* a tail must never break the connection */ }
+  };
+
+  const stop = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (watcher) {
+      try { watcher.close(); } catch { /* already closed */ }
+      watcher = null;
+    }
+    offset = null;
+  };
+
+  const start = () => {
+    stop();
+    let size = 0;
+    try { size = fs.statSync(actionLogPath(dir())).size; } catch { size = 0; }
+    offset = size;
+    timer = setInterval(poll, pollMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    if (watch) {
+      try {
+        watcher = fsWatch(dir(), (_event, filename) => {
+          if (filename === undefined || filename === null) { poll(); return; }
+          if (String(filename).includes(ACTION_LOG_FILE)) poll();
+        });
+        if (typeof watcher?.on === 'function') {
+          watcher.on('error', () => {
+            try { watcher?.close(); } catch { /* already closed */ }
+            watcher = null;
+          });
+        }
+        if (typeof watcher?.unref === 'function') watcher.unref();
+      } catch { watcher = null; }
+    }
+  };
+
+  return {
+    start,
+    stop,
+    poll,
+    get offset() { return offset; },
+    seenCount: () => seen.size,
+  };
+}
+
+function startActionLogTailing({ target = socket } = {}) {
+  stopActionLogTailing();
+  try {
+    actionLogTailer = createActionLogTailer({ target });
+    actionLogTailer.start();
+  } catch {
+    actionLogTailer = null;
+  }
+}
+
+function stopActionLogTailing() {
+  if (!actionLogTailer) return;
+  try { actionLogTailer.stop(); } catch { /* best effort */ }
+  actionLogTailer = null;
 }
 
 /**
@@ -828,8 +1127,37 @@ async function handleReloadNginx(payload, ack, { target = socket } = {}) {
   }, ack, { target });
 }
 
-async function handleNginxAction(payload, ack, { target = socket } = {}) {
-  return runCommand('hub:nginxAction', payload, async ({ action }, stillAllowed) => {
+export async function handleNginxAction(
+  payload,
+  ack,
+  {
+    target = socket,
+    catchAll = null,
+    pushStatus = (t) => pushNginxStatus({ target: t }),
+    notify = notifyLocalDashboard,
+  } = {},
+) {
+  return runCommand('hub:nginxAction', payload, async (body, stillAllowed) => {
+    const { action } = body ?? {};
+    if (action === 'rejectUnknown') {
+      if (typeof body?.enabled !== 'boolean') {
+        throw new Error('enabled must be true or false (turn reject unknown domains on or off).');
+      }
+      const enable = catchAll?.enable ?? enableCatchAll;
+      const disable = catchAll?.disable ?? disableCatchAll;
+      const r = body.enabled
+        ? await enable({ confirmDisableDistroDefault: body.confirmDisableDistroDefault === true })
+        : await disable();
+      stillAllowed();
+      if (r && r.ok === false) {
+        throw refusalError(r, r.fix || r.error || 'Could not update reject unknown domains.');
+      }
+      invalidateUnknownHostsCache();
+      try { await pushStatus(target); } catch { /* status refresh is best effort */ }
+      notify('nginx');
+      return { action: 'rejectUnknown', ...(r && typeof r === 'object' ? r : { ok: true }) };
+    }
+
     const actions = {
       start: nginxStart, stop: nginxStop, restart: nginxRestart, test: nginxTest,
     };
@@ -838,8 +1166,8 @@ async function handleNginxAction(payload, ack, { target = socket } = {}) {
 
     const r = await fn();
     stillAllowed();
-    pushNginxStatus({ target });
-    notifyLocalDashboard('nginx');
+    pushStatus(target);
+    notify('nginx');
     if (r && r.success === false) throw new Error(r.output || `nginx ${action} failed`);
     return { action, output: r?.output ?? '' };
   }, ack, { target });
@@ -905,9 +1233,13 @@ export async function handleSaveConfig(
   ack,
   {
     save = saveConfig,
+    preview = previewSave,
     reload = nginxReload,
     permissions = getPermissions,
     target = socket,
+    pushStatus = (t) => pushNginxStatus({ target: t }),
+    pushConfigs = (t) => pushDomainConfigs({ target: t }),
+    notify = notifyLocalDashboard,
   } = {},
 ) {
   return runCommand('hub:saveConfig', payload, async (body, stillAllowed) => {
@@ -915,19 +1247,35 @@ export async function handleSaveConfig(
     if (typeof filename !== 'string' || !filename.trim()) throw new Error('filename is required');
     if (typeof content !== 'string') throw new Error('content must be a string');
 
+    // Preview computes a unified diff and writes nothing. The outer permission
+    // check already chose nginx.config.view for an explicit preview: true.
+    if (body?.preview === true) {
+      const p = await preview(filename, content);
+      stillAllowed();
+      return {
+        filename,
+        diff: typeof p?.diff === 'string' ? p.diff : '',
+        exists: p?.exists === true,
+        status: p?.status ?? null,
+      };
+    }
+
     // Decided BEFORE the write, so the answer cannot depend on anything the
     // save itself changes.
     const wanted = resolveSaveConfigReload(body, permissions());
 
     // saveConfig() validates the filename, keeps the write inside the nginx
     // config directory, tests with isNginxTestOk() and restores the previous
-    // bytes when nginx rejects the result.
-    const r = await save(filename, content);
+    // bytes when nginx rejects the result. `reload: false` is deliberate:
+    // reloading is a separate capability, checked here, so the Hub's
+    // nginx.reload permission can never be bypassed by the save.
+    const r = await save(filename, content, { reload: false });
     if (!r?.success) throw new Error(r?.output || 'nginx rejected the config');
 
     const result = {
       filename,
       output: r.output ?? '',
+      backupId: r.backupId ?? null,
       reloadRequested: wanted.requested,
       reloaded: false,
       reloadDetail: wanted.reason,
@@ -954,10 +1302,70 @@ export async function handleSaveConfig(
     }
 
     stillAllowed();
-    pushNginxStatus({ target });
-    pushDomainConfigs({ target });
-    notifyLocalDashboard('nginx');
+    pushStatus(target);
+    pushConfigs(target);
+    notify('nginx');
     return result;
+  }, ack, { target });
+}
+
+// ─── Config backups ───────────────────────────────────────────────────────────
+
+export async function handleConfigBackup(
+  payload,
+  ack,
+  {
+    list = listConfigBackups,
+    restore = restoreConfigBackup,
+    target = socket,
+    pushStatus = (t) => pushNginxStatus({ target: t }),
+    pushConfigs = (t) => pushDomainConfigs({ target: t }),
+    notify = notifyLocalDashboard,
+  } = {},
+) {
+  return runCommand('hub:configBackup', payload, async (body, stillAllowed) => {
+    const { action, filename } = body ?? {};
+    if (typeof filename !== 'string' || !filename.trim()) throw new Error('filename is required');
+
+    if (action === 'list') {
+      const backups = await list(filename);
+      stillAllowed();
+      // The backup store's `path` is a server-local absolute path; the Hub
+      // needs the id and metadata, never the path.
+      return {
+        filename,
+        backups: (Array.isArray(backups) ? backups : []).map((entry) => ({
+          id: entry?.id ?? null,
+          reason: entry?.reason ?? null,
+          at: entry?.at ?? null,
+          size: entry?.size ?? null,
+          sha256: entry?.sha256 ?? null,
+        })),
+      };
+    }
+
+    if (action === 'restore') {
+      if (typeof body.id !== 'string' || !body.id.trim()) throw new Error('id is required');
+      const id = body.id.trim();
+      // restoreConfigBackup() backs up the current file, writes the exact
+      // bytes, runs nginx -t and reloads, restoring on failure.
+      const r = await restore(filename, id);
+      if (r && r.success === false) throw new Error(r.output || 'nginx rejected the restored config');
+
+      stillAllowed();
+      pushStatus(target);
+      pushConfigs(target);
+      notify('nginx');
+      return {
+        filename,
+        id,
+        output: r?.output ?? '',
+        backupId: r?.backupId ?? null,
+        reloaded: r?.reloaded === true,
+      };
+    }
+
+    throw new Error(`Unknown config backup action: ${action}`);
   }, ack, { target });
 }
 
@@ -1095,10 +1503,26 @@ export async function handleManageDeploy(
   {
     handleHubDeployCommand = null,
     loadHubDeployCommand = () => import('../deploy/hubCommands.js'),
+    loadApps = () => import('../deploy/apps.js'),
+    runner: deployRunner = runner,
+    deps = {},
+    pushApps = pushDeployApps,
     target = socket,
   } = {},
 ) {
   return runCommand('hub:manageDeploy', payload, async (p, stillAllowed) => {
+    // 1.4.10: start/stop/restart a deployed app's own PM2 process. Resolved
+    // through the deploy registry to the PM2 name `ez-<id>` and run by
+    // runner.js; never by a name the Hub supplied.
+    if (['start', 'stop', 'restart'].includes(p?.action)) {
+      return runDeployProcessAction(p, stillAllowed, {
+        target,
+        runner: deployRunner,
+        deps,
+        loadApps,
+      });
+    }
+
     if (!handleHubDeployCommand) {
       ({ handleHubDeployCommand } = await loadHubDeployCommand());
     }
@@ -1114,7 +1538,7 @@ export async function handleManageDeploy(
         permissions,
         recheck: stillAllowed,
         onFinished: () => {
-          if (commandVerdict('hub:manageDeploy', p).allowed) pushDeployApps({ target });
+          if (commandVerdict('hub:manageDeploy', p).allowed) pushApps({ target });
         },
         onProgress: guardSideEffect('hub:manageDeploy', p, progress),
       });
@@ -1128,7 +1552,7 @@ export async function handleManageDeploy(
       // Whatever the action was, the list is the thing that may have changed.
       const allowedNow = commandVerdict('hub:manageDeploy', p).allowed;
       if (allowedNow && !['list', 'detail', 'run', 'github', 'getEnv'].includes(p?.action)) {
-        pushDeployApps({ target });
+        pushApps({ target });
       }
       // Linking or deleting with a domain changes the domain list too.
       if (allowedNow && ['linkDomain', 'delete'].includes(p?.action)) {
@@ -1136,6 +1560,75 @@ export async function handleManageDeploy(
       }
     }
   }, ack, { target });
+}
+
+/**
+ * Runs hub:manageDeploy { action: start|stop|restart, id } for one registered
+ * app. A Windows Server service account is refused before anything at all is
+ * spawned, with the same refusal shape and wording as hub:manageProcess.
+ */
+async function runDeployProcessAction(payload, stillAllowed, {
+  runner: processRunner = runner,
+  deps = {},
+  loadApps = () => import('../deploy/apps.js'),
+} = {}) {
+  const access = (processRunner.pm2Access ?? runner.pm2Access)({ deps });
+  if (!access.ok) {
+    const fix = withPm2HelperNote(access.fix, access.reason);
+    throw refusalError({
+      ok: false,
+      reason: access.reason,
+      message: access.message,
+      fix,
+      user: access.user ?? null,
+    }, access.message);
+  }
+
+  const id = payload?.id;
+  const apps = await loadApps();
+  const getApp = apps?.getApp;
+  const pm2Name = apps?.pm2Name;
+  const validateAppId = apps?.validateAppId;
+  let app = null;
+  if (typeof getApp === 'function'
+    && typeof id === 'string'
+    && (typeof validateAppId !== 'function' || validateAppId(id) === null)) {
+    app = getApp(id) ?? null;
+  }
+  if (!app) {
+    const message = `No app named "${id}".`;
+    throw refusalError({
+      ok: false,
+      status: 404,
+      code: 'app_not_found',
+      error: message,
+    }, message);
+  }
+  const processName = typeof pm2Name === 'function' ? pm2Name(app.id) : null;
+  if (typeof processName !== 'string' || !processName.trim() || processName.length > 200) {
+    throw new Error(`Could not resolve a valid PM2 process name for app "${app.id}".`);
+  }
+
+  const actions = {
+    // PM2 "start" for an app that exists is a restart, as in hub:manageProcess.
+    start: processRunner.restart,
+    restart: processRunner.restart,
+    stop: processRunner.stop,
+  };
+  const fn = actions[payload?.action];
+  if (typeof fn !== 'function') throw new Error(`Unknown deployment action: ${payload?.action}`);
+
+  stillAllowed();
+  const result = await fn(processName);
+  if (!result?.ok) throw new Error(result?.output || `pm2 ${payload?.action} failed`);
+  stillAllowed();
+  return {
+    id: app.id,
+    action: payload?.action,
+    name: processName,
+    managed: true,
+    output: result.output ?? '',
+  };
 }
 
 export async function handleDeployHook(
@@ -1189,11 +1682,12 @@ export async function handleManageProcess(
     // fields) exactly as it does for every other refused command.
     const access = (processRunner.pm2Access ?? runner.pm2Access)({ deps });
     if (!access.ok) {
+      const fix = withPm2HelperNote(access.fix, access.reason);
       throw refusalError({
         ok: false,
         reason: access.reason,
         message: access.message,
-        fix: access.fix,
+        fix,
         user: access.user ?? null,
       }, access.message);
     }
@@ -1372,45 +1866,46 @@ function notifyLocalDashboard(section) {
 
 // ─── Lifecycle ─────────────────────────────────────────────────────────────────
 
-function startHeartbeats() {
+function startHeartbeats({ target = socket } = {}) {
   stopHeartbeats(); // clear any existing intervals first
   lastProjectedDeployApps = [];
   lastDeployLogsGranted = null;
+  startActionLogTailing({ target });
 
   // Forget the revision we had last pushed. Anything could have changed while
   // the socket was down, and the hub may have been restarted or re-seeded, so
   // the next poll must be allowed to push even if the counter has not moved.
   lastRevision = -1;
-  intervals.push(setInterval(pushNginxStatus, 5_000));
-  intervals.push(setInterval(pushResources, 30_000));
-  intervals.push(setInterval(pushDomainHealth, 60_000));
-  intervals.push(setInterval(pushDomainConfigs, 5 * 60_000));
-  intervals.push(setInterval(pushChannelsList, 5 * 60_000));
-  intervals.push(setInterval(pushCertExpiry, 12 * 60 * 60 * 1000));
+  intervals.push(setInterval(() => pushNginxStatus({ target }), 5_000));
+  intervals.push(setInterval(() => pushResources({ target }), 30_000));
+  intervals.push(setInterval(() => pushDomainHealth({ target }), 60_000));
+  intervals.push(setInterval(() => pushDomainConfigs({ target }), 5 * 60_000));
+  intervals.push(setInterval(() => pushChannelsList({ target }), 5 * 60_000));
+  intervals.push(setInterval(() => pushCertExpiry({ target }), 12 * 60 * 60 * 1000));
   // Both of these shell out to PM2, so they are deliberately infrequent.
-  intervals.push(setInterval(pushServiceState, 5 * 60_000));
-  intervals.push(setInterval(pushProcesses, 60_000));
+  intervals.push(setInterval(() => pushServiceState({ target }), 5 * 60_000));
+  intervals.push(setInterval(() => pushProcesses({ target }), 60_000));
   // A deployment can be started from the dashboard or by CI, in another
   // process, so the Hub learns about it from this rather than from an event.
-  intervals.push(setInterval(pushDeployApps, 20_000));
+  intervals.push(setInterval(() => pushDeployApps({ target }), 20_000));
   // Cheap shared signal so CLI-side changes reach the Hub in seconds.
   intervals.push(setInterval(checkRevision, REVISION_POLL_MS));
   // Push immediately on connect
-  pushNginxStatus();
-  pushResources();
-  pushDomainHealth();
-  pushDomainConfigs();
-  pushChannelsList();
-  pushCertExpiry();
-  pushPermissions();
-  pushServiceState();
-  pushProcesses();
-  pushDeployApps();
+  pushNginxStatus({ target });
+  pushResources({ target });
+  pushDomainHealth({ target });
+  pushDomainConfigs({ target });
+  pushChannelsList({ target });
+  pushCertExpiry({ target });
+  pushPermissions({ target });
+  pushServiceState({ target });
+  pushProcesses({ target });
+  pushDeployApps({ target });
   // The daemon never runs `sc query` (core/daemon/run.js does not import the
   // service status code), so a synchronous backgroundServiceState() there has
   // no live registration answer. Prime it once per process, WITHOUT delaying
   // the pushes above, and re-push service:state when the answer is in.
-  primeServiceFactsThenPush();
+  primeServiceFactsThenPush({ target });
 }
 
 /**
@@ -1438,6 +1933,7 @@ function primeServiceFactsThenPush({ target = socket } = {}) {
 function stopHeartbeats() {
   for (const id of intervals) clearInterval(id);
   intervals = [];
+  stopActionLogTailing();
 }
 
 function cancelRejoin() {
@@ -1512,8 +2008,8 @@ export function initHubAgent({ commandHandlers = null } = {}) {
     console.log('[hubAgent] Connected to hub');
     cancelRejoin();
     setState(HUB_AGENT_STATUS.CONNECTED, null, 0);
-    pushServerInfo();
-    startHeartbeats();
+    pushServerInfo({ target: self });
+    startHeartbeats({ target: self });
     startDeployProgress({
       emit: (event, payload) => {
         if (socket === self && self.connected) self.emit(event, payload);
@@ -1600,6 +2096,7 @@ export function initHubAgent({ commandHandlers = null } = {}) {
     'hub:nginxAction': handleNginxAction,
     'hub:getConfigs': handleGetConfigs,
     'hub:saveConfig': handleSaveConfig,
+    'hub:configBackup': handleConfigBackup,
     'hub:getLogs': handleGetLogs,
     'hub:manageDeploy': handleManageDeploy,
     'hub:deployHook': handleDeployHook,

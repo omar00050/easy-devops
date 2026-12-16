@@ -32,6 +32,7 @@ import {
 } from '../hooks/useResource';
 import { useService } from '../app/ServiceProvider';
 import { PageHeader } from '../components/layout/PageHeader';
+import { ServiceOperatorStatus } from '../components/settings/ServiceOperatorStatus';
 import { Card, CardBody, CardHeader } from '../components/ui/Card';
 import { Collapsible } from '../components/ui/Collapsible';
 import { ContentTransition } from '../components/ui/ContentTransition';
@@ -829,6 +830,7 @@ export function ProcessesPage() {
               />
 
               <CardBody className="space-y-4">
+                <ServiceOperatorStatus service={service} />
                 {serviceGuidance && (
                   <InlineAlert
                     tone="warning"

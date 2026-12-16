@@ -630,6 +630,583 @@ async function main() {
 
   await stopAll();
 
+  // ── (10) Content transitions ─────────────────────────────────────────────
+  // The shared state machine is plain ESM (`src/dashboard/ui/src/lib/
+  // contentTransition.js`), so this section needs no server and no build. A
+  // fake clock is just explicit `now` values.
+  setGroup('(10) content transitions');
+
+  const uiSrc = path.join(ROOT, 'src', 'dashboard', 'ui', 'src');
+  const transitions = await import(
+    pathToFileURL(path.join(uiSrc, 'lib', 'contentTransition.js')).href
+  );
+  const step = (state, event, options = {}) => transitions.reduce(state, event, options);
+  const viewOf = (state) => transitions.view(state);
+
+  // (a) A fast load never shows a skeleton.
+  const mounted = transitions.initialState({ key: 'overview', ready: false, now: 0 });
+  check('(a) a mount without data starts pending', mounted.phase === 'pending',
+    mounted.phase);
+  const fastReady = step(mounted, { type: 'ready', ready: true, now: 120 });
+  check('(a) ready at 120ms enters without a skeleton', fastReady.phase === 'entering',
+    fastReady.phase);
+  const fastShown = step(fastReady, { type: 'tick', now: 270 });
+  check('(a) entering becomes shown after 150ms', fastShown.phase === 'shown',
+    fastShown.phase);
+  const neverSkeleton = [mounted, fastReady, fastShown, step(fastShown, { type: 'tick', now: 300 })]
+    .some((state) => state.phase === 'skeleton');
+  check('(a) the fast load never reaches skeleton', !neverSkeleton);
+
+  // (b) The skeleton waits 300ms.
+  const slow = transitions.initialState({ key: 'overview', ready: false, now: 0 });
+  check('(b) the pending deadline is 300ms', transitions.nextDeadline(slow, {}) === 300,
+    String(transitions.nextDeadline(slow, {})));
+  const at299 = step(slow, { type: 'tick', now: 299 });
+  check('(b) 299ms is still pending', at299.phase === 'pending', at299.phase);
+  const at300 = step(slow, { type: 'tick', now: 300 });
+  check('(b) the skeleton appears at 300ms', at300.phase === 'skeleton', at300.phase);
+  check('(b) the skeleton is visible and the wrapper is busy',
+    viewOf(at300).skeletonVisible === true && viewOf(at300).busy === true);
+  const slowReady = step(at300, { type: 'ready', ready: true, now: 800 });
+  check('(b) a slow load enters when ready', slowReady.phase === 'entering',
+    slowReady.phase);
+
+  // (c) A key switch hides the old content at once.
+  const shownState = step(
+    transitions.initialState({ key: 'a', ready: true, now: 0 }),
+    { type: 'tick', now: 150 }
+  );
+  check('(c) the setup reaches shown', shownState.phase === 'shown', shownState.phase);
+  const leaving = step(shownState, { type: 'key', key: 'b', ready: false, now: 1000 });
+  check('(c) a key switch leaves immediately', leaving.phase === 'leaving', leaving.phase);
+  check('(c) the old content is inert', viewOf(leaving).oldInert === true);
+  check('(c) the old content is not the current content',
+    viewOf(leaving).showContent === false && viewOf(leaving).contentClass !== 'ez-content-enter');
+  const cutShort = step(leaving, { type: 'ready', ready: true, now: 1060 });
+  check('(c) ready cuts the fade short and enters', cutShort.phase === 'entering',
+    cutShort.phase);
+  const afterFade = step(leaving, { type: 'tick', now: 1150 });
+  check('(c) the fade ends after 150ms', afterFade.phase === 'pending', afterFade.phase);
+  const afterDelay = step(afterFade, { type: 'tick', now: 1300 });
+  check('(c) a slow key switch reaches the skeleton at 300ms',
+    afterDelay.phase === 'skeleton', afterDelay.phase);
+
+  // (d) Live updates of the same key change nothing.
+  const liveFalse = step(shownState, { type: 'ready', ready: false, now: 2000 });
+  const liveTrue = step(liveFalse, { type: 'ready', ready: true, now: 4000 });
+  check('(d) the same key stays shown when ready flips',
+    liveFalse.phase === 'shown' && liveTrue.phase === 'shown',
+    `${liveFalse.phase}/${liveTrue.phase}`);
+  check('(d) a shown state has no deadline', transitions.nextDeadline(liveTrue, {}) === null);
+
+  // (e) Reduced motion removes the fades but keeps the 300ms delay.
+  const reducedLeaving = step(
+    shownState,
+    { type: 'key', key: 'b', ready: false, now: 5000 },
+    { reducedMotion: true }
+  );
+  check('(e) reduced motion never leaves', reducedLeaving.phase === 'pending',
+    reducedLeaving.phase);
+  check('(e) the skeleton delay still applies under reduced motion',
+    transitions.nextDeadline(reducedLeaving, { reducedMotion: true }) === 5300,
+    String(transitions.nextDeadline(reducedLeaving, { reducedMotion: true })));
+  const reducedShown = step(
+    reducedLeaving,
+    { type: 'ready', ready: true, now: 5200 },
+    { reducedMotion: true }
+  );
+  check('(e) reduced motion shows the new content directly', reducedShown.phase === 'shown',
+    reducedShown.phase);
+  check('(e) reduced motion adds no animation class',
+    !viewOf(reducedShown).contentClass, viewOf(reducedShown).contentClass);
+
+  // (f) The constants are the CSS tokens.
+  const tokensCss = fs.readFileSync(path.join(uiSrc, 'design', 'tokens.css'), 'utf8');
+  const tokenMs = (name) => {
+    const match = tokensCss.match(new RegExp(`--${name}:\\s*(\\d+)ms`));
+    return match ? Number(match[1]) : NaN;
+  };
+  check('(f) SKELETON_DELAY_MS equals --ez-skeleton-delay',
+    transitions.SKELETON_DELAY_MS === tokenMs('ez-skeleton-delay'),
+    `${transitions.SKELETON_DELAY_MS} vs ${tokenMs('ez-skeleton-delay')}`);
+  check('(f) FADE_MS equals --ez-motion-fast',
+    transitions.FADE_MS === tokenMs('ez-motion-fast'),
+    `${transitions.FADE_MS} vs ${tokenMs('ez-motion-fast')}`);
+
+  const hubCssPath = path.join(ROOT, 'hub_frontend', 'src', 'app', 'globals.css');
+  if (fs.existsSync(hubCssPath)) {
+    const hubCss = fs.readFileSync(hubCssPath, 'utf8');
+    const hubFast = hubCss.match(/--ez-motion-fast:\s*(\d+)ms/);
+    const hubEase = hubCss.match(/--ez-ease:\s*([^;]+);/);
+    const dashEase = tokensCss.match(/--ez-ease:\s*([^;]+);/);
+    check('(f) the Hub motion tokens match the dashboard',
+      Boolean(hubFast && hubEase && dashEase) &&
+        Number(hubFast[1]) === transitions.FADE_MS &&
+        hubEase[1].trim() === dashEase[1].trim(),
+      hubFast && hubEase ? `${hubFast[1]}ms ${hubEase[1].trim()}` : 'not found');
+  } else {
+    process.stdout.write('   NOTE  hub_frontend/src/app/globals.css is absent; Hub mirror not checked\n');
+  }
+
+  // (g) The CSS classes, and reduced motion disabling each of them.
+  const globalCss = fs.readFileSync(path.join(uiSrc, 'styles', 'global.css'), 'utf8');
+  const transitionClasses = [
+    'ez-content-leaving', 'ez-content-reserve', 'ez-content-enter', 'ez-skeleton-enter',
+  ];
+  check('(g) the four transition classes are defined',
+    transitionClasses.every((cls) => globalCss.includes(`.${cls}`)),
+    transitionClasses.filter((cls) => !globalCss.includes(`.${cls}`)).join(', ') || 'all present');
+
+  const reducedStart = globalCss.indexOf('@media (prefers-reduced-motion: reduce)');
+  const reducedCss = reducedStart === -1 ? '' : globalCss.slice(reducedStart);
+  check('(g) the reduced-motion block exists', reducedStart !== -1);
+  const reducedClasses = [
+    ...transitionClasses,
+    'page-enter', 'panel-enter', 'drawer-enter', 'toast-enter', 'fade-enter', 'ez-dialog',
+  ];
+  for (const cls of reducedClasses) {
+    const rule = new RegExp(`\\.${cls}[^{]*\\{[^}]*animation:\\s*none\\s*!important[^}]*transition:\\s*none\\s*!important[^}]*\\}`);
+    check(`(g) reduced motion disables ${cls}`, rule.test(reducedCss));
+  }
+
+  // (h) The page header changes at once; neither shell nor skeleton animates.
+  const appShell = fs.readFileSync(
+    path.join(uiSrc, 'components', 'layout', 'AppShell.tsx'), 'utf8'
+  );
+  const states = fs.readFileSync(path.join(uiSrc, 'components', 'ui', 'States.tsx'), 'utf8');
+  const pageSkeleton = states.match(/export function PageSkeleton[\s\S]*?\n\}/)?.[0] ?? '';
+  check('(h) the route wrapper is keyed and no longer animates',
+    /key=\{pathname\}/.test(appShell) && !appShell.includes('page-enter'));
+  check('(h) PageSkeleton does not animate on its own',
+    pageSkeleton.length > 0 && !pageSkeleton.includes('page-enter'));
+
+  // (i) Review fix 1: reduced motion switched on mid-fade. `nextDeadline`
+  // answers 0 for a running fade, so the tick must end the phase at once or the
+  // timer re-arms forever.
+  const normalLeaving = step(shownState, { type: 'key', key: 'rm-leaving', ready: false, now: 10_000 });
+  check('(i) the setup leaves normally', normalLeaving.phase === 'leaving', normalLeaving.phase);
+  const leavingDeadline = transitions.nextDeadline(normalLeaving, { reducedMotion: true });
+  check('(i) reduced motion during leaving answers 0 once', leavingDeadline === 0,
+    String(leavingDeadline));
+  const leavingEnded = step(normalLeaving, { type: 'tick', now: 10_000 }, { reducedMotion: true });
+  check('(i) the tick ends leaving under reduced motion', leavingEnded.phase === 'pending',
+    leavingEnded.phase);
+  const leavingDeadlineAfter = transitions.nextDeadline(leavingEnded, { reducedMotion: true });
+  check('(i) the timer is not re-armed on the fade',
+    leavingDeadlineAfter === null || leavingDeadlineAfter > 10_000,
+    String(leavingDeadlineAfter));
+
+  const normalEntering = transitions.initialState({ key: 'rm-entering', ready: true, now: 20_000 });
+  check('(i) the setup enters normally', normalEntering.phase === 'entering', normalEntering.phase);
+  const enteringDeadline = transitions.nextDeadline(normalEntering, { reducedMotion: true });
+  check('(i) reduced motion during entering answers 0 once', enteringDeadline === 0,
+    String(enteringDeadline));
+  const enteringEnded = step(normalEntering, { type: 'tick', now: 20_000 }, { reducedMotion: true });
+  check('(i) the tick ends entering under reduced motion', enteringEnded.phase === 'shown',
+    enteringEnded.phase);
+  check('(i) a shown state has no deadline left',
+    transitions.nextDeadline(enteringEnded, { reducedMotion: true }) === null,
+    String(transitions.nextDeadline(enteringEnded, { reducedMotion: true })));
+
+  // (j) Review fix 2: a key change whose data is already ready (a tab, a
+  // synchronous view) goes straight to entering and never waits on a skeleton.
+  const readyKeyChange = step(shownState, { type: 'key', key: 'tab-b', ready: true, now: 30_000 });
+  check('(j) a ready key change enters, never leaves',
+    readyKeyChange.phase === 'entering', readyKeyChange.phase);
+  check('(j) a ready key change never shows a skeleton',
+    readyKeyChange.phase !== 'skeleton' && viewOf(readyKeyChange).showSkeleton === false,
+    readyKeyChange.phase);
+  const readyKeyShown = step(readyKeyChange, { type: 'tick', now: 30_150 });
+  check('(j) the ready key change is shown after 150ms', readyKeyShown.phase === 'shown',
+    readyKeyShown.phase);
+  const readyKeyReduced = step(
+    shownState,
+    { type: 'key', key: 'tab-b', ready: true, now: 31_000 },
+    { reducedMotion: true }
+  );
+  check('(j) reduced motion shows a ready key change at once', readyKeyReduced.phase === 'shown',
+    readyKeyReduced.phase);
+
+  // A state that is pending while its data is already ready leaves on the tick.
+  const pendingReady = {
+    ...transitions.initialState({ key: 'quiet', ready: false, now: 32_000 }),
+    ready: true,
+  };
+  const pendingReadyTick = step(pendingReady, { type: 'tick', now: 32_000 });
+  check('(j) pending with ready data leaves on the next tick',
+    pendingReady.phase === 'pending' && pendingReadyTick.phase === 'entering',
+    `${pendingReady.phase} -> ${pendingReadyTick.phase}`);
+
+  // Tabs A -> B -> C, all ready: a tab switch may fade, never show a skeleton.
+  let tabState = transitions.initialState({ key: 'A', ready: true, now: 40_000 });
+  const tabPhases = [tabState.phase];
+  tabState = step(tabState, { type: 'tick', now: 40_150 });
+  tabPhases.push(tabState.phase);
+  ['B', 'C'].forEach((key, index) => {
+    tabState = step(tabState, { type: 'key', key, ready: true, now: 41_000 + index * 1_000 });
+    tabPhases.push(tabState.phase);
+    tabState = step(tabState, { type: 'tick', now: 41_150 + index * 1_000 });
+    tabPhases.push(tabState.phase);
+  });
+  check('(j) a tab switch never shows a skeleton',
+    tabPhases.every((phase) => phase !== 'skeleton'), tabPhases.join(' -> '));
+
+  // (k) Every page and every keyed view uses the one shared wrapper.
+  const transitionFiles = [
+    'pages/OverviewPage.tsx',
+    'pages/DomainsPage.tsx',
+    'pages/SslPage.tsx',
+    'pages/NginxPage.tsx',
+    'pages/DeploymentsPage.tsx',
+    'pages/NotificationsPage.tsx',
+    'pages/ProcessesPage.tsx',
+    'pages/LogsPage.tsx',
+    'pages/SettingsPage.tsx',
+    'components/deployments/AppDetailModal.tsx',
+    'components/domains/DomainFormModal.tsx',
+    'components/settings/HubPanel.tsx',
+    'components/settings/UpdatePanel.tsx',
+    'components/ui/Tabs.tsx',
+  ];
+  const readUi = (rel) => {
+    const full = path.join(uiSrc, ...rel.split('/'));
+    return fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : '';
+  };
+  for (const rel of transitionFiles) {
+    const text = readUi(rel);
+    const imports = /import\s*\{[^}]*\bContentTransition\b[^}]*\}\s*from/.test(text);
+    const renders = /<ContentTransition\b/.test(text);
+    check(`(k) ${rel} imports and renders ContentTransition`,
+      text.length > 0 && imports && renders,
+      text.length === 0 ? 'file missing' : !imports ? 'no import' : renders ? 'ok' : 'no render');
+  }
+
+  // (l) The header changes at once: it is never inside a ContentTransition.
+  // Depth is the count of open tags minus close tags before each PageHeader,
+  // which is enough for the balanced JSX these pages write.
+  const pageFiles = transitionFiles.filter((rel) => rel.startsWith('pages/'));
+  for (const rel of pageFiles) {
+    const text = readUi(rel);
+    const tags = [];
+    for (const match of text.matchAll(/<ContentTransition\b|<\/ContentTransition>/g)) {
+      tags.push({ at: match.index, open: match[0][1] !== '/' });
+    }
+    const headers = [...text.matchAll(/<PageHeader\b/g)].map((match) => match.index);
+    const depthAt = (index) => tags
+      .filter((tag) => tag.at < index)
+      .reduce((depth, tag) => depth + (tag.open ? 1 : -1), 0);
+    const inside = headers.filter((at) => depthAt(at) !== 0);
+    check(`(l) ${rel} keeps PageHeader outside ContentTransition`,
+      headers.length > 0 && inside.length === 0 && tags.length % 2 === 0,
+      headers.length === 0
+        ? 'no PageHeader'
+        : inside.length
+          ? `${inside.length} inside`
+          : tags.length % 2 === 0 ? 'ok' : 'unbalanced tags');
+  }
+  const earlySkeletons = pageFiles.filter((rel) => /return\s+<PageSkeleton/.test(readUi(rel)));
+  check('(l) no page returns a PageSkeleton early',
+    earlySkeletons.length === 0, earlySkeletons.join(', ') || 'none');
+
+  // (m) One implementation: no page or component copies the classes or the
+  // delay. `lib/contentTransition.d.ts` is the module's own declaration file.
+  const transitionOwners = new Set([
+    path.join('lib', 'contentTransition.js'),
+    path.join('lib', 'contentTransition.d.ts'),
+    path.join('hooks', 'useContentTransition.ts'),
+    path.join('components', 'ui', 'ContentTransition.tsx'),
+    path.join('styles', 'global.css'),
+  ]);
+  const uiFiles = [];
+  const walkUi = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walkUi(full);
+      else uiFiles.push(full);
+    }
+  };
+  walkUi(uiSrc);
+  const copyTokens = ['ez-content-leaving', 'ez-content-enter', 'ez-skeleton-enter', 'SKELETON_DELAY_MS'];
+  const copyOffenders = uiFiles.filter((full) => {
+    if (transitionOwners.has(path.relative(uiSrc, full))) return false;
+    const text = fs.readFileSync(full, 'utf8');
+    return copyTokens.some((token) => text.includes(token));
+  });
+  check('(m) no page or component copies the transition classes or delay',
+    copyOffenders.length === 0,
+    copyOffenders.map((full) => path.relative(uiSrc, full)).join(', ') || 'none');
+
+  // (n) Review fix 3: one shared slot, so the old subtree is never remounted,
+  // and no layout effect adjusting the state.
+  const wrapperSrc = fs.readFileSync(
+    path.join(uiSrc, 'components', 'ui', 'ContentTransition.tsx'), 'utf8'
+  );
+  const hookSrc = fs.readFileSync(
+    path.join(uiSrc, 'hooks', 'useContentTransition.ts'), 'utf8'
+  );
+  const renderStart = wrapperSrc.indexOf('return (');
+  const render = renderStart === -1 ? '' : wrapperSrc.slice(renderStart);
+  const slotUses = (render.match(/\{slot\}/g) ?? []).length;
+  check('(n) ContentTransition renders the content in one slot',
+    render.length > 0 && slotUses === 1 && !/\{children\}/.test(render),
+    `${slotUses} slot expression(s)`);
+  check('(n) the slot holds either the old or the current content',
+    /const slot = .*children.*lastContent\.current/.test(wrapperSrc) &&
+      /t\.key === transitionKey/.test(wrapperSrc),
+    'slot ternary and key check');
+  check('(n) the state is adjusted without a layout effect',
+    !hookSrc.includes('useLayoutEffect') && !wrapperSrc.includes('useLayoutEffect'),
+    [hookSrc.includes('useLayoutEffect') ? 'hook' : '', wrapperSrc.includes('useLayoutEffect') ? 'wrapper' : '']
+      .filter(Boolean).join(', ') || 'no useLayoutEffect');
+
+  // (o) Browser review: a timer that fired a fraction of a millisecond early
+  // returned the same state, React bailed out and nothing re-armed it, so the
+  // slow-load skeleton never appeared. The reducer must keep the state (it is
+  // not yet due) and the hook must re-arm after every tick.
+  {
+    const early = transitions.reduce(transitions.initialState({ key: 'p', ready: false, now: 0 }), { type: 'tick', now: 299.9 });
+    check('(o) an early tick keeps pending and still has a deadline',
+      early.phase === 'pending' && transitions.nextDeadline(early) === 300,
+      `${early.phase}, deadline ${transitions.nextDeadline(early)}`);
+    check('(o) the hook re-arms its timer after every tick',
+      /setRearm\(/.test(hookSrc) && /\[state, reducedMotion, rearm\]/.test(hookSrc),
+      'rearm counter in the timer effect deps');
+  }
+
+  // ── (11) 1.4.10 operator safety controls ──────────────────────────────────
+  // Static checks over the React sources for the new SSL, nginx and domain
+  // flows. They need no server: each one would fail on the 1.4.9 UI because
+  // the controls and source files did not exist yet.
+  setGroup('(11) 1.4.10 operator safety controls (static)');
+
+  const stopDialog = readUi('components/ssl/StopNginxDialog.tsx');
+  check('the stop dialog asks "Stop nginx for a few seconds?"',
+    stopDialog.length > 0 && stopDialog.includes('Stop nginx for a few seconds?'),
+    stopDialog.length === 0 ? 'file missing' : 'title checked');
+  check('Cancel is the focused default action in the stop dialog',
+    /<Button[^>]*data-autofocus[^>]*>\s*Cancel\s*<\/Button>/.test(stopDialog) ||
+      /<Button[^>]*variant="ghost"[^>]*data-autofocus/.test(stopDialog),
+    'data-autofocus on Cancel');
+  check('the stop dialog only calls onConfirm from the confirm button',
+    /onClick=\{onConfirm\}/.test(stopDialog) &&
+      !/useEffect\s*\(/.test(stopDialog) &&
+      !/onConfirm\s*\(/.test(stopDialog.replace(/onClick=\{onConfirm\}/g, '')),
+    'one click handler, no effect invocation');
+
+  const apiSource = readUi('lib/api.ts');
+  const allowStopSites = [...apiSource.matchAll(/allowStop:\s*true/g)].map((m) => m.index ?? 0);
+  check('the API client only sends allowStop behind an explicit true check',
+    allowStopSites.length >= 3 &&
+      allowStopSites.every((at) =>
+        apiSource.slice(Math.max(0, at - 160), at).includes('allowStop === true')),
+    `${allowStopSites.length} site(s)`);
+
+  const sslPage = readUi('pages/SslPage.tsx');
+  const issueModal = readUi('components/ssl/IssueCertificateModal.tsx');
+  const pageConfirmStop = sslPage.match(/const confirmStop = async \(\) => \{[\s\S]*?\n  \};/)?.[0] ?? '';
+  const issueConfirmStop = issueModal.match(/const confirmStop = \(\) => \{[\s\S]*?\n  \};/)?.[0] ?? '';
+  check('SslPage opens the stop confirmation on 409 needs_stop_confirmation',
+    sslPage.includes('needs_stop_confirmation') && sslPage.includes('<StopNginxDialog') &&
+      /onConfirm=\{\(\) => void confirmStop\(\)\}/.test(sslPage),
+    'wired in SslPage');
+  check('IssueCertificateModal opens the stop confirmation on 409 needs_stop_confirmation',
+    issueModal.includes('needs_stop_confirmation') && issueModal.includes('<StopNginxDialog') &&
+      /onConfirm=\{confirmStop\}/.test(issueModal),
+    'wired in IssueCertificateModal');
+  check('SslPage retries with allowStop: true only from the confirm handler',
+    pageConfirmStop.length > 0 &&
+      /renewOne\(request\.retry\.cert,\s*true\)/.test(pageConfirmStop) &&
+      /renewAll\(true,\s*renewAllCarried\.current\)/.test(pageConfirmStop) &&
+      (sslPage.match(/renewOne\([^)]*,\s*true\)/g) ?? []).length === 1 &&
+      (sslPage.match(/renewAll\(\s*true\s*(?:,\s*renewAllCarried\.current)?\s*\)/g) ?? []).length === 1,
+    'only confirmStop passes true');
+  check('IssueCertificateModal retries with allowStop: true only from the confirm handler',
+    issueConfirmStop.length > 0 &&
+      /issue\(true\)/.test(issueConfirmStop) &&
+      (issueModal.match(/issue\(\s*true\s*\)/g) ?? []).length === 1,
+    'only confirmStop passes true');
+
+  const inUse = readUi('components/ssl/CertInUseDialog.tsx');
+  const choiceIds = [...inUse.matchAll(/\bid:\s*'(renew|replace|remove-https)'/g)].map((m) => m[1]);
+  check('the in-use dialog offers exactly the three choices',
+    choiceIds.length === 3 &&
+      new Set(choiceIds).size === 3 &&
+      ['renew', 'replace', 'remove-https'].every((id) => choiceIds.includes(id)),
+    choiceIds.join(', ') || 'none');
+  check('the three in-use labels are exact',
+    inUse.includes("label: 'Renew it instead'") &&
+      inUse.includes("label: 'Replace with another certificate'") &&
+      inUse.includes("label: 'Delete and remove HTTPS from these domains'"));
+  check('in-use replace posts inUse replace with a replacement certificate',
+    /inUse:\s*'replace'/.test(inUse) && inUse.includes('replacement'));
+  check('in-use remove-https needs an explicit confirm and posts inUse remove-https',
+    /inUse:\s*'remove-https'/.test(inUse) && inUse.includes('confirmRemove'));
+  check('hand_edited and replacement_mismatch keep their server message',
+    inUse.includes('hand_edited') && inUse.includes('replacement_mismatch') &&
+      /payload\.message/.test(inUse));
+  check('SslPage handles 409 cert_in_use with the dialog',
+    sslPage.includes("code === 'cert_in_use'") && sslPage.includes('<CertInUseDialog'));
+
+  const nginxPage = readUi('pages/NginxPage.tsx');
+  const configEditor = readUi('components/nginx/ConfigEditor.tsx');
+  check('the nginx page has an Advanced tab',
+    /label:\s*'Advanced'/.test(nginxPage) &&
+      /<TabPanel id="advanced" value=\{tab\}>[\s\S]*?<ConfigEditor\b[\s\S]*?<\/TabPanel>/.test(nginxPage),
+    'Advanced tab renders ConfigEditor');
+  check('the raw editor lives under Advanced, not in the page itself',
+    configEditor.includes('<textarea') && !nginxPage.includes('<textarea'),
+    'textarea only in ConfigEditor');
+  check('the Advanced editor carries the warning callout',
+    configEditor.includes(
+      'Edits here are written to nginx directly. Each save is backed up and tested with nginx -t; a failing save is rolled back.'
+    ) && /<InlineAlert\s+tone="warning"/.test(configEditor));
+  check('nginx save previews a diff and shows backupId/reloaded',
+    configEditor.includes('api.nginx.previewConfig') &&
+      configEditor.includes('api.nginx.saveConfig') &&
+      configEditor.includes('backupId') && configEditor.includes('reloaded'));
+
+  const newViews = [
+    'components/nginx/RejectUnknownPanel.tsx',
+    'components/nginx/ConfigBackups.tsx',
+    'components/nginx/ConfigEditor.tsx',
+    'components/ssl/ChallengeFixDialog.tsx',
+  ];
+  for (const rel of newViews) {
+    const text = readUi(rel);
+    const imports = /import\s*\{[^}]*\bContentTransition\b[^}]*\}\s*from/.test(text);
+    const renders = /<ContentTransition\b/.test(text);
+    check(`new view ${rel} uses ContentTransition`,
+      text.length > 0 && imports && renders,
+      text.length === 0 ? 'file missing' : !imports ? 'no import' : renders ? 'ok' : 'no render');
+  }
+
+  check('the failing-renewal banner is on SSL and Overview',
+    sslPage.includes('<FailingRenewalsBanner') &&
+      readUi('pages/OverviewPage.tsx').includes('<FailingRenewalsBanner') &&
+      sslPage.includes('Served certificate expires on'));
+  check('the in-use dialog also lists the affected domains',
+    inUse.includes('Domains using this certificate') && /state\.domains\.map/.test(inUse));
+  check('the domain form asks before overwriting a hand-edited config',
+    readUi('components/domains/DomainFormModal.tsx').includes('This config was edited by hand') &&
+      readUi('components/domains/DomainFormModal.tsx').includes('Keep my file') &&
+      readUi('components/domains/DomainFormModal.tsx').includes(
+        'Replace it (your version is kept as a backup)'
+      ));
+  const serviceFacts = readUi('components/settings/ServiceOperatorStatus.tsx');
+  check('the service card shows operator folder access, config-dir failures, failing renewals and pm2Boot',
+    serviceFacts.includes("Your account's access to the nginx and SSL folders") &&
+      serviceFacts.includes('This dashboard cannot write ') &&
+      serviceFacts.includes('PM2 apps at boot') &&
+      serviceFacts.includes('restored by Easy DevOps') &&
+      serviceFacts.includes('pm2 startup') &&
+      serviceFacts.includes('failing'));
+  check('nginx and SSL actions render the shared elevation callout',
+    readUi('components/ui/ElevationCallout.tsx').includes('elevation_required') &&
+      sslPage.includes('<ElevationCallout') &&
+      nginxPage.includes('<ElevationCallout'));
+
+  // UI-fix1: unsaved raw edits cannot be silently discarded by a tab switch.
+  const tabsSource = readUi('components/ui/Tabs.tsx');
+  const configEditorFix = readUi('components/nginx/ConfigEditor.tsx');
+  check('leaving the Advanced tab with unsaved raw edits asks first (Cancel default)',
+    /Discard your unsaved changes to \$\{name\}\?/.test(nginxPage) &&
+      /cancelLabel:\s*'Cancel'/.test(nginxPage) &&
+      /tone:\s*'danger'/.test(nginxPage) &&
+      /if \(!ok\) return;/.test(nginxPage) &&
+      /onDraftChange\?\.\(dirty, selected\)/.test(configEditorFix) &&
+      /onDraftChange=\{onEditorDraft\}/.test(nginxPage) &&
+      !/Discard your unsaved changes/.test(tabsSource),
+    'page-level guard, Tabs unchanged');
+
+  // UI-fix1: ConfigBackups is gated on the loaded filename, and a restore
+  // warns when the editor has unsaved draft text.
+  const backupsSource = readUi('components/nginx/ConfigBackups.tsx');
+  check('ConfigBackups never shows or restores another file\'s backups',
+    /resource\.data\?\.filename === filename/.test(backupsSource) &&
+      /const current = .*filename === filename/.test(backupsSource) &&
+      /ready=\{current != null\}/.test(backupsSource) &&
+      /current\.backups/.test(backupsSource) &&
+      !/resource\.data\.map\(/.test(backupsSource),
+    'loaded filename gate');
+  check('restoring a backup warns that unsaved editor draft text is discarded',
+    /draftDirty/.test(backupsSource) &&
+      /unsaved edits in the editor will be discarded/.test(backupsSource) &&
+      /draftDirty=\{dirty\}/.test(configEditorFix),
+    'draft warning in restore confirmation');
+
+  // UI-fix1: hand_edited 409 is handled on create too, preferring payload.message.
+  const domainFormSource = readUi('components/domains/DomainFormModal.tsx');
+  const handEditedBlock =
+    domainFormSource.match(
+      /if \(apiError\?\.status === 409 && apiError\.code === 'hand_edited'\) \{[\s\S]*?\n      \}/
+    )?.[0] ?? '';
+  check('hand_edited 409 is handled on create too and prefers payload.message',
+    handEditedBlock.length > 0 &&
+      /payload\.message/.test(handEditedBlock) &&
+      /if \(editing\) \{/.test(handEditedBlock) &&
+      /setHandEdited\(/.test(handEditedBlock) &&
+      /else \{[\s\S]*setSaveError\(/.test(handEditedBlock) &&
+      !/if \(editing && apiError\?\.status === 409/.test(domainFormSource),
+    'create shows message+fix, no overwrite offer');
+
+  // UI-fix1: the challenge-fix preview is keyed by domain; Apply stays disabled
+  // until the current domain's preview has arrived.
+  const challengeFixSource = readUi('components/ssl/ChallengeFixDialog.tsx');
+  check('ChallengeFixDialog never shows another domain\'s preview or enables Apply early',
+    /preview\.data\?\.domain === domain/.test(challengeFixSource) &&
+      /const currentPreview = .*preview\.data\?\.domain === domain/.test(challengeFixSource) &&
+      /ready=\{!open \|\| currentPreview != null\}/.test(challengeFixSource) &&
+      /previewData && previewData\.changed !== false/.test(challengeFixSource) &&
+      /if \(!domain \|\| !previewData/.test(challengeFixSource) &&
+      /transitionKey=\{`fix:\$\{domain \?\? 'none'\}`\}/.test(challengeFixSource),
+    'domain-keyed preview gate');
+
+  // UI-fix1: renew-all keeps partial results, served mismatch has visible text,
+  // urgent renewals say so in words, and only rejected-test errors say
+  // "previous file was restored".
+  check('renew-all 409 keeps partial results and retries on the same results',
+    sslPage.includes('error.payload.results') &&
+      sslPage.includes('renewAllCarried') &&
+      /renewAll\(true, renewAllCarried\.current\)/.test(sslPage) &&
+      sslPage.includes('The API cannot select only the remaining domains'));
+  check('served-certificate mismatch has visible text, not only colour/title',
+    sslPage.includes('Different from the certificate on disk'));
+  check('failing renewals show visible urgency text per certificate',
+    readUi('components/ssl/FailingRenewalsBanner.tsx').includes('Urgent: expires in') &&
+      readUi('components/ssl/FailingRenewalsBanner.tsx').includes('Urgent: expired'));
+  check('only the documented rejected-test response claims the previous file was restored',
+    configEditorFix.includes('isRejectedConfigError') &&
+      configEditorFix.includes('error.payload.success === false') &&
+      configEditorFix.includes('Save outcome unknown — the file was reloaded') &&
+      /setContent\(latest\.content\)/.test(configEditorFix));
+
+  // 1.4.10: one switch for restoring PM2 apps on the first start after a
+  // server reboot, in Settings → General, saved with the same draft flow.
+  const settingsPage = readUi('pages/SettingsPage.tsx');
+  check('Settings General has the PM2 boot-restore switch with plain help text',
+    settingsPage.includes('label="Restore PM2 apps after a server reboot"') &&
+      settingsPage.includes(
+        'Brings your saved PM2 apps back on the first start of the Easy DevOps daemon after the server boots. Later restarts never restore, so apps you stopped stay stopped.'
+      ),
+    'label and help text');
+  check('the PM2 boot-restore switch hides when unsupported, saves with the draft, and is disabled on Windows Server',
+    /pm2RestoreSupported\s*=\s*settings\.data\?\.pm2RestoreAfterReboot\s*!==\s*undefined/.test(settingsPage) &&
+      /pm2RestoreServerMode\s*=\s*service\?\.backgroundService\.mode\s*===\s*'server'/.test(settingsPage) &&
+      settingsPage.includes('disabled={pm2RestoreServerMode}') &&
+      settingsPage.includes('Not used in Windows Server mode') &&
+      settingsPage.includes('planned for 1.4.11') &&
+      /pm2RestoreAfterReboot:\s*general\.pm2Restore/.test(settingsPage) &&
+      /general\.pm2Restore\s*!==\s*\(settings\.data\.pm2RestoreAfterReboot\s*\?\?\s*true\)/.test(settingsPage),
+    'unsupported hidden, disabled in server mode, dirty + payload');
+  const settingsTypes = readUi('lib/types.ts');
+  check('the Settings types and mock carry pm2RestoreAfterReboot',
+    /pm2RestoreAfterReboot\?:\s*boolean/.test(settingsTypes) &&
+      readUi('lib/mock/fixtures.ts').includes('pm2RestoreAfterReboot: true') &&
+      /data\.pm2RestoreAfterReboot\s*!==\s*undefined/.test(readUi('lib/mock/index.ts')) &&
+      /typeof data\.pm2RestoreAfterReboot\s*!==\s*'boolean'/.test(readUi('lib/mock/index.ts')),
+    'types, fixture, and mock validation');
+
   // ── Teardown ─────────────────────────────────────────────────────────────
   setGroup('teardown');
 

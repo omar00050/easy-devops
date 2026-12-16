@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { copyRuntime, verifyNativeModules } from './runtime.js';
-import { codeRootNextStep, protectServiceFiles } from './operator.js';
+import { codeRootNextStep, protectServiceFiles, grantOperatorConfigDirsFromState } from './operator.js';
 import { binDir, refreshServiceDefinition } from './windowsService.js';
 import { recoverInterruptedUpdate } from './updateTransaction.js';
 import { clearStopRequest, readStopRequest, stopRequestPath } from '../daemon/stopRequest.js';
@@ -221,11 +221,29 @@ export async function applyPostUpdate({
     } catch (error) {
       return { ok: false, step: 'definition', version, reason: error.message };
     }
+
+    // 1.4.10 G.1: existing servers get the operator's access to the nginx and
+    // SSL folders and keys here. Neither step can fail the update: the outcome
+    // is logged and recorded, and `ezz service repair` retries it.
+    const operatorConfigAccess = await (deps.grantOperatorConfigDirsFromState ?? grantOperatorConfigDirsFromState)({ log });
+    let keyAccess = { ok: true, reason: null };
+    try {
+      const sslDir = deps.sslDir !== undefined ? deps.sslDir : (await import('../config.js')).loadConfig().sslDir;
+      if (sslDir) {
+        const repairKeys = deps.repairPrivateKeys ?? (await import('../ssl/private-keys.js')).repairPrivateKeys;
+        await repairKeys(sslDir, { server: true, log });
+      }
+    } catch (error) {
+      keyAccess = { ok: false, reason: error.message };
+      log(`  warning: certificate key permissions were not refreshed: ${error.message}. Run ezz service repair from an Administrator PowerShell.`);
+    }
     return {
       ok: true,
       step: 'definition',
       version,
       runtime: { version: native.version, abi: native.abi },
+      operatorConfigAccess,
+      keyAccess,
     };
   }
 

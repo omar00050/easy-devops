@@ -68,7 +68,7 @@ import * as legacy from './legacy.js';
 import * as dataDirModule from './dataDir.js';
 import { enableServerMode, disableServerMode, describeOriginal } from './dataDir.js';
 import { linkRuntime, inspectRuntime, runtimeNodePath } from './runtime.js';
-import { resolveOperator, restoreOperatorDataAccess } from './operator.js';
+import { resolveOperator, restoreOperatorDataAccess, grantOperatorConfigDirsFromState } from './operator.js';
 import {
   checkDrift,
   compareVersions,
@@ -1545,6 +1545,13 @@ async function installWindowsServer({
     });
   }
 
+  // 1.4.10 G.1: the operator's access to the nginx and SSL folders. After the
+  // record above (it reads the operator from it); never fails the install.
+  let operatorConfigAccess = null;
+  if (installed.ok) {
+    operatorConfigAccess = await (deps.grantOperatorConfigDirsFromState ?? grantOperatorConfigDirsFromState)({ log });
+  }
+
   if (!installed.ok) {
     // Server mode is deliberately KEPT after a failed install. The data was
     // copied and verified and the original is still on disk, so nothing is at
@@ -1595,6 +1602,7 @@ async function installWindowsServer({
         daemon: { pid: null, waitedMs: alive.waitedMs },
         detail: 'The service is started and still initialising; check with ezz service status in a minute.',
         legacy: legacyResult,
+        operatorConfigAccess,
       };
     }
 
@@ -1615,6 +1623,7 @@ async function installWindowsServer({
 
   return {
     ok: true,
+    operatorConfigAccess,
     mechanism: 'winsw',
     mode: MODES.SERVER,
     dataDir,
@@ -2795,14 +2804,22 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
   clearServiceStopState({ dataDir, deps });
 
   async function finish(result, mechanism) {
+    let operatorConfigAccess;
+    if (result.ok && mechanism === 'winsw') {
+      // 1.4.10 G.1: never fails the repair; the outcome is recorded for status.
+      operatorConfigAccess = await (deps.grantOperatorConfigDirsFromState ?? grantOperatorConfigDirsFromState)({ log });
+    }
     if (result.ok) {
       try {
         await (deps.repairPrivateKeys ?? repairPrivateKeys)(loadConfig().sslDir, { server: mechanism === 'winsw' });
       } catch (error) {
-        return { ...result, ok: false, mechanism, reason: `Certificate key permission repair failed: ${error.message}` };
+        return {
+          ...result, ok: false, mechanism, operatorConfigAccess,
+          reason: `Certificate key permission repair failed: ${error.message}`,
+        };
       }
     }
-    return { ...result, mechanism };
+    return operatorConfigAccess ? { ...result, mechanism, operatorConfigAccess } : { ...result, mechanism };
   }
 
   if (!isWindows) {
@@ -2863,6 +2880,18 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
     dbSet(STATE_KEY, { ...existing, nodeExe: result.nodeExe, repairedAt: new Date().toISOString() });
   }
   return finish(result, 'startup-supervisor');
+}
+
+/**
+ * Records which mechanism restores PM2 apps at boot (1.4.10), for status only:
+ * `'pm2-startup'` when the operator chose PM2's own systemd hook, `'daemon'`
+ * otherwise. The live `systemctl is-enabled pm2-<user>` check in
+ * runner.bootRestore() is what actually decides.
+ */
+export function recordPm2Boot(value) {
+  if (value !== 'pm2-startup' && value !== 'daemon') return;
+  const existing = dbGet(STATE_KEY) ?? {};
+  dbSet(STATE_KEY, { ...existing, pm2Boot: value });
 }
 
 /** Records what was installed, merged over whatever is already there. */

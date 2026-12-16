@@ -19,6 +19,8 @@ import type {
   BackupFile,
   Certificate,
   CertificateDeleteResult,
+  ChallengeFixPreview,
+  ChallengeFixResult,
   ChannelInput,
   DeployApp,
   DeployAppCreated,
@@ -43,12 +45,15 @@ import type {
   DomainDeleteResult,
   DomainInput,
   DomainNotifications,
+  FailingRenewalsResponse,
   HubConnectResponse,
   HubPermissionsResponse,
   HubStatus,
   IssuanceSuccess,
+  NginxBackup,
   NginxCommandResult,
   NginxConfig,
+  NginxConfigPreview,
   NginxLogs,
   NginxStatus,
   NotificationChannel,
@@ -59,6 +64,8 @@ import type {
   ProcessActionResponse,
   ProcessLogs,
   ProcessesResponse,
+  RejectUnknownResult,
+  RejectUnknownStatus,
   RenewAllResult,
   ServiceActionResponse,
   ServiceStatus,
@@ -212,8 +219,13 @@ export const api = {
   domains: {
     list: (signal?: AbortSignal) => request<Domain[]>('/domains', { signal }),
     create: (input: DomainInput) => request<Domain>('/domains', { method: 'POST', body: input }),
-    update: (name: string, input: DomainInput) =>
-      request<Domain>(`/domains/${enc(name)}`, { method: 'PUT', body: input }),
+    update: (name: string, input: DomainInput, options?: { overwrite?: boolean }) =>
+      request<Domain>(`/domains/${enc(name)}`, {
+        method: 'PUT',
+        // `overwrite: true` is only sent after the operator confirms replacing a
+        // hand-edited config; an ordinary save never carries it.
+        body: options?.overwrite === true ? { ...input, overwrite: true } : input,
+      }),
     remove: (name: string, deleteCert: boolean) =>
       request<DomainDeleteResult>(`/domains/${enc(name)}`, {
         method: 'DELETE',
@@ -236,24 +248,54 @@ export const api = {
 
   ssl: {
     list: (signal?: AbortSignal) => request<Certificate[]>('/ssl', { signal }),
+    failingRenewals: (signal?: AbortSignal) =>
+      request<FailingRenewalsResponse>('/ssl/failing-renewals', { signal }),
     create: (input: SslCreateInput) =>
-      request<IssuanceSuccess | DnsChallengePending>('/ssl/create', { method: 'POST', body: input }),
+      request<IssuanceSuccess | DnsChallengePending>('/ssl/create', {
+        method: 'POST',
+        // Only an explicit true from the stop-confirmation click is sent.
+        body: input.allowStop === true ? { ...input, allowStop: true } : { ...input, allowStop: undefined },
+      }),
     confirmDns: (domain: string) =>
       request<IssuanceSuccess>('/ssl/create-confirm', { method: 'POST', body: { domain } }),
     cancelDns: (domain: string) =>
       request<{ cancelled: true }>('/ssl/create-cancel', { method: 'POST', body: { domain } }),
-    renew: (domain: string, opId?: string) =>
+    renew: (domain: string, opId?: string, allowStop?: boolean) =>
       request<IssuanceSuccess>(`/ssl/renew/${enc(domain)}`, {
         method: 'POST',
-        body: opId ? { opId } : {},
+        body: {
+          ...(opId ? { opId } : {}),
+          ...(allowStop === true ? { allowStop: true } : {}),
+        },
       }),
-    renewAll: (opId?: string) =>
+    renewAll: (opId?: string, allowStop?: boolean) =>
       request<RenewAllResult[]>('/ssl/renew-all', {
         method: 'POST',
-        body: opId ? { opId } : {},
+        body: {
+          ...(opId ? { opId } : {}),
+          ...(allowStop === true ? { allowStop: true } : {}),
+        },
       }),
-    remove: (domain: string) =>
-      request<CertificateDeleteResult>(`/ssl/${enc(domain)}`, { method: 'DELETE' }),
+    fixChallenge: (domain: string, confirm: boolean) =>
+      request<ChallengeFixPreview | ChallengeFixResult>(`/ssl/fix-challenge/${enc(domain)}`, {
+        method: 'POST',
+        body: { confirm: confirm === true },
+      }),
+    remove: (
+      domain: string,
+      options?: { inUse?: 'refuse' | 'replace' | 'remove-https'; replacement?: string }
+    ) =>
+      request<CertificateDeleteResult>(`/ssl/${enc(domain)}`, {
+        method: 'DELETE',
+        ...(options && (options.inUse || options.replacement)
+          ? {
+              body: {
+                ...(options.inUse ? { inUse: options.inUse } : {}),
+                ...(options.replacement ? { replacement: options.replacement } : {}),
+              },
+            }
+          : {}),
+      }),
   },
 
   nginx: {
@@ -270,6 +312,28 @@ export const api = {
       request<NginxCommandResult>(`/nginx/config/${enc(filename)}`, {
         method: 'POST',
         body: { content },
+      }),
+    previewConfig: (filename: string, content: string) =>
+      request<NginxConfigPreview>(`/nginx/config/${enc(filename)}/preview`, {
+        method: 'POST',
+        body: { content },
+      }),
+    backups: (filename: string, signal?: AbortSignal) =>
+      request<NginxBackup[]>(`/nginx/config/${enc(filename)}/backups`, { signal }),
+    restoreConfig: (filename: string, id: string) =>
+      request<NginxCommandResult>(`/nginx/config/${enc(filename)}/restore`, {
+        method: 'POST',
+        body: { id },
+      }),
+    rejectUnknown: (signal?: AbortSignal) =>
+      request<RejectUnknownStatus>('/nginx/reject-unknown', { signal }),
+    setRejectUnknown: (input: { enabled: boolean; confirmDisableDistroDefault?: boolean }) =>
+      request<RejectUnknownResult>('/nginx/reject-unknown', {
+        method: 'POST',
+        // Only an explicit click on the distro-default confirm sends this flag.
+        body: input.confirmDisableDistroDefault === true
+          ? { enabled: input.enabled, confirmDisableDistroDefault: true }
+          : { enabled: input.enabled },
       }),
     logs: (signal?: AbortSignal) => request<NginxLogs>('/nginx/logs', { signal }),
   },

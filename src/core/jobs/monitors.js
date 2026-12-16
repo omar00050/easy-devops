@@ -38,9 +38,9 @@ import {
   createDomainRecoveredEvent,
   createCertExpiryEvent,
 } from '../events.js';
-import { getEffectiveChannelIds } from '../domainNotifier.js';
+import { getEffectiveChannelIds, clearNotificationState } from '../domainNotifier.js';
 import { sendNotification } from '../notifier.js';
-import { dispatchTransition } from '../notifications/dispatch.js';
+import { dispatchTransition, dispatchEvent, eventStateType } from '../notifications/dispatch.js';
 import { publish } from './bus.js';
 
 /** Poll intervals, unchanged from the socket implementation. */
@@ -273,13 +273,34 @@ export async function checkCertExpiry() {
  * is routed, so a domain's `cert_expiry` channels receive "renewed" and
  * "renewal failed" without any new configuration.
  *
+ * @param {Object} [options] Passed to runAutoRenewal(); `send` is injectable for tests
  * @returns {Promise<Object>} runAutoRenewal()'s summary
  */
-export async function checkCertRenewal() {
+export async function checkCertRenewal(options = {}) {
+  const { send = sendNotification, ...renewalOptions } = options;
   return runAutoRenewal({
+    ...renewalOptions,
     onEvent: async (event, domain) => {
+      if (event?.subtype === 'renew_failed') {
+        // The dashboard hears about it first, whether or not a channel is
+        // configured or delivery works (1.4.9 order). The channels get it
+        // once per run: the dedupe key carries the run time.
+        publish('notification:new', event);
+        await dispatchEvent({
+          event,
+          domain,
+          channelIds: getEffectiveChannelIds(domain, 'cert_expiry'),
+          send,
+        });
+        return;
+      }
+      if (event?.subtype === 'renewed') {
+        try {
+          clearNotificationState(domain, eventStateType({ type: event.type, subtype: 'renew_failed' }));
+        } catch { /* a failed clear must not block the renewal notice */ }
+      }
       publish('notification:new', event);
-      await sendNotification(event, getEffectiveChannelIds(domain, 'cert_expiry'));
+      await send(event, getEffectiveChannelIds(domain, 'cert_expiry'));
     },
   });
 }

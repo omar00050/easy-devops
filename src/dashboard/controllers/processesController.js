@@ -19,6 +19,9 @@ import { isWindows, isDevDataDir, getDataDir } from '../../core/platform.js';
 import * as runner from '../../core/runner.js';
 import * as service from '../../core/service/index.js';
 import { MODES } from '../../core/service/index.js';
+import { loadConfig } from '../../core/config.js';
+import { checkConfigDirAccess } from '../../core/configDirAccess.js';
+import { failingRenewals } from '../../core/cert-renewal.js';
 import { daemonStatus } from '../lib/daemonBridge.js';
 import { invalidate as invalidateProbe, probe } from '../../core/probeCache.js';
 
@@ -437,6 +440,32 @@ class ProcessesController {
       // `service:changed` socket event carries, so the UI has one shape.
       const live = daemonStatus();
 
+      let configDirAccess = null;
+      try {
+        const config = loadConfig();
+        configDirAccess = checkConfigDirAccess({
+          nginxDir: config.nginxDir,
+          sslDir: config.sslDir,
+        });
+      } catch (error) {
+        configDirAccess = {
+          ok: false,
+          failures: [],
+          results: [],
+          fix: error?.message ? `${error.message} Check Settings and try again.` : null,
+        };
+      }
+
+      let recorded = {};
+      try {
+        recorded = service.recordedState ? (service.recordedState() ?? {}) : {};
+      } catch { recorded = {}; }
+
+      let renewals = [];
+      try {
+        renewals = failingRenewals();
+      } catch { renewals = []; }
+
       res.json({
         // ── The native background service ────────────────────────────────
         backgroundService: {
@@ -479,6 +508,12 @@ class ProcessesController {
 
         // Per-mode guidance for a client that cannot elevate itself.
         install: installGuidance(native.mode),
+
+        // ── 1.4.10 (all additive) ─────────────────────────────────────────
+        configDirAccess,
+        operatorConfigAccess: recorded.operatorConfigAccess ?? null,
+        failingRenewals: renewals,
+        pm2Boot: typeof recorded.pm2Boot === 'string' ? recorded.pm2Boot : null,
       });
     } catch (err) {
       res.status(500).json({ error: 'Internal server error' });

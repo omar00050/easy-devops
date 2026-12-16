@@ -95,6 +95,9 @@ async function showMainMenu() {
       '🌐 Nginx Manager',
       '🔒 SSL Manager',
       '🔗 Domain Manager',
+      '⚙️ Processes',
+      '🚀 Deployments',
+      '🔔 Notifications',
       '🔌 Hub',
       '🎛️ Open Dashboard',
       '⚙️ Settings',
@@ -111,6 +114,21 @@ async function dispatch(choice) {
     case '🌐 Nginx Manager': await nginxMenu(); break;
     case '🔒 SSL Manager': await sslMenu(); break;
     case '🔗 Domain Manager': await domainsMenu(); break;
+    case '⚙️ Processes': {
+      const { processesMenu } = await import('./commands/interactive.js');
+      await processesMenu();
+      break;
+    }
+    case '🚀 Deployments': {
+      const { deploymentsMenu } = await import('./commands/interactive.js');
+      await deploymentsMenu();
+      break;
+    }
+    case '🔔 Notifications': {
+      const { notificationsMenu } = await import('./commands/interactive.js');
+      await notificationsMenu();
+      break;
+    }
     case '🔌 Hub': await hubMenu(); break;
     case '🎛️ Open Dashboard': await dashboardMenu(); break;
     case '⚙️ Settings': await settingsMenu(); break;

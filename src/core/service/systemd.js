@@ -785,7 +785,7 @@ export async function refreshUnit({
  *
  * @returns {boolean}
  */
-function isRootUser() {
+export function isRootUser() {
   try {
     return os.userInfo().uid === 0;
   } catch {

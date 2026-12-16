@@ -21,9 +21,11 @@ import type {
   Certificate,
   Domain,
   DomainHealthEntry,
+  FailingRenewal,
   NginxStatus,
   NotificationEvent,
 } from '../lib/types';
+import { failingRenewalsFromCerts } from '../lib/sslProgress';
 import {
   useConfirm,
   useDocumentTitle,
@@ -45,6 +47,7 @@ import {
   Skeleton,
 } from '../components/ui/States';
 import { useToast } from '../components/ui/Toast';
+import { FailingRenewalsBanner } from '../components/ssl/FailingRenewalsBanner';
 import { cn } from '../lib/cn';
 import { formatDaysLeft, pluralize, timeAgo } from '../lib/format';
 import { describeService } from '../lib/service';
@@ -53,6 +56,7 @@ interface OverviewData {
   domains: Domain[];
   certs: Certificate[];
   nginx: NginxStatus;
+  failingRenewals: FailingRenewal[] | null;
 }
 
 function loadOverview(signal: AbortSignal): Promise<OverviewData> {
@@ -60,7 +64,19 @@ function loadOverview(signal: AbortSignal): Promise<OverviewData> {
     api.domains.list(signal),
     api.ssl.list(signal),
     api.nginx.status(signal),
-  ]).then(([domains, certs, nginx]) => ({ domains, certs, nginx }));
+    api.ssl.failingRenewals(signal).then(
+      (result) => result.failingRenewals,
+      (error: unknown) => {
+        if ((error as Error)?.name === 'AbortError') throw error;
+        return null;
+      }
+    ),
+  ]).then(([domains, certs, nginx, failingRenewals]) => ({
+    domains,
+    certs,
+    nginx,
+    failingRenewals,
+  }));
 }
 
 const TONE_TEXT: Record<Tone, string> = {
@@ -273,6 +289,12 @@ export function OverviewPage() {
   const nginx = liveNginx ?? data?.nginx ?? null;
   const domains = data?.domains ?? [];
   const certs = data?.certs ?? [];
+  const failingRenewals =
+    data?.failingRenewals != null
+      ? data.failingRenewals
+      : data
+        ? failingRenewalsFromCerts(certs)
+        : [];
   const health = new Map((domainHealth ?? []).map((entry) => [entry.name, entry]));
 
   const enabledDomains = domains.filter((domain) => domain.enabled).length;
@@ -365,6 +387,7 @@ export function OverviewPage() {
       >
         {data ? (
           <div className="space-y-4">
+            <FailingRenewalsBanner items={failingRenewals} certs={certs} />
             {resource.error && (
               <InlineAlert
                 tone="warning"

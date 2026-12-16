@@ -18,6 +18,7 @@ import { cn } from '../../lib/cn';
 import { preflightCheckLabel, preflightCheckTarget } from '../../lib/sslProgress';
 import type { PreflightCheck, PreflightResult as PreflightData } from '../../lib/types';
 import { Badge } from '../ui/Badge';
+import { Button } from '../ui/Button';
 
 const STATUS_WORD: Record<PreflightCheck['status'], string> = {
   ok: 'OK',
@@ -37,9 +38,12 @@ function CheckIcon({ status }: { status: PreflightCheck['status'] }) {
 export function PreflightResult({
   preflight,
   className,
+  onFixChallenge,
 }: {
   preflight?: PreflightData | null;
   className?: string;
+  /** Opens the one-click challenge-location preview for the failed check's domain. */
+  onFixChallenge?: (domain: string) => void;
 }) {
   if (!preflight || preflight.results.length === 0) return null;
 
@@ -104,6 +108,20 @@ export function PreflightResult({
                     <span className="font-medium">Fix:</span> {check.fix}
                   </p>
                 )}
+                {check.status === 'fail' &&
+                  check.fixId === 'add-challenge-location' &&
+                  onFixChallenge &&
+                  target && (
+                    <div className="mt-1.5">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => onFixChallenge(target)}
+                      >
+                        Fix it
+                      </Button>
+                    </div>
+                  )}
               </div>
             </li>
           );

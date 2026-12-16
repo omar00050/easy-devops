@@ -154,22 +154,100 @@ export function seedDomains(): Domain[] {
       enabled: false,
       configFile: '/etc/nginx/conf.d/staging.example.com.conf.disabled',
     }),
+    domain({
+      name: 'broken.example.com',
+      port: 6000,
+      ssl: {
+        enabled: true,
+        ...sslPaths('broken.example.com'),
+        redirect: true,
+        hsts: false,
+        hstsMaxAge: 31_536_000,
+      },
+      certExpiry: null,
+      daysLeft: null,
+    }),
   ];
 }
 
 export function seedCertificates(): Certificate[] {
+  const appExpiry = isoDaysFromNow(95);
+  const apiExpiry = isoDaysFromNow(12);
+  const legacyExpiry = isoDaysFromNow(-3);
+  const blogExpiry = isoDaysFromNow(64);
   return [
-    { domain: 'app.example.com', expiry: isoDaysFromNow(95), daysLeft: 95, status: 'valid', autoRenew: 'auto', autoRenewDays: 7 },
-    { domain: 'api.example.com', expiry: isoDaysFromNow(12), daysLeft: 12, status: 'expiring', autoRenew: 'manual', autoRenewDays: 7 },
-    { domain: 'legacy.example.com', expiry: isoDaysFromNow(-3), daysLeft: -3, status: 'expired' },
+    {
+      domain: 'app.example.com',
+      expiry: appExpiry,
+      daysLeft: 95,
+      status: 'valid',
+      autoRenew: 'auto',
+      autoRenewDays: 7,
+      renewal: { lastResult: 'renewed', lastError: null, failures: 0, lastAttemptAt: Date.now() - 86_400_000 },
+      served: { notAfter: appExpiry, fingerprintMatches: true },
+    },
+    {
+      domain: 'api.example.com',
+      expiry: apiExpiry,
+      daysLeft: 12,
+      status: 'expiring',
+      autoRenew: 'manual',
+      autoRenewDays: 7,
+      renewal: {
+        lastResult: 'failed',
+        lastError: 'DNS problem: NXDOMAIN looking up A for api.example.com',
+        failures: 2,
+        lastAttemptAt: Date.now() - 5 * 3_600_000,
+      },
+      // nginx serves an older certificate than the file on disk.
+      served: { notAfter: isoDaysFromNow(5), fingerprintMatches: false },
+    },
+    {
+      domain: 'legacy.example.com',
+      expiry: legacyExpiry,
+      daysLeft: -3,
+      status: 'expired',
+      renewal: {
+        lastResult: 'failed',
+        lastError: 'Connection refused while answering the HTTP-01 challenge',
+        failures: 4,
+        lastAttemptAt: Date.now() - 1_800_000,
+      },
+      served: { notAfter: legacyExpiry, fingerprintMatches: true },
+    },
     // The certificate directory exists but no certificate file was ever
     // written: a neutral "Not issued yet" with an Issue action, not an error.
-    { domain: 'pending.example.com', expiry: null, daysLeft: null, status: 'not_issued', label: 'Not issued yet' },
+    {
+      domain: 'pending.example.com',
+      expiry: null,
+      daysLeft: null,
+      status: 'not_issued',
+      label: 'Not issued yet',
+      renewal: { lastResult: null, lastError: null, failures: 0, lastAttemptAt: null },
+      served: null,
+    },
     // A real unreadable file: Node and openssl both refuse it.
-    { domain: 'broken.example.com', expiry: null, daysLeft: null, status: 'unreadable', label: null },
+    {
+      domain: 'broken.example.com',
+      expiry: null,
+      daysLeft: null,
+      status: 'unreadable',
+      label: null,
+      renewal: { lastResult: null, lastError: null, failures: 0, lastAttemptAt: null },
+      served: null,
+    },
     // Exists but no domain serves it yet — the "offer these paths" case for
     // blog.example.com, which was added without SSL.
-    { domain: 'blog.example.com', expiry: isoDaysFromNow(64), daysLeft: 64, status: 'valid', autoRenew: 'unused', autoRenewDays: 7 },
+    {
+      domain: 'blog.example.com',
+      expiry: blogExpiry,
+      daysLeft: 64,
+      status: 'valid',
+      autoRenew: 'unused',
+      autoRenewDays: 7,
+      renewal: { lastResult: null, lastError: null, failures: 0, lastAttemptAt: null },
+      served: { notAfter: blogExpiry, fingerprintMatches: true },
+    },
   ];
 }
 
@@ -270,6 +348,18 @@ server {
     location / {
         proxy_pass http://10.0.0.12:4000;
         proxy_set_header Host $host;
+    }
+}
+`,
+    'broken.example.com.conf': `server {
+    listen 443 ssl;
+    server_name broken.example.com;
+
+    ssl_certificate     /etc/easy-devops/ssl/broken.example.com/fullchain.pem;
+    ssl_certificate_key /etc/easy-devops/ssl/broken.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:6000;
     }
 }
 `,
@@ -448,6 +538,15 @@ export function seedService(): ServiceStatus {
     },
     install: { command: 'ezz service install', needsElevation: false, shell: null },
     probes: { ageMs: 800, fresh: true, pending: false, refreshing: false },
+    configDirAccess: {
+      ok: true,
+      failures: [],
+      results: [{ dir: '/etc/nginx', status: 'ok', code: null, op: null }],
+      fix: null,
+    },
+    operatorConfigAccess: null,
+    failingRenewals: [],
+    pm2Boot: 'daemon',
   };
 }
 
@@ -461,6 +560,7 @@ export function seedSettings(): Settings {
     sslAutoRenewDays: 7,
     sslAutoRenewDaysMin: 1,
     sslAutoRenewDaysMax: 30,
+    pm2RestoreAfterReboot: true,
     deployDir: '/home/ops/.config/easy-devops/ez_deploys',
     deployDirDefault: '/home/ops/.config/easy-devops/ez_deploys',
     deployDirIsDefault: true,

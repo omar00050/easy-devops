@@ -8,14 +8,25 @@ import {
   listConfigs,
   getConfig,
   saveConfig,
+  previewSave,
+  listConfigBackups,
+  restoreConfigBackup,
   getLogs,
   NginxNotFoundError,
   NginxConfigError,
   InvalidFilenameError,
 } from '../../core/nginx-service.js';
+import {
+  catchAllStatus,
+  enableCatchAll,
+  disableCatchAll,
+  unknownHostsSeen,
+} from '../../core/nginx-catchall.js';
+import { sendAccessDenied } from '../lib/accessErrors.js';
 
 class NginxController {
   handleError(err, res) {
+    if (sendAccessDenied(err, res)) return;
     if (err instanceof NginxNotFoundError) {
       return res.status(503).json({ error: 'nginx not installed' });
     }
@@ -109,7 +120,111 @@ class NginxController {
         return res.status(400).json({ error: 'content must be a string' });
       }
       const result = await saveConfig(req.params.filename, req.body.content);
+      res.json({
+        ...result,
+        backupId: result?.backupId ?? null,
+        reloaded: result?.reloaded === true,
+      });
+    } catch (err) {
+      this.handleError(err, res);
+    }
+  }
+
+  /**
+   * POST /api/nginx/config/:filename/preview
+   * Body { content } -> { diff, exists, status }. Writes nothing.
+   */
+  async previewConfig(req, res, next) {
+    try {
+      if (typeof req.body?.content !== 'string') {
+        return res.status(400).json({ error: 'content must be a string' });
+      }
+      const result = await previewSave(req.params.filename, req.body.content);
       res.json(result);
+    } catch (err) {
+      this.handleError(err, res);
+    }
+  }
+
+  /** GET /api/nginx/config/:filename/backups -> newest first. */
+  async listConfigBackups(req, res, next) {
+    try {
+      res.json(listConfigBackups(req.params.filename));
+    } catch (err) {
+      this.handleError(err, res);
+    }
+  }
+
+  /** POST /api/nginx/config/:filename/restore { id }. */
+  async restoreConfigBackup(req, res, next) {
+    try {
+      const id = req.body?.id;
+      if (typeof id !== 'string' || !id.trim()) {
+        return res.status(400).json({ error: 'id is required' });
+      }
+      const result = await restoreConfigBackup(req.params.filename, id.trim());
+      res.json({
+        ...result,
+        backupId: result?.backupId ?? null,
+        reloaded: result?.reloaded === true,
+      });
+    } catch (err) {
+      if (err instanceof NginxConfigError || err instanceof InvalidFilenameError) {
+        return this.handleError(err, res);
+      }
+      if (/backup/i.test(err?.message ?? '')) {
+        return res.status(400).json({ error: err.message });
+      }
+      this.handleError(err, res);
+    }
+  }
+
+  /** GET /api/nginx/reject-unknown */
+  async rejectUnknownStatus(req, res, next) {
+    try {
+      const status = await catchAllStatus();
+      const seen = await unknownHostsSeen({ days: 7 });
+      res.json({
+        ...status,
+        unknownHostsSeen: seen,
+        hosts: seen.hosts,
+        source: seen.source,
+        note: seen.note,
+        notice: status.notice === true,
+      });
+    } catch (err) {
+      this.handleError(err, res);
+    }
+  }
+
+  /** POST /api/nginx/reject-unknown { enabled, confirmDisableDistroDefault? } */
+  async rejectUnknownSet(req, res, next) {
+    try {
+      const body = req.body ?? {};
+      if (typeof body.enabled !== 'boolean') {
+        return res.status(400).json({ error: 'enabled must be true or false' });
+      }
+      const result = body.enabled
+        ? await enableCatchAll({ confirmDisableDistroDefault: body.confirmDisableDistroDefault === true })
+        : await disableCatchAll();
+
+      if (result?.ok === true) return res.json(result);
+
+      const code = result?.code ?? 'reject_unknown_failed';
+      const status = code === 'default_server_conflict' || code === 'needs_confirmation'
+        ? 409
+        : code === 'needs_root' || code === 'needs_permission'
+          ? 403
+          : code === 'config_incomplete'
+            ? 400
+            : 500;
+      return res.status(status).json({
+        ...result,
+        error: code,
+        code,
+        message: result?.error ?? 'The reject-unknown setting could not be changed.',
+        fix: result?.fix ?? 'Fix the reported problem and try again.',
+      });
     } catch (err) {
       this.handleError(err, res);
     }

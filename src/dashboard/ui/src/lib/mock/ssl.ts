@@ -275,3 +275,65 @@ export async function playMockLinkProgress(
     60
   );
 }
+
+
+export function challengeFixCheck(name: string): PreflightCheck {
+  const file = `/etc/nginx/conf.d/${name}.conf`;
+  return {
+    id: `http:${name}`,
+    status: 'fail',
+    message:
+      `this server's nginx answered but does not route the challenge for ${name} ` +
+      `(config: ${file}, reason: no challenge location)`,
+    fix: `Use the one-click fix for ${name} to add the ACME challenge location to ${file}, then try again.`,
+    fixId: 'add-challenge-location',
+    file,
+    reason: 'no challenge location',
+  };
+}
+
+/** A preflight failure carrying the one-click `add-challenge-location` fix. */
+export async function failMockChallengeFix(
+  opId: string,
+  name: string,
+  startedAt: number
+): Promise<never> {
+  emitSslProgress(opId, name, startedAt, 'preflight', 'running', 'Checking DNS and port 80');
+  await wait(360);
+  const check = challengeFixCheck(name);
+  emitSslProgress(opId, name, startedAt, 'preflight', 'failed', check.message);
+  throw new ApiError(500, {
+    success: false,
+    opId,
+    error: {
+      step: 'preflight',
+      stage: 'preflight',
+      cause: check.message,
+      consequence: "No certificate was requested, so Let's Encrypt rate limits are untouched.",
+      fix: check.fix,
+      fixId: 'add-challenge-location',
+      file: check.file,
+      reason: check.reason,
+      nginxRunning: true,
+      configSaved: false,
+    },
+    preflight: [check],
+  });
+}
+
+/** The unified diff preview for the mock one-click challenge fix. */
+export function mockChallengeDiff(name: string): string {
+  return [
+    `--- ${name}.conf`,
+    `+++ ${name}.conf`,
+    '@@ -1,4 +1,8 @@',
+    ' server {',
+    '+    location ^~ /.well-known/acme-challenge/ {',
+    '+        root /var/www/easy-devops;',
+    '+    }',
+    '+',
+    '     listen 80;',
+    `     server_name ${name};`,
+    ' }',
+  ].join('\n');
+}

@@ -2,17 +2,25 @@ import fs from 'fs/promises';
 import path from 'path';
 import { run } from './shell.js';
 import { loadConfig } from './config.js';
-import { ensureNginxInclude, getConfDDir } from './nginx-conf-generator.js';
+import {
+  ensureNginxInclude,
+  getConfDDir,
+  confStatus,
+  deployHookPortFor,
+} from './nginx-conf-generator.js';
 import {
   isWindows,
   getNginxExe,
   nginxTestCmd,
+  nginxServiceReloadCmd,
   combineOutput,
   isNginxTestOk,
   nginxLogPath,
   powerShellLiteral,
 } from './platform.js';
 import { completeLogLines, readBoundedTailSync } from './service/logTail.js';
+import { backupFile, listBackups, readBackup, writeExact, snapshotFiles } from './nginxBackups.js';
+import { unifiedDiff } from './textDiff.js';
 
 // ─── Error Types ──────────────────────────────────────────────────────────────
 
@@ -125,6 +133,98 @@ export function validateFilename(filename) {
   if (!resolved.startsWith(path.resolve(confDir))) {
     throw new InvalidFilenameError('Invalid filename');
   }
+}
+
+function normalizeTestResult(result) {
+  if (result && typeof result === 'object') {
+    if (typeof result.ok === 'boolean') {
+      return { ok: result.ok, output: String(result.output ?? '') };
+    }
+    if (typeof result.success === 'boolean' || 'stdout' in result || 'stderr' in result) {
+      return { ok: isNginxTestOk(result), output: combineOutput(result) };
+    }
+  }
+  return { ok: Boolean(result), output: '' };
+}
+
+function normalizeReloadResult(result) {
+  if (result && typeof result === 'object') {
+    if (typeof result.ok === 'boolean') {
+      return { ok: result.ok, output: String(result.output ?? '') };
+    }
+    if (typeof result.success === 'boolean') {
+      return {
+        ok: result.success,
+        output: String(result.output ?? combineOutput(result)),
+      };
+    }
+  }
+  return { ok: Boolean(result), output: '' };
+}
+
+/**
+ * Runs `nginx -t` for a prefix. `deps.test` (or `deps.run`) is injectable so
+ * tests can drive every accept/reject branch without a real nginx.
+ * @returns {Promise<{ ok: boolean, output: string }>}
+ */
+export async function runNginxTest(nginxDir, deps = {}) {
+  if (typeof deps?.test === 'function') {
+    return normalizeTestResult(await deps.test(nginxDir, deps));
+  }
+  const runner = typeof deps?.run === 'function' ? deps.run : run;
+  // Linux: the full path, as in 1.4.9 — a systemd service's PATH may not
+  // include /usr/sbin. A test run without sudo rights gets the same plain
+  // explanation as before.
+  const cmd = isWindows ? nginxTestCmd(nginxDir) : `${await findNginxPath()} -t`;
+  const result = await runner(cmd, { cwd: nginxDir });
+  const output = !isWindows && isSudoPermissionError(result) ? SUDO_PERMISSION_MSG : combineOutput(result);
+  return { ok: isNginxTestOk(result), output };
+}
+
+/**
+ * Reloads nginx through the existing reload() path. `deps.reload` is injectable
+ * for tests.
+ * @returns {Promise<{ ok: boolean, output: string }>}
+ */
+export async function runNginxReload(nginxDir, deps = {}) {
+  if (typeof deps?.reload === 'function') {
+    return normalizeReloadResult(await deps.reload(nginxDir, deps));
+  }
+  if (typeof deps?.run === 'function') {
+    const result = await deps.run(nginxServiceReloadCmd(nginxDir), { cwd: nginxDir });
+    return normalizeReloadResult(result);
+  }
+  return normalizeReloadResult(await reload());
+}
+
+function backupOptions(reason, deps = {}) {
+  const options = { reason };
+  if (deps?.dataDir !== undefined) options.dataDir = deps.dataDir;
+  if (deps?.fsApi !== undefined) options.fsApi = deps.fsApi;
+  if (deps?.now !== undefined) options.now = deps.now;
+  return options;
+}
+
+function restoreSnapshot(snapshot) {
+  try {
+    return snapshot.restore();
+  } catch {
+    return { ok: false, failed: [] };
+  }
+}
+
+function reloadFailureMessage(confPath, testOutput, reloadResult, restoreResult, recheck, again) {
+  return [
+    `nginx accepted the configuration in ${confPath} but the reload failed.`,
+    restoreResult.ok
+      ? 'The previous version was restored, tested and reloaded again.'
+      : 'WARNING: the previous version could not be fully restored; check the file by hand.',
+    `Configuration test output:\n${testOutput || '(no output)'}`,
+    `Reload failure:\n${reloadResult.output || '(no output)'}`,
+    `Config test after restoring: ${recheck.ok ? 'ok' : 'FAILED'}${recheck.output ? `\n${recheck.output}` : ''}`,
+    `Reload after restoring: ${again.ok ? 'ok' : 'FAILED'}${again.output ? `\n${again.output}` : ''}`,
+    'Check nginx, run `nginx -t`, then reload nginx again.',
+  ].join('\n');
 }
 
 const SUDO_PERMISSION_MSG = 'Linux permissions not configured. Open Settings → Setup Linux Permissions.';
@@ -349,40 +449,180 @@ export async function getConfig(filename) {
   return { content };
 }
 
-export async function saveConfig(filename, content) {
+/**
+ * Saves an nginx config file safely: backup first, write, nginx -t, reload.
+ * On a failed test or reload the previous bytes are restored exactly (a new
+ * file is removed). Throws NginxConfigError when nginx rejects the result or
+ * the reload fails.
+ *
+ * @param {string} filename
+ * @param {string} content
+ * @param {{ reload?: boolean, deps?: Object }} [options]
+ * @returns {Promise<{ success: boolean, output: string, backupId: string|null, reloaded: boolean }>}
+ */
+export async function saveConfig(filename, content, { reload: shouldReload = true, deps = {} } = {}) {
   validateFilename(filename);
   const nginxDir = getNginxDir();
   const confPath = path.join(getConfDDir(nginxDir), filename);
-  const backupPath = confPath + '.bak';
 
-  // Backup only if the file already exists (it may be a new file)
-  let hasBackup = false;
+  // A failed backup throws here, before anything is written.
+  const backup = backupFile(confPath, backupOptions('editor', deps));
+  const backupId = backup?.id ?? null;
+  const snapshot = snapshotFiles([confPath], { fsApi: deps?.fsApi });
+
   try {
-    await fs.copyFile(confPath, backupPath);
-    hasBackup = true;
+    await fs.mkdir(path.dirname(confPath), { recursive: true });
+    await fs.writeFile(confPath, content, 'utf8');
+    await ensureNginxInclude(nginxDir);
+  } catch (err) {
+    restoreSnapshot(snapshot);
+    throw err;
+  }
+
+  const tested = await runNginxTest(nginxDir, deps);
+  if (!tested.ok) {
+    restoreSnapshot(snapshot);
+    const output = tested.output || '(no output)';
+    throw new NginxConfigError([
+      `nginx rejected the configuration in ${confPath}. The previous version was restored.`,
+      'Fix the error shown below and save again.',
+      '',
+      output,
+    ].join('\n'));
+  }
+
+  if (!shouldReload) {
+    return { success: true, output: tested.output, backupId, reloaded: false };
+  }
+
+  const reloaded = await runNginxReload(nginxDir, deps);
+  if (!reloaded.ok) {
+    const restoreResult = restoreSnapshot(snapshot);
+    const recheck = await runNginxTest(nginxDir, deps);
+    const again = await runNginxReload(nginxDir, deps);
+    throw new NginxConfigError(
+      reloadFailureMessage(confPath, tested.output, reloaded, restoreResult, recheck, again),
+    );
+  }
+
+  return { success: true, output: tested.output, backupId, reloaded: true };
+}
+
+/**
+ * Previews a save without writing anything: unified diff plus whether the file
+ * exists and its managed/hand-edited status (null for a non-domain file).
+ */
+export async function previewSave(filename, content, { deps } = {}) {
+  validateFilename(filename);
+  const config = loadConfig();
+  const nginxDir = config.nginxDir;
+  const confPath = path.join(getConfDDir(nginxDir), filename);
+
+  let oldText = '';
+  let exists = false;
+  try {
+    oldText = await fs.readFile(confPath, 'utf8');
+    exists = true;
   } catch (err) {
     if (err.code !== 'ENOENT') throw err;
   }
 
-  await fs.mkdir(path.dirname(confPath), { recursive: true });
-  await fs.writeFile(confPath, content, 'utf8');
+  const diff = unifiedDiff(oldText, typeof content === 'string' ? content : '', {
+    oldName: filename,
+    newName: filename,
+  });
 
-  const nginxExe = getNginxExe(nginxDir);
-  await ensureNginxInclude(nginxDir);
-  const nginxPath = isWindows ? null : await findNginxPath();
-  const testCmd = isWindows ? nginxTestCmd(nginxDir) : `${nginxPath} -t`;
-  const result = await run(testCmd, { cwd: nginxDir });
-  if (!isNginxTestOk(result)) {
-    if (hasBackup) {
-      await fs.copyFile(backupPath, confPath);
-    } else {
-      try { await fs.unlink(confPath); } catch { /* ignore */ }
+  let status = null;
+  if (exists && filename.endsWith('.conf')) {
+    const domainName = filename.slice(0, -'.conf'.length);
+    let domain = null;
+    try {
+      const { findDomain } = await import('./domains-db.js');
+      domain = findDomain(domainName) ?? null;
+    } catch {
+      domain = null;
     }
-    const output = !isWindows && isSudoPermissionError(result) ? SUDO_PERMISSION_MSG : combineOutput(result);
-    throw new NginxConfigError(output);
+    if (domain) {
+      try {
+        const verdict = confStatus(oldText, {
+          domain,
+          nginxDir,
+          sslDir: config.sslDir,
+          options: {
+            acmeChallengePort: config.acmeChallengePort,
+            deployHookPort: deployHookPortFor(domainName, config),
+          },
+        });
+        status = verdict.status;
+      } catch {
+        status = 'hand-edited';
+      }
+    }
   }
 
-  return { success: true, output: combineOutput(result) };
+  return { diff, exists, status };
+}
+
+/** Lists backups for a config filename from the shared backup store. */
+export function listConfigBackups(filename, { deps = {} } = {}) {
+  validateFilename(filename);
+  const nginxDir = getNginxDir();
+  const confPath = path.join(getConfDDir(nginxDir), filename);
+  return listBackups(confPath, { dataDir: deps?.dataDir, fsApi: deps?.fsApi });
+}
+
+/**
+ * Restores a stored backup: backs up the current file first, writes the
+ * backup's exact bytes, tests and reloads. Any failure restores the previous
+ * bytes and re-tests/reloads before throwing.
+ */
+export async function restoreConfigBackup(filename, id, { reload: shouldReload = true, deps = {} } = {}) {
+  validateFilename(filename);
+  const nginxDir = getNginxDir();
+  const confPath = path.join(getConfDDir(nginxDir), filename);
+
+  const bytes = readBackup(confPath, id, { dataDir: deps?.dataDir, fsApi: deps?.fsApi });
+
+  const backup = backupFile(confPath, backupOptions('restore', deps));
+  const backupId = backup?.id ?? null;
+  const snapshot = snapshotFiles([confPath], { fsApi: deps?.fsApi });
+
+  try {
+    await fs.mkdir(path.dirname(confPath), { recursive: true });
+    writeExact(confPath, bytes, { fsApi: deps?.fsApi });
+    await ensureNginxInclude(nginxDir);
+  } catch (err) {
+    restoreSnapshot(snapshot);
+    throw err;
+  }
+
+  const tested = await runNginxTest(nginxDir, deps);
+  if (!tested.ok) {
+    restoreSnapshot(snapshot);
+    const output = tested.output || '(no output)';
+    throw new NginxConfigError([
+      `nginx rejected the restored configuration for ${confPath}. The previous version was put back.`,
+      'Choose a different backup or fix the config file by hand.',
+      '',
+      output,
+    ].join('\n'));
+  }
+
+  if (!shouldReload) {
+    return { success: true, output: tested.output, backupId, reloaded: false };
+  }
+
+  const reloaded = await runNginxReload(nginxDir, deps);
+  if (!reloaded.ok) {
+    const restoreResult = restoreSnapshot(snapshot);
+    const recheck = await runNginxTest(nginxDir, deps);
+    const again = await runNginxReload(nginxDir, deps);
+    throw new NginxConfigError(
+      reloadFailureMessage(confPath, tested.output, reloaded, restoreResult, recheck, again),
+    );
+  }
+
+  return { success: true, output: tested.output, backupId, reloaded: true };
 }
 
 // ─── US5: Logs ────────────────────────────────────────────────────────────────

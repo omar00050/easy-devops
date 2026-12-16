@@ -6,6 +6,8 @@ import { useRealtime } from '../../app/RealtimeProvider';
 import { useSslProgress } from '../../hooks/useSslProgress';
 import {
   SSL_ISSUANCE_STAGES,
+  challengeFixDomain,
+  hasChallengeFixInPreflight,
   newSslOpId,
   preflightFrom,
   sslFailureFrom,
@@ -18,11 +20,14 @@ import { Button } from '../ui/Button';
 import { CopyButton } from '../ui/CopyButton';
 import { Checkbox, TextInput } from '../ui/Field';
 import { Modal } from '../ui/Modal';
+import { ElevationCallout, elevationFrom } from '../ui/ElevationCallout';
 import { InlineAlert } from '../ui/States';
 import { useToast } from '../ui/Toast';
+import { ChallengeFixDialog } from './ChallengeFixDialog';
 import { IssuanceFailurePanel, IssuanceSuccessPanel } from './IssuancePanels';
 import { PreflightResult } from './PreflightResult';
 import { StageList } from './StageList';
+import { StopNginxDialog, type StopNginxRequest } from './StopNginxDialog';
 
 type Phase = 'form' | 'dns' | 'success';
 
@@ -92,12 +97,17 @@ export function IssueCertificateModal({
   );
   /** The name the current operation is about; the form may be edited after a failure. */
   const [activeDomain, setActiveDomain] = useState('');
+  const [stopRequest, setStopRequest] = useState<StopNginxRequest | null>(null);
+  const [fixDomain, setFixDomain] = useState<string | null>(null);
 
   const wildcard = domain.trim().startsWith('*.');
 
   const stages = activeDomain ? progress.byDomain[activeDomain] ?? {} : {};
   const failureView = sslFailureFrom(failure);
   const preflight = preflightFrom(failure);
+  const failureElevation = elevationFrom(failure);
+  const failureFixDomain = failure != null ? challengeFixDomain(failure, activeDomain) : null;
+  const preflightHasFix = hasChallengeFixInPreflight(preflight);
   const successPreflight = issued ? preflightFrom(issued.result) : null;
   const showStages = connected && progress.heard && activeDomain !== '';
   const liveStages = showStages ? stages : {};
@@ -111,7 +121,7 @@ export function IssueCertificateModal({
   const dirty =
     domain.trim() !== initialDomain || email.trim() !== '' || www || method !== 'http';
 
-  const issue = async () => {
+  const issue = async (allowStop = false) => {
     const errors: { domain?: string; email?: string } = {};
     const domainError = validateDomainName(domain.trim());
     if (domainError) errors.domain = domainError;
@@ -139,6 +149,7 @@ export function IssueCertificateModal({
         validationMethod: wildcard ? 'dns' : method,
         email: email.trim() || undefined,
         opId,
+        ...(allowStop === true ? { allowStop: true } : {}),
       });
       if (isDnsPending(result)) {
         setDnsPending(result);
@@ -149,10 +160,33 @@ export function IssueCertificateModal({
       setPhase('success');
       onIssued(result, target);
     } catch (error) {
+      if (
+        !allowStop &&
+        error instanceof ApiError &&
+        error.status === 409 &&
+        error.code === 'needs_stop_confirmation'
+      ) {
+        setFailure(null);
+        setStopRequest({
+          reason:
+            typeof error.payload.reason === 'string' && error.payload.reason
+              ? error.payload.reason
+              : error.message,
+          fix: typeof error.payload.fix === 'string' ? error.payload.fix : null,
+        });
+        return;
+      }
       setFailure(error);
     } finally {
       setIssuing(false);
     }
+  };
+
+  const confirmStop = () => {
+    if (!stopRequest || issuing) return;
+    setStopRequest(null);
+    // Only this confirm handler retries with allowStop: true.
+    void issue(true);
   };
 
   const confirmDns = async () => {
@@ -213,6 +247,8 @@ export function IssueCertificateModal({
     setDnsMismatch(null);
     setIssued(null);
     setActiveDomain('');
+    setStopRequest(null);
+    setFixDomain(null);
     progress.clear();
     setPhase('form');
   };
@@ -261,6 +297,7 @@ export function IssueCertificateModal({
     phase === 'success' ? 'Certificate issued' : phase === 'dns' ? 'DNS validation' : 'New certificate';
 
   return (
+    <>
     <Modal
       open
       onClose={stableClose}
@@ -282,7 +319,7 @@ export function IssueCertificateModal({
               variant="primary"
               loading={issuing}
               icon={<ShieldCheck className="size-3.5" aria-hidden="true" />}
-              onClick={issue}
+              onClick={() => void issue()}
             >
               Issue certificate
             </Button>
@@ -334,13 +371,28 @@ export function IssueCertificateModal({
                   </span>
                 </p>
               ) : null}
-              {preflight && <PreflightResult preflight={preflight} />}
+              {preflight && (
+                <PreflightResult preflight={preflight} onFixChallenge={setFixDomain} />
+              )}
             </div>
           )}
 
           {failure != null && (
             <div className="space-y-2">
-              {!(showStages && failureView) && <IssuanceFailurePanel value={failure} />}
+              {failureElevation ? (
+                <ElevationCallout info={failureElevation} />
+              ) : (
+                !(showStages && failureView) && <IssuanceFailurePanel value={failure} />
+              )}
+              {failureFixDomain && !preflightHasFix && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setFixDomain(failureFixDomain)}
+                >
+                  Fix it
+                </Button>
+              )}
               {emailRequired && (
                 <Button
                   variant="secondary"
@@ -538,5 +590,15 @@ export function IssueCertificateModal({
         </div>
       )}
     </Modal>
+    <StopNginxDialog
+      request={stopRequest}
+      busy={issuing}
+      onCancel={() => {
+        if (!issuing) setStopRequest(null);
+      }}
+      onConfirm={confirmStop}
+    />
+    <ChallengeFixDialog domain={fixDomain} onClose={() => setFixDomain(null)} />
+    </>
   );
 }

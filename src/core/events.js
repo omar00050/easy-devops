@@ -109,20 +109,28 @@ export function createCertRenewedEvent(domain, summary = '') {
  * @param {string} domain - The domain name for the certificate
  * @param {number|null} daysLeft - Days until the current certificate expires
  * @param {string} reason - Why the attempt failed
+ * @param {Object} [options]
+ * @param {number} [options.now] Run timestamp (so every process in one run shares a key)
  * @returns {Object} Event object with cert-renew-failed notification data
  */
-export function createCertRenewFailedEvent(domain, daysLeft, reason) {
+export function createCertRenewFailedEvent(domain, daysLeft, reason, options = {}) {
+  const now = typeof options?.now === 'number' ? options.now : Date.now();
+  const urgent = typeof daysLeft === 'number' && daysLeft <= 3;
   const left = typeof daysLeft === 'number'
     ? ` (${daysLeft} day${daysLeft === 1 ? '' : 's'} left)`
     : '';
   return {
-    id: `cert-renew-failed-${domain}-${Date.now()}`,
+    id: `cert-renew-failed-${domain}-${now}`,
     type: 'cert_expiry',
     subtype: 'renew_failed',
     severity: 'danger',
     message: `🔴 Automatic SSL renewal failed for ${domain}${left}: ${reason}`,
     domain,
-    timestamp: Date.now(),
+    timestamp: now,
+    urgent,
+    // Per run, urgent or not: every failed renewal notifies (as in 1.4.9);
+    // the claim still stops a second send within the same run.
+    dedupeKey: `cert-renew-failed-${domain}-${now}`,
   };
 }
 

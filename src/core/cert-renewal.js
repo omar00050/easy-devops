@@ -38,6 +38,7 @@
 
 import fs from 'fs/promises';
 import path from 'path';
+import { X509Certificate } from 'node:crypto';
 import * as acme from 'acme-client';
 
 import { loadConfig } from './config.js';
@@ -55,6 +56,7 @@ import {
   prepareDomainForHttpChallenge,
   reloadNginx,
   verifyServedCertificate,
+  probeServedCertificate,
 } from './ssl-issuer.js';
 import { createSslProgress, isValidOpId, newOpId } from './ssl/progress.js';
 
@@ -132,7 +134,11 @@ export function getAutoRenewSettings(config = loadConfig()) {
  *   validationMethod: 'http'|'dns', source: 'certificate'|'meta'|'unknown'
  * }>}
  */
-export async function describeCertificate(domainName, { sslDir } = {}) {
+/** How long a local handshake result is reused for display. */
+export const SERVED_CERT_CACHE_MS = 10 * 60 * 1000;
+const servedCertCache = new Map();
+
+export async function describeCertificate(domainName, { sslDir, deps = {} } = {}) {
   const dir = path.join(sslDir ?? loadConfig().sslDir, domainName);
 
   let meta = null;
@@ -142,9 +148,10 @@ export async function describeCertificate(domainName, { sslDir } = {}) {
 
   let names = null;
   let source = 'unknown';
+  let certPem = null;
   try {
-    const pem = await fs.readFile(path.join(dir, 'fullchain.pem'));
-    const info = acme.crypto.readCertificateInfo(pem);
+    certPem = await fs.readFile(path.join(dir, 'fullchain.pem'));
+    const info = acme.crypto.readCertificateInfo(certPem);
     const found = [info?.domains?.commonName, ...(info?.domains?.altNames ?? [])]
       .filter((n) => typeof n === 'string' && n.length > 0);
     if (found.length > 0) {
@@ -163,7 +170,55 @@ export async function describeCertificate(domainName, { sslDir } = {}) {
   const www = names.includes(`www.${domainName}`);
   const validationMethod = wildcard || meta?.validationMethod === 'dns' ? 'dns' : 'http';
 
-  return { names, www, wildcard, validationMethod, source };
+  let storedFingerprint = null;
+  if (certPem) {
+    try {
+      storedFingerprint = new X509Certificate(certPem).fingerprint256.replace(/:/g, '').toLowerCase();
+    } catch { /* unparseable: fingerprintMatches stays false */ }
+  }
+
+  const injectedProbe = deps.probeServed ?? deps.servedProbe ?? deps.probeCertificate ?? null;
+  const now = typeof deps.now === 'function' ? deps.now() : (deps.now ?? Date.now());
+  const cached = servedCertCache.get(domainName);
+  let servedProbe;
+  if (cached && now - cached.at < SERVED_CERT_CACHE_MS) {
+    servedProbe = cached.value;
+  } else {
+    // Under the test guard, an un-injected default handshake is skipped so a
+    // suite never touches a real listener on 127.0.0.1:443.
+    const canProbe = Boolean(injectedProbe)
+      || Boolean(deps.tlsConnect || deps.https?.tlsConnect)
+      || process.env.EZ_TEST !== '1';
+    if (!canProbe) {
+      servedProbe = null;
+    } else {
+      try {
+        servedProbe = injectedProbe
+          ? await injectedProbe(domainName, deps)
+          : await probeServedCertificate(domainName, {
+            timeoutMs: deps.timeoutMs ?? 5000,
+            deps: deps.https ?? deps,
+          });
+      } catch {
+        servedProbe = null;
+      }
+    }
+    servedCertCache.set(domainName, { at: now, value: servedProbe });
+  }
+
+  let served = null;
+  if (servedProbe) {
+    const rawFp = servedProbe.fingerprint256 ?? servedProbe.fingerprint ?? null;
+    const servedFp = rawFp ? String(rawFp).replace(/:/g, '').toLowerCase() : null;
+    let notAfter = servedProbe.notAfter ?? null;
+    if (notAfter instanceof Date) notAfter = notAfter.toISOString();
+    served = {
+      notAfter,
+      fingerprintMatches: Boolean(storedFingerprint && servedFp && storedFingerprint === servedFp),
+    };
+  }
+
+  return { names, www, wildcard, validationMethod, source, served };
 }
 
 /**
@@ -225,6 +280,7 @@ export async function renewCertificate(domainName, options = {}) {
     email = null, mode = null, unattended = false, deps = {},
     opId: rawOpId = null, onEvent = null, onProgress = null,
     behindCloudflare = false,
+    allowStop = false,
   } = options;
   const {
     issue = issueCertificate,
@@ -290,15 +346,13 @@ export async function renewCertificate(domainName, options = {}) {
   }
 
   let chosenMode = mode;
-  if (!chosenMode && unattended) {
-    const requested = config.sslChallengeMode || CHALLENGE_MODES.AUTO;
-    if (requested === CHALLENGE_MODES.AUTO) {
-      let running = false;
-      try { running = Boolean((await nginxStatus())?.running); } catch { running = false; }
-      // nginx up: proxy only, so nothing can stop it. nginx down: leave 'auto',
-      // whose standalone path then has nothing to stop.
-      if (running) chosenMode = CHALLENGE_MODES.PROXY;
-    }
+  if (unattended) {
+    let running = false;
+    try { running = Boolean((await nginxStatus())?.running); } catch { running = false; }
+    // nginx up: proxy only, whatever sslChallengeMode says, so nothing can
+    // ever stop it. nginx down: leave the mode to the issuer; standalone has
+    // nothing to stop.
+    if (running) chosenMode = CHALLENGE_MODES.PROXY;
   }
 
   const result = await issue(domainName, {
@@ -310,6 +364,9 @@ export async function renewCertificate(domainName, options = {}) {
     onProgress,
     // This caller reports the nginx stages itself, so they appear exactly once.
     manageNginx: false,
+    allowStandaloneFallback: !unattended,
+    allowStop: allowStop === true,
+    unattended,
     ...(chosenMode ? { mode: chosenMode } : {}),
   });
 
@@ -318,6 +375,7 @@ export async function renewCertificate(domainName, options = {}) {
   let nginxReloaded = null;
   let reloadDetail = null;
   let httpsVerified = null;
+  let verifyMessage = null;
 
   if (result?.success) {
     if (result.mode === CHALLENGE_MODES.PROXY) {
@@ -342,21 +400,43 @@ export async function renewCertificate(domainName, options = {}) {
       report('nginx reload', 'skipped', 'standalone mode restarted nginx');
     }
 
-    const proxied = Boolean(behindCloudflare || result.preflight?.proxied);
-    if (proxied) {
-      report('https verified', 'skipped', "served by Cloudflare's edge");
-    } else if (!result.certPath) {
+    // Cloudflare-proxied domains are verified locally too: the local nginx
+    // listener must serve the new certificate before the renewal is done.
+    if (!result.certPath) {
       report('https verified', 'skipped', 'no certificate file to compare');
     } else {
       report('https verified', 'running');
       try {
         const checked = await verify(domainName, result.certPath);
         httpsVerified = Boolean(checked?.ok);
+        verifyMessage = checked?.message ?? null;
         report('https verified', checked?.ok ? 'ok' : 'failed', checked?.ok ? undefined : checked?.message);
       } catch (err) {
         httpsVerified = false;
+        verifyMessage = err.message;
         report('https verified', 'failed', firstLine(err.message));
       }
+    }
+  }
+
+  let effectiveSuccess = Boolean(result?.success);
+  let servedError = null;
+  if (effectiveSuccess) {
+    let reason = null;
+    if (result.mode === CHALLENGE_MODES.PROXY && nginxReloaded !== true) {
+      reason = `nginx reload failed${reloadDetail ? `: ${firstLine(reloadDetail)}` : ''}`;
+    } else if (httpsVerified !== true) {
+      reason = verifyMessage || 'the server is not serving the new certificate';
+    }
+    if (reason) {
+      effectiveSuccess = false;
+      servedError = {
+        step: 'served certificate',
+        cause: reason,
+        consequence: 'The new certificate files are on disk, but this server is not serving them yet. Nothing was rolled back.',
+        nginxRunning: true,
+        configSaved: false,
+      };
     }
   }
 
@@ -365,6 +445,8 @@ export async function renewCertificate(domainName, options = {}) {
     ...result,
     info,
     skipped: null,
+    success: effectiveSuccess,
+    error: effectiveSuccess ? (result?.error ?? null) : (servedError ?? result?.error ?? null),
     configRegenerated: Boolean(result?.configRegenerated || prepared?.regenerated),
     nginxReloaded,
     reloadDetail,
@@ -383,6 +465,9 @@ export function describeRenewal(result) {
   if (result?.nginxReloaded === false) {
     parts.push('nginx reload FAILED — it is still serving the old certificate until it is reloaded');
   }
+  if (result?.error?.step === 'served certificate') {
+    parts.push(`the new certificate is not being served yet: ${result.error.cause}`);
+  }
   return parts.join(' · ');
 }
 
@@ -392,6 +477,27 @@ export function describeRenewal(result) {
 export function getAutoRenewState() {
   const state = dbGet(STATE_KEY);
   return state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+}
+
+/**
+ * Every certificate whose last automatic renewal failed, for the UI, the CLI
+ * and status output. Shows with or without a notification channel.
+ *
+ * @returns {Array<{ domain: string, lastError: string|null, failures: number,
+ *   lastAttemptAt: number|null, lastResult: string|null }>}
+ */
+export function failingRenewals() {
+  const state = getAutoRenewState();
+  return Object.entries(state)
+    .filter(([, entry]) => entry && entry.lastResult === 'failed')
+    .map(([domain, entry]) => ({
+      domain,
+      lastError: entry.lastError ?? null,
+      failures: Number(entry.failures) || 0,
+      lastAttemptAt: entry.lastAttemptAt ?? null,
+      lastResult: entry.lastResult ?? null,
+    }))
+    .sort((a, b) => a.domain.localeCompare(b.domain));
 }
 
 function saveAutoRenewState(state) {
@@ -534,7 +640,7 @@ export async function runAutoRenewal({ now = Date.now(), onEvent = null, deps = 
       };
       out.results.push({ domain: cert.domain, action: 'failed', reason });
       console.error(`[cert-renewal] ${cert.domain}: renewal failed — ${reason}`);
-      await emit(createCertRenewFailedEvent(cert.domain, cert.daysLeft, reason), cert.domain);
+      await emit(createCertRenewFailedEvent(cert.domain, cert.daysLeft, reason, { now }), cert.domain);
     }
     stateDirty = true;
   }

@@ -24,6 +24,8 @@ import {
   isWindows, isDevDataDir, getDataDir, isServerMode, programDataDir,
 } from '../../core/platform.js';
 import * as service from '../../core/service/index.js';
+import * as runner from '../../core/runner.js';
+import { isRootUser } from '../../core/service/systemd.js';
 import { describeLegacy } from '../../core/service/legacy.js';
 import { page, pause, isInteractiveIO } from '../ui/page.js';
 import { requireElevation, offerRelaunchFor } from '../elevation.js';
@@ -308,10 +310,25 @@ function leftoverStatusWarning(leftover, dataDir) {
  * @param {Object|null} [opts.leftover] `detectLeftoverServerData()`'s result
  * @returns {string[]}
  */
-export function buildStatusLines(s = {}, { leftover = null } = {}) {
+export function buildStatusLines(s = {}, {
+  leftover = null,
+  operatorConfigAccess = undefined,
+  failingRenewals = undefined,
+  pm2Boot = undefined,
+} = {}) {
   const view = statusView(s);
   const lines = [];
   const svc = s.service ?? {};
+  const recorded = s.recorded ?? s.recordedState ?? null;
+  const opAccess = operatorConfigAccess !== undefined
+    ? operatorConfigAccess
+    : (s.operatorConfigAccess ?? recorded?.operatorConfigAccess ?? null);
+  const failing = failingRenewals !== undefined
+    ? failingRenewals
+    : (s.failingRenewals ?? null);
+  const bootMechanism = pm2Boot !== undefined
+    ? pm2Boot
+    : (s.pm2Boot ?? recorded?.pm2Boot ?? null);
 
   const modeLabel = s.mode ? ` (${s.mode})` : '';
   lines.push(`  Mechanism      ${MECHANISM_LABELS[s.mechanism] ?? s.mechanism}${chalk.gray(modeLabel)}`);
@@ -388,6 +405,39 @@ export function buildStatusLines(s = {}, { leftover = null } = {}) {
         + `${view.operator.name ?? view.operator.sid}: ${view.operatorRights.text}`
         + (view.operatorRights.checked ? chalk.gray('  (checked on the service)') : ''));
     }
+  }
+
+  // Windows Server only: can the operator's account reach the nginx and SSL
+  // folders (service-state.operatorConfigAccess, G.1)?
+  if (view.windowsServer && opAccess) {
+    if (opAccess.ok === true) {
+      lines.push('  Operator folder access: ok');
+    } else {
+      const failedDirs = Array.isArray(opAccess.dirs)
+        ? opAccess.dirs.filter((entry) => entry && entry.status === 'failed')
+        : [];
+      const reason = opAccess.reason
+        ?? (failedDirs.length
+          ? failedDirs.map((entry) => `${entry.dir}${entry.reason ? `: ${entry.reason}` : ''}`).join('; ')
+          : 'unknown reason');
+      lines.push(`  Operator folder access: failed — ${reason}`);
+      const fix = opAccess.fix ?? 'Run ezz service repair from an Administrator PowerShell.';
+      if (fix) lines.push(`    ${fix}`);
+    }
+  }
+
+  // G.7: failed automatic certificate renewals show with or without a channel.
+  if (Array.isArray(failing) && failing.length > 0) {
+    const summary = failing
+      .map((entry) => `${entry.domain}: ${String(entry.lastError ?? entry.error ?? 'unknown error').split('\n')[0].trim()}`)
+      .join('; ');
+    lines.push(`  Certificate renewals: ${failing.length} failing — ${summary}`);
+  }
+
+  // Boot mechanism for PM2 apps: Easy DevOps' daemon on Linux and Windows
+  // Personal; Windows Server has no PM2 access from the service account.
+  if (!view.windowsServer) {
+    lines.push(`  PM2 at boot: ${bootMechanism === 'pm2-startup' ? 'pm2 startup' : 'Easy DevOps daemon'}`);
   }
 
   // Runtime: the service's pinned Node next to the one in this shell.
@@ -479,7 +529,20 @@ export async function showStatus() {
     }
   }
 
-  for (const line of buildStatusLines(s, { leftover })) console.log(line);
+  let recordedState = null;
+  try { recordedState = typeof service.recordedState === 'function' ? service.recordedState() : null; } catch { recordedState = null; }
+  let failingRenewals = null;
+  try {
+    const renewal = await import('../../core/cert-renewal.js');
+    failingRenewals = renewal.failingRenewals();
+  } catch { failingRenewals = null; }
+
+  for (const line of buildStatusLines(s, {
+    leftover,
+    operatorConfigAccess: recordedState?.operatorConfigAccess ?? s?.operatorConfigAccess ?? null,
+    failingRenewals,
+    pm2Boot: recordedState?.pm2Boot ?? null,
+  })) console.log(line);
 
   console.log();
   return 0;
@@ -709,6 +772,91 @@ async function askConfirm(message, defaultValue, { assumeYes = false } = {}) {
 
 // ─── install ──────────────────────────────────────────────────────────────────
 
+/**
+ * Whether `ezz service install` may ask about PM2's own boot hook.
+ *
+ * Only Linux, as root, at a real terminal, and not with `--yes`. Everywhere
+ * else there is no offer and nothing runs; the daemon's resurrect at boot is
+ * the mechanism. Kept separate from the prompt so tests can assert the rule
+ * without a terminal or a Linux host.
+ *
+ * @param {{ windows?: boolean, isRoot?: boolean, interactive?: boolean, assumeYes?: boolean }} [opts]
+ * @returns {{ action: 'ask'|'skip', reason: string }}
+ */
+export function pm2StartupOfferPlan({
+  windows = isWindows,
+  isRoot = false,
+  interactive = isInteractiveIO(),
+  assumeYes = false,
+} = {}) {
+  if (windows) return { action: 'skip', reason: 'not Linux' };
+  if (!isRoot) return { action: 'skip', reason: 'not root' };
+  if (assumeYes) return { action: 'skip', reason: '--yes' };
+  if (!interactive) return { action: 'skip', reason: 'no terminal' };
+  return { action: 'ask', reason: 'Linux root at a terminal' };
+}
+
+/**
+ * Asks the Linux-root PM2 boot-hook question and, when accepted, installs
+ * `pm2 startup systemd -u root --hp /root` and saves the process list.
+ *
+ * Default is No: the Easy DevOps daemon already restores PM2 apps at boot.
+ * Every dependency can be injected so a test proves no prompt and no runner
+ * call happen when the plan says skip.
+ *
+ * @param {Object} [opts]
+ * @param {{ action: string, reason?: string }} [opts.plan]
+ * @param {Function} [opts.prompt]
+ * @param {Function} [opts.startup]
+ * @param {Function} [opts.save]
+ * @param {(line: string) => void} [opts.log]
+ * @returns {Promise<{ offered: boolean, accepted: boolean, ran: boolean, ok?: boolean }>}
+ */
+export async function offerPm2Startup({
+  plan = { action: 'skip', reason: 'not offered' },
+  prompt = null,
+  startup = runner.startup,
+  save = runner.save,
+  log = () => {},
+} = {}) {
+  if (!plan || plan.action !== 'ask') return { offered: false, accepted: false, ran: false };
+
+  let answer = false;
+  try {
+    const ask = prompt ?? ((question) => inquirer.prompt([question]));
+    const response = await ask({
+      type: 'confirm',
+      name: 'pm2Startup',
+      message: "Also install PM2's own boot hook (pm2 startup)? The Easy DevOps daemon already restores your PM2 apps at boot; choose one.",
+      default: false,
+    });
+    answer = response?.pm2Startup === true;
+  } catch (error) {
+    if (error?.name === 'ExitPromptError') answer = false;
+    else throw error;
+  }
+  if (!answer) return { offered: true, accepted: false, ran: false };
+
+  const nextStep = "Run `pm2 startup systemd -u root --hp /root` as root, then `pm2 save`.";
+  try {
+    const started = await startup({ args: ['systemd', '-u', 'root', '--hp', '/root'] });
+    if (!started?.ok) {
+      log(`Could not install PM2's boot hook: ${started?.output || 'pm2 startup failed'}. ${nextStep}`);
+      return { offered: true, accepted: true, ran: false, ok: false };
+    }
+    const saved = await save();
+    if (!saved?.ok) {
+      log(`PM2's boot hook was installed, but \`pm2 save\` failed: ${saved?.output || 'unknown error'}. Run \`pm2 save\` to keep the current app list.`);
+      return { offered: true, accepted: true, ran: true, ok: false };
+    }
+    log("Installed PM2's own boot hook and saved the current app list.");
+    return { offered: true, accepted: true, ran: true, ok: true };
+  } catch (error) {
+    log(`Could not install PM2's boot hook: ${error?.message ?? String(error)}. ${nextStep}`);
+    return { offered: true, accepted: true, ran: false, ok: false };
+  }
+}
+
 async function doInstall({ leftoverChoice = undefined, yes = false } = {}) {
   page(['Service', 'Install']);
   console.log();
@@ -862,6 +1010,29 @@ async function doInstall({ leftoverChoice = undefined, yes = false } = {}) {
     }
   }
 
+  // ── PM2's own boot hook (Linux root, interactive only) ───────────────────
+  // The Easy DevOps daemon restores PM2 apps at boot; PM2's systemd unit is
+  // the alternative, never both. Asked by the CLI and passed to install as an
+  // option because core/service never prompts.
+  let pm2Boot = null;
+  if (!isWindows) {
+    const plan = pm2StartupOfferPlan({
+      windows: false,
+      isRoot: isRootUser(),
+      interactive: isInteractiveIO(),
+      assumeYes: yes,
+    });
+    if (plan.action === 'ask') {
+      const offered = await offerPm2Startup({
+        plan,
+        log: (line) => console.log('  ' + chalk.gray(line)),
+      });
+      // Only when the hook really was installed (`ran`), so status never
+      // claims a mechanism that failed to install.
+      if (offered.accepted && offered.ran) pm2Boot = 'pm2-startup';
+    }
+  }
+
   // ── The old PM2 setup ────────────────────────────────────────────────────
   let removeLegacy = false;
   const found = await service.legacy.detectLegacy();
@@ -894,6 +1065,7 @@ async function doInstall({ leftoverChoice = undefined, yes = false } = {}) {
         mode,
         removeLegacy,
         leftoverChoice: choice,
+        ...(pm2Boot ? { pm2Boot } : {}),
         log: (line) => { lines.push(line); spinner.text = line; },
       });
     } catch (err) {
@@ -966,6 +1138,14 @@ async function doInstall({ leftoverChoice = undefined, yes = false } = {}) {
 
   console.log();
   console.log('  ' + chalk.green('✓ Installed.'));
+
+  if (pm2Boot && typeof service.recordPm2Boot === 'function') {
+    try {
+      service.recordPm2Boot(pm2Boot);
+    } catch {
+      // The record is for status only; the live systemd check is the source of truth.
+    }
+  }
 
   if (result.migrated) {
     console.log('  ' + chalk.gray(`Data moved to ${result.dataDir}`));

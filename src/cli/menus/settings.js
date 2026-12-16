@@ -73,6 +73,7 @@ export default async function settingsMenu() {
         { name: `SSL Directory (${config.sslDir})`, value: 'sslDir' },
         { name: `ACME Email (${emailDisplay})`, value: 'acmeEmail' },
         { name: `SSL Auto-Renew (${autoRenewDisplay})`, value: 'sslAutoRenew' },
+        { name: `Restore PM2 apps after a server reboot (${config.pm2RestoreAfterReboot === false ? 'off' : 'on'})`, value: 'pm2RestoreAfterReboot' },
         { name: `Deployments Folder (${deployRoot()})`, value: 'deployDir' },
         ...(isLinux ? [{
           name: permsOk
@@ -263,6 +264,24 @@ export default async function settingsMenu() {
       saveConfig(config);
       console.log(chalk.green(`\n  ✓ Saved. New apps will be created in ${deployRoot()}.`));
       console.log(chalk.gray('    Existing apps stay where they are.\n'));
+
+    } else if (field === 'pm2RestoreAfterReboot') {
+      // Linux and Windows Personal: the daemon runs `pm2 resurrect` on its first
+      // start after the server boots, never on a later restart.
+      const { enabled } = await inquirer.prompt([{
+        type: 'list',
+        name: 'enabled',
+        message: 'Restore PM2 apps after a server reboot?',
+        default: config.pm2RestoreAfterReboot !== false,
+        choices: [
+          { name: 'On — after a reboot, bring back the apps PM2 had saved', value: true },
+          { name: 'Off — never restore them automatically', value: false },
+        ],
+      }]);
+      config.pm2RestoreAfterReboot = enabled;
+      saveConfig(config);
+      console.log(chalk.green(`\n  ✓ Saved. Restore after a reboot is ${enabled ? 'on' : 'off'}.`));
+      console.log(chalk.gray('    Only the first start after the server boots restores; a restart or an update never does.\n'));
 
     } else if (field === 'sslAutoRenew') {
       // The background service renews HTTP-01 certificates on its own. DNS-01

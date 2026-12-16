@@ -83,10 +83,10 @@ async function waitUntil(fn, { timeoutMs = 3_000, everyMs = 25 } = {}) {
 // ─── The contract's exact texts ──────────────────────────────────────────────
 
 const UNKNOWN_MESSAGE = 'PM2 runs under the account that started it; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.';
-const UNKNOWN_FIX = 'Run ezz service repair in an Administrator PowerShell, signed in as the user who runs PM2, so the Hub can name that user. Manage the apps on the server meanwhile.';
+const UNKNOWN_FIX = 'Run ezz service repair in an Administrator PowerShell, signed in as the user who runs PM2, so the Hub can name that user. Manage the apps on the server meanwhile. The operator helper that lets the Hub control PM2 is planned for 1.4.11.';
 
 const namedMessage = (user) => `PM2 runs under the user ${user}; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.`;
-const namedFix = (user) => `Manage these apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them.`;
+const namedFix = (user) => `Manage these apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them. The operator helper that lets the Hub control PM2 is planned for 1.4.11.`;
 
 const SERVICE_ACCOUNT = Object.freeze({
   user: 'EasyDevOps',
@@ -487,6 +487,12 @@ async function testOperatorAndStates(agent, runner) {
     JSON.stringify(linuxCycle.payload?.pm2));
 
   // ── service:state reports pm2Installed true for a visible PM2 ────────────
+  // A running daemon is a live pid in the (per-suite, runner-provided)
+  // PM2_HOME: this test process's own pid, never the machine's real PM2.
+  const pm2Home = process.env.PM2_HOME;
+  if (!pm2Home || /[\/].pm2$/.test(pm2Home)) throw new Error('refusing to write a pid outside the per-suite PM2_HOME');
+  fs.mkdirSync(pm2Home, { recursive: true });
+  fs.writeFileSync(path.join(pm2Home, 'pm2.pid'), String(process.pid));
   const target = createTarget();
   await agent.pushServiceState({
     target,

@@ -30,7 +30,7 @@
 import { createRequire } from 'module';
 
 import { getDataDir } from '../platform.js';
-import { dbGet } from '../db.js';
+import { dbGet, dbSet } from '../db.js';
 import { startJobs } from '../jobs/index.js';
 import { startIpcServer } from './ipc.js';
 import { inspect } from './lock.js';
@@ -41,6 +41,89 @@ import { writeDaemonState, removeDaemonState } from './stateFile.js';
 import { assessStartup, runVersionDriftCheck, DRIFT_CHECK_MS } from '../service/versionDrift.js';
 import { loadConfig } from '../config.js';
 import { ensureCode as ensureSetupCode, describe as describeSetupCode } from '../setupCode.js';
+import { bootRestore } from '../runner.js';
+
+/** Upper bound on the boot-restore step so it can never hold the daemon back. */
+const BOOT_RESTORE_TIMEOUT_MS = 60_000;
+
+/**
+ * Runs bootRestore() once, time-boxed, and reduces its answer to one line.
+ * A failure or timeout is reported as `skipped` so start-up always continues.
+ */
+async function runBootRestore(deps = {}) {
+  const fn = deps.bootRestore ?? bootRestore;
+  const inner = deps.bootRestoreDeps ?? {};
+  const timeoutMs = Number.isFinite(deps.bootRestoreTimeoutMs) && deps.bootRestoreTimeoutMs > 0
+    ? deps.bootRestoreTimeoutMs
+    : BOOT_RESTORE_TIMEOUT_MS;
+
+  let timer = null;
+  try {
+    const timedOut = new Promise((resolve) => {
+      timer = setTimeout(
+        () => resolve({ action: 'skipped', reason: `timed out after ${Math.round(timeoutMs / 1000)}s` }),
+        timeoutMs,
+      );
+      timer.unref?.();
+    });
+    const result = await Promise.race([
+      Promise.resolve().then(() => fn({ deps: inner })),
+      timedOut,
+    ]);
+    const action = result?.action === 'resurrected' ? 'resurrected' : 'skipped';
+    const reason = typeof result?.reason === 'string' && result.reason.trim()
+      ? result.reason.trim()
+      : 'no reason';
+    return { action, reason };
+  } catch (error) {
+    return { action: 'skipped', reason: error?.message ?? String(error) };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** First line of a message, ASCII only (the daemon path forbids non-ASCII output). */
+function firstAsciiLine(value) {
+  return String(value).split(/\r?\n/)[0].replace(/[^\x20-\x7e]/g, '?');
+}
+
+/** The db key recording which package version last regenerated the configs. */
+export const CONFIG_UPGRADE_KEY = 'nginx-config-upgrade';
+
+/**
+ * Regenerates managed domain configs once per package version. Returns one
+ * ASCII line for the log (the daemon path forbids non-ASCII output).
+ */
+export async function runConfigUpgrade(deps = {}) {
+  if (process.env.EZ_TEST === '1' && typeof deps.regenerateManagedConfs !== 'function') {
+    return 'skipped - test mode';
+  }
+  let previous = null;
+  try { previous = dbGet(CONFIG_UPGRADE_KEY)?.version ?? null; } catch { previous = null; }
+  if (previous === version) return `skipped - already done for ${version}`;
+  let timer = null;
+  try {
+    const regenerate = deps.regenerateManagedConfs
+      ?? (await import('../nginx-apply.js')).regenerateManagedConfs;
+    const timedOut = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, error: 'timed out after 120s' }), 120_000);
+      timer.unref?.();
+    });
+    const result = await Promise.race([regenerate({ reason: `upgrade-${version}` }), timedOut]);
+    const skipped = result?.skippedHandEdited?.length ?? 0;
+    if (!result?.ok) {
+      // Not recorded, so the next daemon start tries again.
+      const reason = firstAsciiLine(result?.error ?? 'unknown error');
+      return `failed - ${reason}; previous files restored: ${result?.restored === true ? 'yes' : 'n/a'}`;
+    }
+    try { dbSet(CONFIG_UPGRADE_KEY, { version, at: new Date().toISOString() }); } catch { /* retried next start */ }
+    return `done - regenerated ${result.regenerated?.length ?? 0}, hand-edited left alone ${skipped}`;
+  } catch (error) {
+    return `failed - ${firstAsciiLine(error?.message ?? error)}`;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 const require = createRequire(import.meta.url);
 const { version } = require('../../../package.json');
@@ -152,6 +235,19 @@ export async function startDaemon({
   // stands down immediately; this waits until it actually has, so the Hub
   // never sees two agents for one server. Bounded — see core/jobs/owner.js.
   await jobs.ready();
+
+  // Boot restore runs after job ownership is won and the hand-over wait is
+  // over, before the daemon reports ready. Bounded, and it never throws: a
+  // PM2 that is slow or broken must not keep monitoring from starting.
+  const restored = await runBootRestore(deps);
+  log(`[pm2] boot restore: ${restored.action} - ${restored.reason}`);
+
+  // 1.4.10 G.4: once per package version, bring managed domain configs up to
+  // date (the ACME challenge location on port 443). Hand-edited files are
+  // skipped; a failed nginx -t restores every file byte for byte and reloads
+  // nothing. Bounded and never fatal, like the boot restore.
+  const upgraded = await runConfigUpgrade(deps);
+  log(`[nginx] config upgrade: ${upgraded}`);
 
   let ipc = null;
   try {

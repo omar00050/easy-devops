@@ -181,9 +181,10 @@ async function main() {
     const serverLevelReturn = port80.some((b) => hasServerLevelReturn(b));
     check(`${label}: no server-level return shadows the challenge`, !serverLevelReturn);
 
-    // The 443 block must NOT carry it (nothing proxies there).
+    // 1.4.10: every 443 block carries it too, so the challenge also works
+    // through the HTTPS redirect.
     const tls = blocks.filter((b) => /listen\s+443/.test(b));
-    check(`${label}: 443 block has no challenge location`, tls.every((b) => !gen.hasChallengeLocation(b)));
+    check(`${label}: every 443 block has the challenge location`, tls.every((b) => gen.hasChallengeLocation(b)));
   }
 
   setGroup('(a2) helpers');

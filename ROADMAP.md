@@ -1,18 +1,24 @@
 # Easy DevOps — Roadmap
 
-**Start here next session.** 1.4.5 is prepared, not published. Run the manual tests in `docs-rev/fix-report-1.4.5.md` on real Windows Server and Linux installations, review the remaining platform verification debt, then create the GitHub release and publish with the manual `npm-publish.yml` workflow. Windows Server mode must run `ezz service repair` after the update. Root CI remains standing debt. After the release, start phase 1.5.0 with this prompt:
+**Start here next session.** 1.4.8 is published and verified on three real servers (one Linux root install, two
+Windows Server 2025 in Server mode). 1.4.3–1.4.7 are deprecated on npm. Two pieces of work are running:
 
-> Start phase 1.5.0 "Hub control and safety". First verify the 1.4.x patch item on a Linux server — `stopDashboard` may refuse the real dashboard pid — then write the PIN design (server-only set/change/unlock, hashed on the server, verified by the agent, bound to the exact command and payload).
+- **1.4.9** (package): true service state and PM2 visibility on Windows Server, session-file EPERM, rename audit,
+  dashboard shutdown, PM2 offer in the installers and on the first deploy. Report:
+  `docs-rev/fix-report-1.4.9-hub-service-pm2.md`.
+- **Hub Teams** (hub_backend + hub_frontend): Phase 6 below. Report: `docs-rev/teams-report.md`.
 
-Where the workspace stands and what comes next, in the order it should be done. Updated 2026-11-24 from the code, not from earlier plans. `docs_refactor/` is the audit of 2026-11-07 and is **out of date** — most of its security findings have since been fixed; use this file instead.
+Then follow "Release plan" below, in order.
+
+Where the workspace stands and what comes next, in the order it should be done. Updated 2026-11-26. `docs_refactor/` is the audit of 2026-11-07 and is **out of date** — most of its security findings have since been fixed; use this file instead.
 
 The workspace holds four projects. `hub_backend/`, `hub_frontend/` and `docs/` each have their own git repository and are kept here for development only.
 
 | Project | What it is | State |
 |---|---|---|
-| root (`src/`) | The `easy-devops` npm package: CLI, local dashboard, daemon, Hub agent | `1.4.5` prepared in `package.json` and `CHANGELOG.md`; not yet published |
-| `hub_backend/` | Hub API + agent socket (Express, Prisma, SQLite for now) | `0.2.2`; working, one account per user, no Teams yet |
-| `hub_frontend/` | Hub web UI (Next.js) | `0.1.3`; working, one account per user; dashboard parity done, no Teams yet |
+| root (`src/`) | The `easy-devops` npm package: CLI, local dashboard, daemon, Hub agent | `1.4.8` published and verified on real servers; `1.4.9` in progress |
+| `hub_backend/` | Hub API + agent socket (Express, Prisma, SQLite for now) | `0.2.2`; working, one account per user; Teams in progress |
+| `hub_frontend/` | Hub web UI (Next.js) | `0.1.3`; working, one account per user; dashboard parity done; Teams in progress |
 | `docs/` | Documentation and landing site (Next.js) | `1.1.0`; CI builds it; no ESLint config yet |
 
 ---
@@ -53,15 +59,47 @@ implemented and covered by tests.
 - [x] **EZ-19** — Send an explicit safe domain projection to the Hub.
 - [x] **EZ-20** — Require `deploy.logs` before sending deployment diagnostics.
 
-### 1.5.0 — the next phase
+### 1.4.6 – 1.4.8 — upgrade safety · DONE
 
-The phase below ("1.5.0: Hub control and safety"). No feature work lands in 1.4.x.
+- 1.4.6 and 1.4.7 broke real servers: empty DACLs on the Windows runtime/bin files (administrator locked out),
+  silent update exit, a stale "stopped by you", a malformed systemd unit, the old updater never running the new
+  version's setup, and in 1.4.7 a read-back that parsed only the last 64 KB of a 10,700-file icacls listing.
+- 1.4.7 added `ezz service recover`, the updater hand-off, heartbeat-verified rollback, version-drift warnings,
+  retry on Windows state-file renames and the upgrade fixtures. (`docs-rev/fix-report-1.4.7.md`.)
+- 1.4.8 fixed the read-back (streamed, one /T pass, ~5 s), install resume, leftover ProgramData data (adopt or set
+  aside), no Personal launcher on Server editions, truthful status, `--import` instead of `--experimental-loader`,
+  `shell.js` output modes (`tail`/`full`/`stream`), root without sudo on Linux, a silent ACME timeout exit, the SSL
+  and daemon lock races, and a test runner that counted cut-off suites as passed.
+  (`docs-rev/fix-report-1.4.8.md`.)
+- 1.4.3–1.4.7 are deprecated on npm: "Update to 1.4.8, then run: ezz service recover".
+
+## Release plan (in this order)
+
+| Release | Content | Where |
+|---|---|---|
+| **1.4.9** (running) | Windows Server: the agent reports the true service state from inside the service; the agent, dashboard, CLI and Hub deploys use the operator's standard PM2 (no Easy DevOps PM2, no migration); session-file EPERM retry and an audit of every rename/atomic write; dashboard shutdown timeout; PM2 offer in `install.sh`/`install.ps1` and on the first deploy | Package (Hub display changes follow after Teams) |
+| **Hub Teams** (running) | Phase 6 below | Hub |
+| **1.4.10** | (1) Reject unknown domains with an nginx catch-all `default_server` (80: `return 444`; 443: `ssl_reject_handshake on`, or a self-signed fallback on nginx < 1.19.4), as an option in the dashboard, the Hub (nginx permission) and the CLI: on by default for new installs, off with a recommendation for existing servers, with a list of unknown hosts seen recently; never two `default_server`, the distro default site backed up and disabled (not deleted), `nginx -t` before reload and restore on failure, Linux and Windows. (2) Verify and harden the raw nginx config editor: `nginx -t` with restore on failure, a backup per edit with one-click restore, a diff before saving, moved under "Advanced", and a warning before the domain form overwrites a hand-edited file. (3) Certificate renewal hardening (challenge on 443, "this nginx does not route the challenge" fix, served-certificate check, alerts, never stopping nginx), certificate deletion when in use, operator access to the nginx/SSL folders on Windows Server, CLI coverage, agent action log and app-scoped process control. The nvm and nvm-windows digests stay `TODO(owner)` (owner decision 2026-12-15, moved to 1.4.11). The Windows Server operator helper moved to 1.4.11 (`docs-rev/operator-contract.md`). | Package + Hub UI |
+| **1.4.11** | (0) The Windows Server operator helper (`ezz operator`, PowerShell-hosted pipe; `docs-rev/operator-contract.md`) and the reviewed nvm/nvm-windows digests. (1) Versioned runtime: `runtime/<version>/`, the service definition switched to the new folder, instant rollback to the previous one, never copying over a running runtime. (2) Root CI restored with a Linux job and a Windows job (`node e2e/run.mjs --windows-only`); publishing only after both pass. (3) Optional `node_modules` sharing between releases to save disk: reuse only when the lockfile, `package.json`, Node version, OS/arch and package manager version all match exactly; any difference forces a full install; generated folders (`.prisma`, `.cache`) are copied, not linked; no sharing when a build step writes into `node_modules`; hardlinks on the same volume, falling back to a normal install; the deploy log says which happened. Off by default. | Package + CI |
+| **Security audit** | `security-audit-full.md` (package + hub_backend + hub_frontend, cross-boundary), after Teams so it covers it; then fix what it finds | All |
+| **1.5.0** | "Hub control and safety" (phase below) | Package + Hub |
+| **1.6.0** | Security release: supply-chain checks (section below) + server security (firewall, SSH protection, run apps as a normal user; section "Server security") | Package + Hub |
+| **1.7.0** | Databases: PostgreSQL and MySQL (section "Databases") | Package + Hub |
+| **2.0** | Code reorganisation (section "2.0") | Package |
+| **Last** | Object storage (S3) and optional Docker | Package + Hub |
+
+The later phases (DNS and notifications, runtimes, Junior mode, before the Hub is public) are placed between these
+as they become ready; their order below still holds.
 
 ### Release process (decision)
 
 - `npm-publish.yml` is manual (`workflow_dispatch`). It runs the dashboard UI checks (typecheck, lint, build), builds the UI, checks the package contents (`dist/ui/index.html` present, no UI sources), and publishes with `--ignore-scripts`.
-- The e2e suites are run locally (`npm test`) before publishing, until the Linux CI is fixed.
-- Anything touching the service, installers or data migration is tested on a real Windows Server and a real Linux machine before publishing.
+- The e2e suites are run locally (`npm test`) before publishing, until the root CI is restored (1.4.11). The report
+  must give pass **and skip** counts per suite; Windows-only groups must have run on Windows.
+- **Any release that touches the service, installers, permissions, the updater or data migration is tested from
+  an `npm pack` candidate (`.tgz`, sha256 checked) on a real Linux server and a real Windows Server before it is
+  published** (`docs-rev/release-checklist.md`, "Testing a candidate before publishing"). Learned from 1.4.6/1.4.7.
+- A security fix that breaks install, update, repair or locks out SYSTEM/Administrators is a failed fix.
 
 ## Phase 1 — Housekeeping · DONE
 
@@ -235,33 +273,83 @@ Agreed design (2026-11-20):
 - Allowlist per app: ignore a finding with a reason and an expiry date.
 - Same view in the dashboard, the Hub and the deploy log.
 
-## Later phases (in this order)
+### Server security (part of 1.6.0)
 
-### Server security
+Simple first: buttons that fix real problems; the raw rule editor stays under "Advanced".
 
 - Run deployed apps as a normal user instead of root.
-- Firewall helper: show open ports and the process behind each, close what is not needed, a Cloudflare-only option, and never lock out SSH. Every change applies with an auto-revert timer unless confirmed. Account for Docker publishing ports past `ufw`.
+- "Lock down my server": keep SSH, 80 and 443 open (Easy DevOps knows the ports), close the rest.
+- Exposed-port check: "app `api` listens on 3000 on every interface although nginx proxies it; close it?"
+- SSH protection: show failed login attempts (count, top IPs; one real server had 330 MB of `btmp`), block an IP
+  after repeated failures, warn while password login is enabled.
+- Cloudflare-only option for 80/443 (uses `core/cloudflare-ips.js`).
+- Never lock out SSH: the current SSH port and the operator's IP stay allowed; every change applies with an
+  auto-revert timer (60 s) unless confirmed. Account for Docker publishing ports past `ufw`.
+- Linux (`ufw`/nftables) and Windows (Windows Firewall); its own permission in the Hub.
+
+### Databases (1.7.0)
+
+- PostgreSQL and MySQL. Not installed: offer to install them. Installed: manage them.
+- On Linux, prefer local socket/peer authentication (`sudo -u postgres`, MySQL `auth_socket`) so no superuser
+  password is stored; ask for a password only when that is not available, and store it encrypted like other
+  secrets.
+- Per app: "create a database for this app" creates a database and its own user and writes `DATABASE_URL` into
+  the app's environment.
+- Size per database, backups (to object storage once it exists). Not a full phpMyAdmin.
+- This replaces the "PostgreSQL management" item under "Runtimes and data".
+
+### 2.0 — code reorganisation (after the features above and the security audit)
+
+Incremental, one area per release with its tests, never a single rewrite.
+
+1. Group `src/core`'s flat files by feature (`nginx/`, `ssl/`, `hub/`, `domains/`), each with one public entry.
+2. A `ServiceManager` interface with `WindowsService`, `Systemd` and `PersonalMode` implementations (today
+   `service/index.js` alone has ~38 platform branches; the 1.4.x service bugs came from there).
+3. One platform adapter; `shell` and `fs` injected so tests can replace them.
+4. Remove the classic EJS dashboard (`src/dashboard/views`, `public/js/app.js`); the React UI stays. This is the
+   breaking change that makes it 2.0.
+5. TypeScript gradually, starting with `checkJs`.
+Classes for things with state and a lifecycle (daemon, Hub agent, locks, service managers); plain functions for
+utilities.
+
+### Object storage and optional Docker (last)
+
+- Easy DevOps manages **any S3-compatible storage** (an existing server, AWS S3, Cloudflare R2): buckets, keys,
+  size, and "a bucket for this app" with the keys written into the app's environment. Our own UI, so no external
+  console is needed.
+- Suggested install when none exists: decide after testing SeaweedFS and RustFS on real Windows and Linux
+  servers. MinIO Community Edition is not suggested (no binaries since 2025-10, archived in 2026; releases before
+  2025-04-03 have CVE-2025-31489).
+- Distribution across several servers comes after single-server support.
+- Docker stays optional, only for those who need it, with a requirements check first (ports 80/443 shared with
+  nginx).
+
+## Later phases (in this order)
 
 ### DNS and notifications
 
 - Cloudflare integration with an API token: create DNS records, handle the HTTPS exception during issuance, and renew wildcards unattended through DNS-01. This merges the old "DNS-provider APIs (Cloudflare first)" item from Phase 3.
 - Hub notifications: server down/up, deploy failed, certificate expiring, disk almost full.
 
-### Phase 6 — Hub Teams (after the per-server action log)
+### Phase 6 — Hub Teams (after the per-server action log) · IN PROGRESS (2026-11-26)
 
 Hub only. The server-side package never learns about teams; its own permission tree stays the real gate and the Hub can only narrow it.
 
 Agreed:
 
 - Anyone can create an account. An account **owns its servers** and adds the people it wants.
-- Roles: **Owner**, **Admin**, **Member**, **Viewer**.
-- Members are added by email and must already have a Hub account. No invitation emails.
+- Roles and overrides (`docs-rev/teams-roles-contract.md`) replace the fixed role table: the Owner, plus Discord-style
+  roles — **@everyone** (implicit for every member), the built-in **Admin**, **Member** and **Viewer**, and any number
+  of custom roles (name, colour, position, keys). A member holds any number of roles and their keys add up; per-server
+  and per-app overrides allow or deny keys for a role or one member on top. `roles.manage` / `members.manage` may be
+  granted, and then the holder works only below their own highest role.
+- Members are invited by email or username and must already have a Hub account: invitations by email to existing accounts, accepted in the Hub, 24 h expiry.
 - **The Owner sets what each person may do, permission by permission** — the same list the server shows (nginx, domains, SSL, deployments…), narrowed per person.
 - **Per-app access:** a person can be added to specific apps, with specific actions on each — and whether they may **create** an app at all (connect a repository and deploy it).
 - **Admin** may add and change secrets (environment variables, tokens). **Member** may not delete anything; a Member is limited to the light operations the Owner allows, such as start, stop and deploy.
 - The model to follow is Coolify's: a team owns resources, members hold a role, and access can be narrowed per resource.
 
-**Agreed** (2026-11-15):
+**Agreed** (2026-11-15) — this table is now the built-in role defaults, not a ladder:
 
 | | Viewer | Member | Admin | Owner |
 |---|---|---|---|---|
@@ -273,6 +361,11 @@ Agreed:
 | Delete an app, a domain, a certificate | — | — | ✓ | ✓ |
 | Add and remove people, set their permissions | — | — | — | ✓ |
 | Remove a server, rotate its secret | — | — | — | ✓ |
+
+The built-in role keys behind it: **@everyone** `server.view`, `app.view`; **Viewer** none; **Member**
+`deploy.run`, `deploy.rollback`, `deploy.logs`, `process.start`, `process.stop`, `process.restart`; **Admin**
+`administrator` (every key except the Owner-only actions). The rest — deleting the team, transferring ownership,
+removing a server, rotating its secret, a CLI pairing link — is the Owner's alone and never a key.
 
 Why it was not built together with the deployment work: a restricted Member must not *receive* what
 they may not see. Today the Hub relays a server's live events — nginx configs, logs, the full app list —
@@ -298,8 +391,9 @@ Prerequisites this phase forces, in order:
 ### Runtimes and data
 
 - Python runtime.
-- Docker runtime, with the same steps and UX as the runtime cards.
-- PostgreSQL management.
+- Docker runtime, with the same steps and UX as the runtime cards (optional; see "Object storage and optional
+  Docker").
+- ~~PostgreSQL management~~ — moved to "Databases (1.7.0)".
 - Self-update by the service (download, verify, swap, restart, roll back), which also enables updating from the Hub; needs its own design for who may trigger it.
 
 ### Junior mode
@@ -327,14 +421,17 @@ Only what is still open:
 - **The Hub keeps its own fonts (Inter and JetBrains Mono) on purpose**, so it is recognisable as the Hub rather than a server's dashboard. Tokens, spacing, components and patterns stay shared. (`docs-ui/decisions.md`, 2026-11-19; `docs-rev/fix-report-5.md`.)
 - **`docs-ui/` at the workspace root is gitignored local knowledge for agents**, and every UI change updates it in the same change. (`docs-ui/README.md`; `.gitignore`; CLAUDE.md rule 30; root and `hub_frontend` `AGENTS.md`.)
 - **Orchestration:** Claude Code orchestrates; OpenCode (DeepSeek V4.1 Flash) implements in parallel; Qoder session `ad305533-e113-4e82-b4ba-d36431a31445` for UI review; HIGH-risk security cores are written by the orchestrator.
-- **Release process:** see "Versioning policy — Release process (decision)". Manual `npm-publish.yml`; e2e locally until Linux CI is fixed.
+- **Release process:** see "Versioning policy — Release process (decision)". Manual `npm-publish.yml`; e2e locally until the root CI is restored; `.tgz` candidate tested on real servers for service-related releases.
+- **PM2 (2026-11-26):** only the standard PM2 the user installs (`npm i -g pm2`, the user's default `PM2_HOME`). No Easy DevOps-owned PM2, no PM2 under ProgramData, no migration of existing apps.
+- **Object storage (2026-11-26):** any S3-compatible backend; MinIO CE is not suggested; the default suggestion is chosen after real tests.
 
 ## Standing debt (root package and CI)
 
 - `process.platform` outside `core/platform.js`: 11 occurrences in 8 files — `core/cert-suggest.js`, `cli/managers/node-manager.js`, `dashboard/socketManager.js` (2), `cli/menus/dashboard.js`, `dashboard/controllers/domainsController.js`, `core/deploy/engine.js` (3), `core/purge.js`, `core/shell.js` (1). That is 10 occurrences in 7 files if `core/shell.js` is excluded too (CLAUDE.md rule 3).
 - `child_process` imported outside `core/shell.js`: 4 files — `dashboard/socketManager.js`, `dashboard/controllers/updateController.js`, `core/dashboardProcess.js`, `core/deploy/launcher.js` (CLAUDE.md rule 2).
 - Real-machine checks still due: Windows Server mode, systemd, runtime update, purge, `curl | bash`, real PM2 deploys, and a Let's Encrypt staging run.
-- **Make the e2e suites pass on a Linux CI runner and restore `ci.yml`.** `.github/workflows/ci.yml` is removed from git for now. Its first ubuntu run failed 6 suites that pass locally:
+- Open from 1.4.8 (needs real machines): real icacls output order on a non-English Windows, `register()` on Node 18.19 / 20.6, `systemd-analyze verify` on a real host, PM2 apps returning after a reboot of a Windows Server nobody signs in to.
+- **Make the e2e suites pass on a Linux CI runner and restore `ci.yml`** (planned in 1.4.11, with a Windows job). `.github/workflows/ci.yml` is removed from git for now. Its first ubuntu run failed 6 suites that pass locally:
   - `pairing-smoke` and `domain-sync` — `hub_backend` is a separate private repo, not in the checkout.
   - `hub-agent` — the runner has nginx, so a config save the test expects to fail succeeds.
   - `native-service` — Windows-only legacy cleanup checks run on Linux, and a symlink is created before its parent folder exists.

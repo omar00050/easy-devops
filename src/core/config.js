@@ -92,6 +92,15 @@ const DEFAULTS = {
     deployHook: { enabled: false, port: 6445, bind: BIND_LOOPBACK, domain: null },
     // Folder NEW deployed apps are created in. null = <data dir>/ez_deploys.
     deployDir: null,
+    // Reject requests for unknown domains with a catch-all default server.
+    // New installs turn this on; an existing database is migrated once to off
+    // with a notice, recorded by rejectUnknownMigrated (see loadConfig).
+    rejectUnknownDomains: false,
+    rejectUnknownNotice: false,
+    rejectUnknownMigrated: false,
+    // Linux and Windows Personal: run `pm2 resurrect` on the first daemon
+    // start after a server reboot (never on a later restart). Default on.
+    pm2RestoreAfterReboot: true,
     os: 'linux',
   },
   win32: {
@@ -118,6 +127,12 @@ const DEFAULTS = {
     deployHook: { enabled: false, port: 6445, bind: BIND_LOOPBACK, domain: null },
     // Folder NEW deployed apps are created in. null = <data dir>/ez_deploys.
     deployDir: null,
+    rejectUnknownDomains: false,
+    rejectUnknownNotice: false,
+    rejectUnknownMigrated: false,
+    // Linux and Windows Personal: run `pm2 resurrect` on the first daemon
+    // start after a server reboot (never on a later restart). Default on.
+    pm2RestoreAfterReboot: true,
     os: 'win32',
   },
 };
@@ -185,6 +200,17 @@ export function loadConfig() {
       migrated = true;
     }
 
+    // Reject unknown domains is on by default for a NEW install only. An
+    // existing server gets it off once, with a notice, and the marker makes
+    // that migration happen exactly once: a deliberate value set afterwards
+    // is never overridden. Defaults are false so merging never turns it on.
+    if (!merged.rejectUnknownMigrated) {
+      merged.rejectUnknownDomains = false;
+      merged.rejectUnknownNotice = true;
+      merged.rejectUnknownMigrated = true;
+      migrated = true;
+    }
+
     if (migrated) saveConfig(merged);
     if (authMigration) {
       Object.defineProperty(merged, 'dashboardAuthMigration', {
@@ -196,8 +222,15 @@ export function loadConfig() {
     return merged;
   }
 
-  // Fresh install: the platform defaults above apply.
-  const config = { ...defaultConfig };
+  // Fresh install: the platform defaults above apply. Unknown domains are
+  // rejected by default here, and the migration marker is already set so a
+  // later load never mistakes this database for an upgraded one.
+  const config = {
+    ...defaultConfig,
+    rejectUnknownDomains: true,
+    rejectUnknownNotice: false,
+    rejectUnknownMigrated: true,
+  };
   saveConfig(config);
   return config;
 }

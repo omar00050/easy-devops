@@ -51,6 +51,7 @@ import {
   TextInput,
 } from '../ui/Field';
 import { InlineAlert, Skeleton } from '../ui/States';
+import { ElevationCallout, elevationFrom, type ElevationInfo } from '../ui/ElevationCallout';
 import { useToast } from '../ui/Toast';
 import { ChannelPicker } from '../notifications/ChannelPicker';
 import { EventToggles } from '../notifications/EventToggles';
@@ -590,6 +591,12 @@ export function DomainFormModal({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState<CertFailure | null>(null);
   const [saving, setSaving] = useState(false);
+  const [elevation, setElevation] = useState<ElevationInfo | null>(null);
+  const [handEdited, setHandEdited] = useState<{
+    message: string;
+    fix: string | null;
+    overrides?: Partial<DomainInput>;
+  } | null>(null);
 
   const [certMissing, setCertMissing] = useState<CertMissing | null>(null);
   const [certMethod, setCertMethod] = useState<'http' | 'dns'>('http');
@@ -721,22 +728,72 @@ export function DomainFormModal({
     return false;
   };
 
-  const submit = async (overrides?: Partial<DomainInput>) => {
+  const submit = async (
+    overrides?: Partial<DomainInput>,
+    options?: { overwrite?: boolean }
+  ) => {
     const payload = buildPayload(overrides);
     if (!validatePayload(payload)) return;
     const savedName = editing?.name ?? payload.name;
 
     setFieldErrors({});
     setSaveError(null);
+    setElevation(null);
+    setHandEdited(null);
     setSaving(true);
 
     let saved: Domain;
     try {
       saved = editing
-        ? await api.domains.update(editing.name, payload)
+        ? await api.domains.update(
+            editing.name,
+            payload,
+            options?.overwrite === true ? { overwrite: true } : undefined
+          )
         : await api.domains.create(payload);
     } catch (error) {
       const apiError = error instanceof ApiError ? error : null;
+
+      const refusedElevation = elevationFrom(error);
+      if (refusedElevation) {
+        setElevation(refusedElevation);
+        setSaveError(null);
+        setCertMissing(null);
+        setDnsPending(null);
+        setCertFailure(null);
+        return;
+      }
+
+      if (apiError?.status === 409 && apiError.code === 'hand_edited') {
+        // Prefer the human message the server writes over the machine code.
+        const message =
+          typeof apiError.payload.message === 'string' && apiError.payload.message
+            ? apiError.payload.message
+            : typeof apiError.payload.detail === 'string' && apiError.payload.detail
+              ? apiError.payload.detail
+              : 'The nginx config for this domain was edited by hand.';
+        const fix =
+          typeof apiError.payload.fix === 'string' && apiError.payload.fix
+            ? apiError.payload.fix
+            : null;
+        if (editing) {
+          setHandEdited({ message, fix, overrides });
+          setSaveError(null);
+        } else {
+          // A create has no overwrite option: show the server message and fix
+          // and leave the form open so another name can be chosen.
+          setSaveError({
+            message,
+            hint:
+              fix ??
+              'Choose another domain name, or remove the hand-edited nginx config file on the server, then try again.',
+          });
+          setCertMissing(null);
+          setDnsPending(null);
+          setCertFailure(null);
+        }
+        return;
+      }
 
       if (!apiError) {
         // The request went out but its reply could not be read (a truncated
@@ -801,6 +858,8 @@ export function DomainFormModal({
     setCertMissing(null);
     setDnsPending(null);
     setCertFailure(null);
+    setHandEdited(null);
+    setElevation(null);
     toast.success(
       editing ? 'Domain saved' : 'Domain created',
       editing
@@ -933,6 +992,7 @@ export function DomainFormModal({
   }, []);
 
   return (
+    <>
     <Modal
       open
       onClose={stableClose}
@@ -961,9 +1021,12 @@ export function DomainFormModal({
         </>
       }
     >
-      {(saveError || certMissing) && (
+      {(saveError || certMissing || elevation) && (
         <div className="space-y-3 border-b border-line px-5 py-4">
-          {saveError && !certMissing && (
+          {elevation && (
+            <ElevationCallout info={elevation} onDismiss={() => setElevation(null)} />
+          )}
+          {saveError && !certMissing && !elevation && (
             <InlineAlert tone="danger" title={saveError.message}>
               {saveError.hint && <div>{saveError.hint}</div>}
               {saveError.detail && (
@@ -1519,5 +1582,61 @@ export function DomainFormModal({
         )}
       </form>
     </Modal>
+
+    <Modal
+      open={handEdited !== null}
+      onClose={() => {
+        if (!saving) setHandEdited(null);
+      }}
+      title="This config was edited by hand"
+      description={
+        editing
+          ? `The nginx config for ${editing.name} was changed outside Easy DevOps.`
+          : undefined
+      }
+      size="md"
+      preventClose={saving}
+      footer={
+        <>
+          <Button
+            variant="ghost"
+            onClick={() => setHandEdited(null)}
+            disabled={saving}
+            data-autofocus
+          >
+            Keep my file
+          </Button>
+          <Button
+            variant="danger"
+            loading={saving}
+            disabled={saving}
+            onClick={() => {
+              if (!handEdited) return;
+              const overrides = handEdited.overrides;
+              setHandEdited(null);
+              void submit(overrides, { overwrite: true });
+            }}
+          >
+            Replace it (your version is kept as a backup)
+          </Button>
+        </>
+      }
+    >
+      {handEdited && (
+        <div className="space-y-3 text-sm text-muted">
+          <p className="break-words">{handEdited.message}</p>
+          {handEdited.fix && (
+            <p className="break-words rounded border border-warn/25 bg-warn-soft px-2 py-1 text-2xs text-warn">
+              {handEdited.fix}
+            </p>
+          )}
+          <p className="text-xs text-faint">
+            Keep my file leaves your manual changes untouched. Replacing writes the generated
+            config; your manual version is kept in the backup list first.
+          </p>
+        </div>
+      )}
+    </Modal>
+    </>
   );
 }

@@ -30,6 +30,7 @@ import { Badge, StatusDot } from '../components/ui/Badge';
 import { Button, IconButton } from '../components/ui/Button';
 import { Checkbox } from '../components/ui/Field';
 import { ContentTransition } from '../components/ui/ContentTransition';
+import { ElevationCallout, elevationFrom, type ElevationInfo } from '../components/ui/ElevationCallout';
 import { Modal } from '../components/ui/Modal';
 import {
   EmptyState,
@@ -93,6 +94,7 @@ export function DomainsPage() {
   const [deleteTarget, setDeleteTarget] = useState<Domain | null>(null);
   const [deleteCert, setDeleteCert] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [elevation, setElevation] = useState<ElevationInfo | null>(null);
 
   useRefreshOnVisible(resource.reload);
   useLocalChange('domains', resource.reload);
@@ -169,6 +171,7 @@ export function DomainsPage() {
     });
     if (!ok) return;
 
+    setElevation(null);
     setPending({ name: domain.name, action: 'toggle' });
     try {
       const result = await api.domains.toggle(domain.name);
@@ -186,16 +189,20 @@ export function DomainsPage() {
           : `${domain.name} is no longer served by nginx.`
       );
     } catch (error) {
-      toast.error(
-        `Could not ${enabling ? 'enable' : 'disable'} the domain`,
-        error instanceof ApiError ? error.message : undefined
-      );
+      const refused = elevationFrom(error);
+      if (refused) setElevation(refused);
+      else
+        toast.error(
+          `Could not ${enabling ? 'enable' : 'disable'} the domain`,
+          error instanceof ApiError ? error.message : undefined
+        );
     } finally {
       setPending(null);
     }
   };
 
   const reloadDomain = async (domain: Domain) => {
+    setElevation(null);
     setPending({ name: domain.name, action: 'reload' });
     try {
       const result = await api.domains.reload(domain.name);
@@ -204,10 +211,13 @@ export function DomainsPage() {
         result.message || `${domain.name} is live with its current configuration.`
       );
     } catch (error) {
-      toast.error(
-        'Could not reload nginx',
-        error instanceof ApiError ? error.message : undefined
-      );
+      const refused = elevationFrom(error);
+      if (refused) setElevation(refused);
+      else
+        toast.error(
+          'Could not reload nginx',
+          error instanceof ApiError ? error.message : undefined
+        );
     } finally {
       setPending(null);
     }
@@ -220,6 +230,7 @@ export function DomainsPage() {
 
   const confirmDelete = async () => {
     if (!deleteTarget) return;
+    setElevation(null);
     setDeleting(true);
     try {
       const result = await api.domains.remove(
@@ -236,10 +247,13 @@ export function DomainsPage() {
       setDeleteTarget(null);
       resource.reload();
     } catch (error) {
-      toast.error(
-        'Could not delete the domain',
-        error instanceof ApiError ? error.message : undefined
-      );
+      const refused = elevationFrom(error);
+      if (refused) setElevation(refused);
+      else
+        toast.error(
+          'Could not delete the domain',
+          error instanceof ApiError ? error.message : undefined
+        );
     } finally {
       setDeleting(false);
     }
@@ -332,6 +346,9 @@ export function DomainsPage() {
           </Card>
         ) : (
           <div className="space-y-3">
+            {elevation && (
+              <ElevationCallout info={elevation} onDismiss={() => setElevation(null)} />
+            )}
             {resource.error && (
               <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
                 Showing the last known list. {resource.error.message}{' '}

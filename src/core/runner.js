@@ -27,9 +27,11 @@ import {
   quoteExe,
   pm2StartupCmd,
   pm2UnstartupCmd,
+  systemdIsEnabledCmd,
   isWindows,
   isServerMode,
   currentAccount,
+  getDataDir,
 } from './platform.js';
 import { dbGet } from './db.js';
 
@@ -571,6 +573,210 @@ export async function save({ run = defaultRun, pm2Path = 'pm2', deps = {} } = {}
 }
 
 /**
+ * Restores the saved PM2 process list (`pm2 resurrect`).
+ *
+ * Used by bootRestore() at daemon start, and safe to call through the same
+ * access guard as every other runner function: a Windows Server service
+ * account still refuses before spawning anything.
+ *
+ * @param {{ run?: Function, pm2Path?: string, deps?: Object }} [deps]
+ * @returns {Promise<{ ok: boolean, output: string }>}
+ */
+export async function resurrect({ run = defaultRun, pm2Path = 'pm2', deps = {} } = {}) {
+  const access = pm2Access({ deps });
+  if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
+
+  const r = await run(`${quoteExe(pm2Path)} resurrect`, { timeout: PM2_TIMEOUT_MS });
+  return { ok: Boolean(r?.success), output: combine(r) };
+}
+
+// ─── Boot restore: only on the first daemon start after an OS boot ──────────
+//
+// A daemon restart (an update, `ezz service restart`, a crash) must never
+// revive apps the operator stopped on purpose (`pm2 kill`, `pm2 stop`). So
+// the restore runs only when this is the FIRST daemon start since the server
+// booted, recorded in a marker in the data directory:
+//
+//   <dataDir>/pm2-boot-marker.json   { bootId, bootTime, at }
+//
+// The boot is identified by the kernel's boot id where the OS has one (Linux:
+// /proc/sys/kernel/random/boot_id, exact and immune to clock changes), and
+// otherwise by the boot time (now - uptime) within BOOT_TIME_TOLERANCE_MS.
+// The marker is written on the first start of each boot WHATEVER happens next
+// (setting off, nothing to restore), so a later restart in the same boot is
+// never mistaken for the first one. Without any marker (the first start of a
+// version that has this, i.e. right after an update) it counts as "just
+// booted" only when the OS has been up for less than FRESH_BOOT_MS.
+
+export const BOOT_MARKER_FILE = 'pm2-boot-marker.json';
+export const BOOT_TIME_TOLERANCE_MS = 5 * 60 * 1000;
+export const FRESH_BOOT_MS = 15 * 60 * 1000;
+const LINUX_BOOT_ID = '/proc/sys/kernel/random/boot_id';
+
+function readBootId(fsApi) {
+  try {
+    const id = String(fsApi.readFileSync(LINUX_BOOT_ID, 'utf8')).trim();
+    return /^[0-9a-f-]{16,64}$/i.test(id) ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Decides whether this daemon start is the first one since the OS booted, and
+ * records this boot. Never throws.
+ *
+ * @param {{ now?: number, uptimeMs?: number, bootId?: string|null,
+ *   markerFile?: string, fsApi?: typeof fs }} [opts]
+ * @returns {{ firstStart: boolean, reason: string }}
+ */
+export function bootStartGate({
+  now = Date.now(),
+  uptimeMs = os.uptime() * 1000,
+  bootId,
+  markerFile,
+  fsApi = fs,
+} = {}) {
+  const id = bootId === undefined ? readBootId(fsApi) : bootId;
+  const bootTime = now - uptimeMs;
+  let file;
+  try {
+    file = markerFile ?? path.join(getDataDir(), BOOT_MARKER_FILE);
+  } catch {
+    return { firstStart: false, reason: 'the boot marker location is unavailable' };
+  }
+
+  let previous = null;
+  try { previous = JSON.parse(fsApi.readFileSync(file, 'utf8')); } catch { previous = null; }
+  if (!previous || typeof previous !== 'object') previous = null;
+
+  const sameBoot = previous !== null && (
+    (id && previous.bootId)
+      ? previous.bootId === id
+      : (Number.isFinite(previous.bootTime) && Math.abs(previous.bootTime - bootTime) <= BOOT_TIME_TOLERANCE_MS)
+  );
+  if (sameBoot) return { firstStart: false, reason: 'not the first daemon start since the server booted' };
+
+  // Record this boot before anything else happens. If it cannot be recorded,
+  // every later restart would look like a first start, so do not restore.
+  try {
+    fsApi.writeFileSync(file, JSON.stringify({ bootId: id ?? null, bootTime, at: now }));
+  } catch (error) {
+    const code = error?.code ?? error?.message ?? 'error';
+    return { firstStart: false, reason: 'could not record this boot (' + code + ')' };
+  }
+
+  if (previous === null && uptimeMs > FRESH_BOOT_MS) {
+    return { firstStart: false, reason: 'first start of this version, not just after a reboot' };
+  }
+  return { firstStart: true, reason: 'first daemon start since the server booted' };
+}
+
+/** "Restore PM2 apps after a server reboot" (config `pm2RestoreAfterReboot`, default on). */
+export function bootRestoreEnabled(readConfig = () => dbGet('config')) {
+  try { return readConfig()?.pm2RestoreAfterReboot !== false; } catch { return true; }
+}
+
+/**
+ * Restores PM2 apps once at daemon start, on Linux and Windows Personal only.
+ *
+ * The order is deliberate and matches the operator contract:
+ *   1. Windows Server service account: refused by pm2Access(), NO subprocess;
+ *   1b. not the first daemon start since the OS booted (bootStartGate), or the
+ *       setting "Restore PM2 apps after a server reboot" is off: skipped;
+ *   2. under EZ_TEST without an injected runner: skipped (never touch a real PM2);
+ *   3. PM2 not installed: skipped;
+ *   4. PM2's daemon already running: skipped (the pid file only — never start one);
+ *   5. no or empty `<PM2_HOME>/dump.pm2`: skipped;
+ *   6. Linux with `systemctl is-enabled pm2-<user>` = enabled: skipped, because
+ *      PM2's own systemd unit already restores at boot;
+ *   7. otherwise run `pm2 resurrect` once and report what happened.
+ *
+ * Never throws.
+ *
+ * @param {{ deps?: Object }} [opts] Injectable `run`, `pm2Path`, `pm2HomeDir`,
+ *   `isRunning`, `user`, plus the pm2Access deps (`isWindows`, `serverMode`,
+ *   `account`, `operator`).
+ * @returns {Promise<{ action: 'resurrected'|'skipped', reason: string }>}
+ */
+export async function bootRestore({ deps = {} } = {}) {
+  const skipped = (reason) => ({ action: 'skipped', reason });
+  try {
+    const access = pm2Access({ deps });
+    if (!access.ok) return skipped('service_account');
+
+    // Only the first daemon start after an OS boot (the gate records the boot
+    // even when the setting is off), never a later restart.
+    const gate = (deps.bootStartGate ?? bootStartGate)(deps.bootGate ?? {});
+    if (!gate.firstStart) return skipped(gate.reason);
+    const enabled = deps.bootRestoreEnabled !== undefined
+      ? valueOrCall(deps.bootRestoreEnabled, true)
+      : bootRestoreEnabled();
+    if (!enabled) return skipped('turned off in Settings (Restore PM2 apps after a server reboot)');
+
+    // Under EZ_TEST a suite must inject `run`; otherwise this would probe and
+    // possibly start the real PM2 on the machine running the tests.
+    if (process.env.EZ_TEST === '1' && typeof deps.run !== 'function') {
+      return skipped('test mode');
+    }
+
+    const run = deps.run ?? defaultRun;
+    const pm2Path = deps.pm2Path ?? 'pm2';
+    const windows = valueOrCall(deps.isWindows, isWindows);
+
+    const detected = await detect({ run, pm2Path, probeVersion: false, deps });
+    if (!detected.installed) return skipped('pm2 not installed');
+
+    const isRunning = deps.isRunning ?? isDaemonRunning;
+    let running = false;
+    try {
+      running = Boolean(isRunning({ deps }));
+    } catch {
+      running = false;
+    }
+    if (running) return skipped('already running');
+
+    const home = deps.pm2HomeDir !== undefined
+      ? valueOrCall(deps.pm2HomeDir, null)
+      : pm2HomeDir();
+    let dump = '';
+    if (home) {
+      try {
+        dump = fs.readFileSync(path.join(String(home), 'dump.pm2'), 'utf8');
+      } catch {
+        dump = '';
+      }
+    }
+    if (!dump.trim()) return skipped('no dump');
+
+    if (!windows) {
+      const account = valueOrCall(deps.account, currentAccount());
+      const user = valueOrCall(deps.user, account?.user) || currentUser();
+      let enabled = false;
+      try {
+        const result = await run(systemdIsEnabledCmd(user), { timeout: 10_000 });
+        enabled = Boolean(result?.success) && String(result?.stdout ?? '').trim() === 'enabled';
+      } catch {
+        enabled = false;
+      }
+      if (enabled) return skipped('pm2-startup handles boot');
+    }
+
+    const result = await resurrect({ run, pm2Path: detected.path ?? pm2Path, deps });
+    if (result.ok) return { action: 'resurrected', reason: 'pm2 resurrect succeeded' };
+
+    const detail = String(result.output || 'pm2 resurrect failed')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .pop() ?? 'pm2 resurrect failed';
+    return skipped(`resurrect failed: ${detail}`);
+  } catch (error) {
+    return skipped(`error: ${error?.message ?? String(error)}`);
+  }
+}
+
+/**
  * Asks PM2 for its init-system startup hook.
  *
  * Linux and macOS only. PM2 has no Windows support here and exits non-zero,
@@ -584,13 +790,22 @@ export async function save({ run = defaultRun, pm2Path = 'pm2', deps = {} } = {}
  * @param {{ run?: Function, pm2Path?: string, deps?: Object }} [deps]
  * @returns {Promise<{ ok: boolean, sudoCommand: string|null, output: string }>}
  */
-export async function startup({ run = defaultRun, pm2Path = 'pm2', deps = {} } = {}) {
+export async function startup({ run = defaultRun, pm2Path = 'pm2', deps = {}, args = [] } = {}) {
   const access = pm2Access({ deps });
   if (!access.ok) {
     return unavailableResult(access, { ok: false, sudoCommand: null, output: access.message });
   }
 
-  const r = await run(pm2StartupCmd(pm2Path), { timeout: PM2_TIMEOUT_MS });
+  // Extra arguments are appended for the root Linux install, where
+  // `pm2 startup systemd -u root --hp /root` names the target explicitly.
+  // With no args the command is unchanged.
+  const extra = Array.isArray(args) && args.length > 0
+    ? ` ${args.map((arg) => {
+      const text = String(arg);
+      return /^[A-Za-z0-9_./:@=-]+$/.test(text) ? text : JSON.stringify(text);
+    }).join(' ')}`
+    : '';
+  const r = await run(`${pm2StartupCmd(pm2Path)}${extra}`, { timeout: PM2_TIMEOUT_MS });
   const output = combine(r);
   return { ok: r.success, sudoCommand: parseSudoCommand(output), output };
 }

@@ -1973,3 +1973,285 @@ export async function prepareProtectedDir({
     next: failure?.next ?? next,
   };
 }
+
+// ─── The nginx and SSL folders (1.4.10, G.1) ────────────────────────────────
+//
+// Incident: an administrator opened a normal (non-elevated) terminal on a
+// Windows Server and ran `ezz --dash`. The dashboard could not read or write
+// the nginx and SSL folders, while the same actions worked from the Hub,
+// because the service account had a grant and the person did not.
+//
+// The recorded operator gets Modify, inherited, on each folder: ONE directory-
+// level grant. Never `/T`, never `/reset`, never `/inheritance:r`, never a
+// `/remove`. Inheritance carries it to the children. Private-key folders are
+// protected (no inheritance) and get the operator from key-permissions.ps1
+// instead, through repairPrivateKeys().
+//
+// Safety, in order:
+//   1. The folder's OWN ACL is saved (`icacls <dir> /save`, no `/T`).
+//   2. The ACL is read back by SID (language-independent) before and after.
+//   3. After the grant the operator must hold an inheritable Modify/Full
+//      ACE, and SYSTEM and Administrators must still hold every Full
+//      Control they held before. Otherwise the saved ACL is restored.
+// A failure never fails the install, repair or update that called it.
+
+/** What to run when the grant could not be made. */
+export const OPERATOR_CONFIG_DIRS_FIX = 'Run ezz service repair from an Administrator PowerShell.';
+
+const SID_SYSTEM_PLAIN = 'S-1-5-18';
+const SID_ADMINISTRATORS_PLAIN = 'S-1-5-32-544';
+
+/** PowerShell rights names that include write access to the folder's files. */
+const MODIFY_OR_FULL = /\b(?:FullControl|Modify)\b/;
+
+/**
+ * The read-back script: one line per ACE, by SID, tab-separated.
+ * `path` was validated by safePath(); single quotes are doubled for PowerShell.
+ */
+export function buildConfigDirAclReadScript(dir) {
+  const literal = safePath(dir).replace(/'/g, "''");
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$acl = Get-Acl -LiteralPath '${literal}'`,
+    "'PROTECTED' + [char]9 + $acl.AreAccessRulesProtected",
+    'foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {',
+    "  'ACE' + [char]9 + $r.IdentityReference.Value + [char]9 + $r.AccessControlType + [char]9"
+      + " + $r.FileSystemRights + [char]9 + $r.InheritanceFlags + [char]9 + $r.PropagationFlags"
+      + ' + [char]9 + $r.IsInherited',
+    '}',
+  ].join('\n');
+}
+
+/**
+ * Parses the read-back. Unknown lines are ignored; an output with no ACE line
+ * is reported as unreadable rather than as an empty ACL.
+ *
+ * @returns {{ ok: boolean, rules: Array<{ sid: string, type: string, rights: string,
+ *   inheritance: string, propagation: string, inherited: boolean }> }}
+ */
+export function parseConfigDirAclRead(output) {
+  const rules = [];
+  for (const line of String(output ?? '').split(/\r?\n/)) {
+    const parts = line.split('\t');
+    if (parts[0] !== 'ACE' || parts.length < 7) continue;
+    rules.push({
+      sid: parts[1].trim().toUpperCase(),
+      type: parts[2].trim(),
+      rights: parts[3].trim(),
+      inheritance: parts[4].trim(),
+      propagation: parts[5].trim(),
+      inherited: /^true$/i.test(parts[6].trim()),
+    });
+  }
+  return { ok: rules.length > 0, rules };
+}
+
+/** An Allow rule for `sid` with Modify or Full Control that reaches files and subfolders. */
+export function operatorHasConfigAccess(read, sid) {
+  const wanted = String(sid ?? '').toUpperCase();
+  const denied = (read?.rules ?? []).some((rule) => rule.sid === wanted && /^Deny$/i.test(rule.type));
+  if (denied) return false;
+  return (read?.rules ?? []).some((rule) => rule.sid === wanted
+    && /^Allow$/i.test(rule.type)
+    && MODIFY_OR_FULL.test(rule.rights)
+    && /ContainerInherit/.test(rule.inheritance)
+    && /ObjectInherit/.test(rule.inheritance)
+    && !/InheritOnly|NoPropagateInherit/.test(rule.propagation));
+}
+
+function hasFullControl(read, sid) {
+  return (read?.rules ?? []).some((rule) => rule.sid === sid
+    && /^Allow$/i.test(rule.type) && /\bFullControl\b/.test(rule.rights));
+}
+
+/**
+ * SYSTEM and Administrators keep every Full Control they had before, and no
+ * Deny entry for either appeared. A folder where they had none before is not
+ * "fixed" here: that is not this function's change to make.
+ */
+export function systemAndAdminsKept(before, after) {
+  for (const sid of [SID_SYSTEM_PLAIN, SID_ADMINISTRATORS_PLAIN]) {
+    if (hasFullControl(before, sid) && !hasFullControl(after, sid)) return false;
+    const deniedBefore = (before?.rules ?? []).some((r) => r.sid === sid && /^Deny$/i.test(r.type));
+    const deniedAfter = (after?.rules ?? []).some((r) => r.sid === sid && /^Deny$/i.test(r.type));
+    if (deniedAfter && !deniedBefore) return false;
+  }
+  return true;
+}
+
+async function readConfigDirAcl(dir, runFile) {
+  const result = await runFile(WINDOWS_POWERSHELL_EXE, [
+    '-NoProfile', '-NonInteractive', '-Command', buildConfigDirAclReadScript(dir),
+  ], { timeout: 60_000 });
+  if (!result?.success) {
+    return { ok: false, rules: [], error: `${result?.stderr ?? ''} ${result?.stdout ?? ''}`.trim().slice(0, 300) };
+  }
+  return parseConfigDirAclRead(result.stdout);
+}
+
+const WINDOWS_POWERSHELL_EXE = systemTool('WindowsPowerShell\\v1.0\\powershell.exe');
+
+function icaclsFailure(result) {
+  return `${result?.stdout ?? ''} ${result?.stderr ?? ''}`.trim().slice(0, 300) || 'icacls failed';
+}
+
+/**
+ * Grants the operator Modify on one folder, verified, restored on failure.
+ *
+ * @returns {Promise<{ dir: string, status: 'granted'|'already'|'missing'|'failed',
+ *   reason: string|null, restored: boolean|null }>}
+ */
+export async function grantOperatorConfigDir({
+  dir,
+  sid,
+  runFile = shellRunFile,
+  fsApi = fs,
+  tmpDir = os.tmpdir(),
+  log = () => {},
+} = {}) {
+  const out = (status, reason = null, restored = null) => ({ dir, status, reason, restored });
+  if (!isAccountSid(sid)) return out('failed', 'no operator account is recorded for this server');
+  if (typeof dir !== 'string' || !path.win32.isAbsolute(dir)) return out('failed', 'the folder is not an absolute path');
+  try { safePath(dir); } catch (error) { return out('failed', error.message); }
+  const resolved = path.win32.resolve(dir);
+  if (path.win32.parse(resolved).root.toLowerCase() === resolved.toLowerCase()
+      || /^[a-z]:\\?$/i.test(resolved)) {
+    return out('failed', 'refusing to grant on a drive root; choose a folder for nginx or SSL in Settings');
+  }
+  if (!fsApi.existsSync(resolved)) return out('missing', 'the folder does not exist yet');
+
+  // Refuses system directories, aliases and reparse points (shared check).
+  try {
+    await checkedAclDirectory(resolved, runFile, false);
+  } catch (error) {
+    return out('failed', error.message);
+  }
+
+  const before = await readConfigDirAcl(resolved, runFile);
+  if (!before.ok) return out('failed', `could not read the folder's permissions: ${before.error ?? 'no entries'}`);
+  if (operatorHasConfigAccess(before, sid)) return out('already');
+
+  const icacls = systemTool('icacls.exe');
+  const saved = path.join(tmpDir, `ez-acl-${randomUUID()}.txt`);
+  const parent = path.win32.dirname(resolved);
+  const removeSaved = () => { try { fsApi.rmSync(saved, { force: true }); } catch { /* temp file */ } };
+
+  const save = await runFile(icacls, [resolved, '/save', saved, '/Q'], { timeout: 60_000 });
+  if (!save?.success) {
+    removeSaved();
+    return out('failed', `could not save the current permissions, so nothing was changed: ${icaclsFailure(save)}`);
+  }
+
+  const restore = async (why) => {
+    const restored = await runFile(icacls, [parent, '/restore', saved, '/Q'], { timeout: 60_000 });
+    const after = await readConfigDirAcl(resolved, runFile);
+    const ok = Boolean(restored?.success) && after.ok && systemAndAdminsKept(before, after);
+    log(`  ${resolved}: ${why}; previous permissions ${ok ? 'restored' : 'NOT restored'}`);
+    removeSaved();
+    return out('failed', ok ? why : `${why}; restoring the previous permissions failed: ${icaclsFailure(restored)}`, ok);
+  };
+
+  const grant = await runFile(icacls, [resolved, '/grant', `*${sid}:(OI)(CI)M`, '/Q'], { timeout: 60_000 });
+  if (!grant?.success) return restore(`the grant failed: ${icaclsFailure(grant)}`);
+
+  const after = await readConfigDirAcl(resolved, runFile);
+  if (!after.ok) return restore(`the permissions could not be read back: ${after.error ?? 'no entries'}`);
+  if (!systemAndAdminsKept(before, after)) return restore('SYSTEM or Administrators lost access in the read-back');
+  if (!operatorHasConfigAccess(after, sid)) return restore('the read-back does not show the new grant');
+
+  removeSaved();
+  log(`  ${resolved}: your account can now read and write here`);
+  return out('granted');
+}
+
+/**
+ * Both folders from the live Settings, deduplicated (one may sit inside the
+ * other; the outer grant then covers it by inheritance).
+ *
+ * @returns {Promise<{ ok: boolean, dirs: Array, fix: string|null, at: string }>}
+ */
+export async function grantOperatorConfigDirs({
+  operator,
+  nginxDir,
+  sslDir,
+  runFile = shellRunFile,
+  fsApi = fs,
+  tmpDir = os.tmpdir(),
+  log = () => {},
+} = {}) {
+  const at = new Date().toISOString();
+  const candidates = [nginxDir, sslDir].filter((d) => typeof d === 'string' && d.trim());
+  const unique = [];
+  for (const dir of candidates) {
+    const key = path.win32.resolve(dir).toLowerCase();
+    if (unique.some((u) => u.key === key)) continue;
+    unique.push({ dir, key });
+  }
+  const dirs = [];
+  for (const { dir, key } of unique) {
+    const outer = unique.find((u) => u.key !== key && key.startsWith(`${u.key}\\`));
+    if (outer && dirs.some((d) => d.dir === outer.dir && (d.status === 'granted' || d.status === 'already'))) {
+      dirs.push({ dir, status: 'already', reason: `covered by ${outer.dir}`, restored: null });
+      continue;
+    }
+    try {
+      dirs.push(await grantOperatorConfigDir({ dir, sid: operator?.sid ?? null, runFile, fsApi, tmpDir, log }));
+    } catch (error) {
+      dirs.push({ dir, status: 'failed', reason: error.message, restored: null });
+    }
+  }
+  const ok = dirs.every((d) => d.status !== 'failed');
+  return { ok, dirs, fix: ok ? null : OPERATOR_CONFIG_DIRS_FIX, at };
+}
+
+/**
+ * The same grant, with the operator and the folders taken from the recorded
+ * `service-state` and the live Settings, and the outcome recorded under
+ * `service-state.operatorConfigAccess` for `ezz service status`, the dashboard
+ * and the Hub. Never throws. The database is imported only when this runs:
+ * db.js opens the file as its module loads, and post-update imports this
+ * module before it decides anything.
+ */
+export async function grantOperatorConfigDirsFromState({ log = () => {}, deps = {} } = {}) {
+  let outcome;
+  try {
+    const { dbGet, dbSet } = deps.db ?? await import('../db.js');
+    const { loadConfig } = deps.config ?? await import('../config.js');
+    const state = dbGet('service-state') ?? {};
+    const config = loadConfig();
+    if (!isAccountSid(state.operator?.sid)) {
+      outcome = {
+        ok: false,
+        dirs: [],
+        fix: OPERATOR_CONFIG_DIRS_FIX,
+        at: new Date().toISOString(),
+        reason: 'no operator account is recorded for this server',
+      };
+    } else {
+      log('Giving your account access to the nginx and SSL folders…');
+      outcome = await (deps.grantOperatorConfigDirs ?? grantOperatorConfigDirs)({
+        operator: state.operator,
+        nginxDir: config.nginxDir ?? null,
+        sslDir: config.sslDir ?? null,
+        runFile: deps.runFile ?? shellRunFile,
+        fsApi: deps.fsApi ?? fs,
+        tmpDir: deps.tmpDir ?? os.tmpdir(),
+        log,
+      });
+    }
+    for (const d of outcome.dirs ?? []) {
+      if (d.status === 'failed') log(`  warning: ${d.dir}: ${d.reason}`);
+    }
+    if (!outcome.ok) log(`  ${outcome.fix}`);
+    try {
+      const latest = dbGet('service-state') ?? {};
+      dbSet('service-state', { ...latest, operatorConfigAccess: outcome });
+    } catch { /* recording is best effort; the log line above stands */ }
+  } catch (error) {
+    outcome = {
+      ok: false, dirs: [], fix: OPERATOR_CONFIG_DIRS_FIX, at: new Date().toISOString(), reason: error.message,
+    };
+    log(`  warning: the nginx and SSL folder access step failed: ${error.message}. ${OPERATOR_CONFIG_DIRS_FIX}`);
+  }
+  return outcome;
+}

@@ -263,8 +263,11 @@ async function main() {
     setConfig();
 
     /** Collaborators that record what they were asked to do. */
-    const harness = ({ mode = 'proxy', success = true, nginxUp = true, reloadOk = true, prepareOk = true, record = null } = {}) => {
-      const calls = { issue: [], reload: 0, prepare: 0 };
+    const harness = ({
+      mode = 'proxy', success = true, nginxUp = true, reloadOk = true,
+      prepareOk = true, record = null, verifyOk = true,
+    } = {}) => {
+      const calls = { issue: [], reload: 0, prepare: 0, verify: 0 };
       const deps = {
         issue: async (domain, options) => {
           calls.issue.push({ domain, options });
@@ -276,6 +279,12 @@ async function main() {
         prepare: async () => { calls.prepare += 1; return prepareOk ? { ok: true, regenerated: true } : { ok: false, error: 'nginx -t failed' }; },
         nginxStatus: async () => ({ running: nginxUp }),
         lookupDomain: () => record,
+        verify: async () => {
+          calls.verify += 1;
+          return verifyOk
+            ? { ok: true, message: 'the server is serving the new certificate' }
+            : { ok: false, message: 'the server is not serving the new certificate yet (nginx may not have reloaded)' };
+        },
       };
       return { calls, deps };
     };
@@ -315,9 +324,11 @@ async function main() {
     {
       const h = harness({ reloadOk: false });
       const r = await renewal.renewCertificate('plain.example.com', { deps: h.deps });
-      check('a failed reload does not turn a successful renewal into a failure',
-        r.success === true && r.nginxReloaded === false);
-      check('but the summary is loud about it', renewal.describeRenewal(r).includes('reload FAILED'));
+      check('a failed reload makes the renewal fail (the certificate is not served)',
+        r.success === false && r.nginxReloaded === false && r.error?.step === 'served certificate');
+      check('the new certificate files are kept in the result',
+        r.certPath === 'c' && r.keyPath === 'k');
+      check('and the summary is loud about it', renewal.describeRenewal(r).includes('reload FAILED'));
     }
 
     {
@@ -369,8 +380,9 @@ async function main() {
       setConfig({ sslChallengeMode: 'standalone' });
       const h = harness({ nginxUp: true });
       await renewal.renewCertificate('plain.example.com', { unattended: true, deps: h.deps });
-      check('an explicit standalone setting is respected even unattended',
-        h.calls.issue[0]?.options.mode === undefined);
+      check('unattended ignores an explicit standalone setting while nginx runs',
+        h.calls.issue[0]?.options.mode === 'proxy'
+        && h.calls.issue[0]?.options.allowStandaloneFallback === false);
       setConfig();
     }
     {

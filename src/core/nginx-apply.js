@@ -20,52 +20,33 @@
  */
 
 import fs from 'fs/promises';
+import fsSync from 'fs';
 import path from 'path';
 import { loadConfig } from './config.js';
-import { run } from './shell.js';
 import {
   isWindows,
-  nginxTestCmd,
-  combineOutput,
-  isNginxTestOk,
   isCertPathErrorFor,
   parseNginxErrorFiles,
 } from './platform.js';
-import { generateConf, getConfDDir, CERT_PATH_STYLES, NginxFieldError } from './nginx-conf-generator.js';
-
-/** Runs `nginx -t` and returns { ok, output }. Never inspects the exit code directly. */
-async function runNginxTest(nginxDir) {
-  const cmd = isWindows ? nginxTestCmd(nginxDir) : 'nginx -t';
-  const result = await run(cmd, { cwd: nginxDir });
-  return { ok: isNginxTestOk(result), output: combineOutput(result) };
-}
-
-/** Reads a file's current contents, or null when it does not exist. */
-async function snapshot(confPath) {
-  try {
-    return await fs.readFile(confPath, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Restores a config file to a previous state.
- * @param {string} confPath
- * @param {string|null} previous Contents to restore, or null to delete the file
- */
-async function restore(confPath, previous) {
-  try {
-    if (previous === null) {
-      await fs.unlink(confPath);
-    } else {
-      await fs.writeFile(confPath, previous, 'utf8');
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
+import {
+  generateConf,
+  getConfDDir,
+  CERT_PATH_STYLES,
+  NginxFieldError,
+  confStatus,
+  buildConf,
+  withManagedHeader,
+  insertChallengeLocation,
+  hasChallengeLocation,
+  DEFAULT_ACME_CHALLENGE_PORT,
+  deployHookPortFor,
+} from './nginx-conf-generator.js';
+import { backupFile, snapshotFiles } from './nginxBackups.js';
+import { unifiedDiff } from './textDiff.js';
+import {
+  runNginxTest,
+  runNginxReload,
+} from './nginx-service.js';
 
 /**
  * Builds the error message for a failed apply, naming the file nginx blamed.
@@ -104,36 +85,247 @@ function describeFailure(confPath, attempts) {
   return lines.join('\n');
 }
 
+// ─── Defaults and injected collaborators ─────────────────────────────────────
+
+function backupOptions(reason, deps = {}) {
+  const options = { reason };
+  if (deps?.dataDir !== undefined) options.dataDir = deps.dataDir;
+  if (deps?.fsApi !== undefined) options.fsApi = deps.fsApi;
+  if (deps?.now !== undefined) options.now = deps.now;
+  return options;
+}
+
+function confOptions(domain, config) {
+  const name = typeof domain === 'string' ? domain : domain?.name;
+  return {
+    acmeChallengePort: config.acmeChallengePort,
+    deployHookPort: name ? deployHookPortFor(name, config) : null,
+  };
+}
+
+function classifyConfText(text, domain, config) {
+  try {
+    const verdict = confStatus(text, {
+      domain: domain && typeof domain === 'object' ? domain : undefined,
+      nginxDir: config.nginxDir,
+      sslDir: config.sslDir,
+      options: confOptions(domain, config),
+    });
+    if (verdict && typeof verdict.status === 'string') return verdict;
+  } catch (err) {
+    return { status: 'hand-edited', reason: `could not classify the file (${err.message})` };
+  }
+  return { status: 'hand-edited', reason: 'the file could not be classified' };
+}
+
+// ─── Minimal nginx server-block scanner (read-only analysis) ─────────────────
+
+function nginxTokens(text) {
+  const tokens = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < text.length && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const start = i;
+      i += 1;
+      let value = '';
+      while (i < text.length && text[i] !== quote) {
+        if (text[i] === '\\' && i + 1 < text.length) {
+          value += text[i + 1];
+          i += 2;
+        } else {
+          value += text[i];
+          i += 1;
+        }
+      }
+      if (i < text.length) i += 1;
+      tokens.push({ type: 'string', value, start, end: i });
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === ';') {
+      tokens.push({ type: 'symbol', value: ch, start: i, end: i + 1 });
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < text.length && !/[\s{};#]/.test(text[i])) i += 1;
+    tokens.push({ type: 'word', value: text.slice(start, i), start, end: i });
+  }
+  return tokens;
+}
+
+function parseListenPort(spec) {
+  if (!spec || /^unix:/i.test(spec)) return null;
+  let match = spec.match(/^\[[^\]]+\](?::(\d+))?$/);
+  if (match) return match[1] ? Number(match[1]) : 80;
+  if (/^\d+$/.test(spec)) return Number(spec);
+  match = spec.match(/:(\d+)$/);
+  if (match) return Number(match[1]);
+  if (/^[^:]+$/.test(spec)) return 80;
+  return null;
+}
+
+function nginxServerBlocks(text) {
+  if (typeof text !== 'string') return [];
+  const tokens = nginxTokens(text);
+  const blocks = [];
+  const stack = [];
+  let directive = [];
+
+  for (const token of tokens) {
+    if (token.type === 'word' || token.type === 'string') {
+      directive.push(token.value);
+      continue;
+    }
+    if (token.value === ';') {
+      if (stack[stack.length - 1]?.type === 'server' && directive[0] === 'listen') {
+        stack[stack.length - 1].block.listens.push(directive.slice(1));
+      }
+      directive = [];
+      continue;
+    }
+    if (token.value === '{') {
+      if (directive.length === 1 && directive[0] === 'server') {
+        const block = { openBrace: token.start, closeBrace: null, listens: [] };
+        blocks.push(block);
+        stack.push({ type: 'server', block });
+      } else {
+        stack.push({ type: 'other' });
+      }
+      directive = [];
+      continue;
+    }
+    if (token.value === '}') {
+      const context = stack.pop();
+      if (context?.type === 'server') context.block.closeBrace = token.start;
+      directive = [];
+    }
+  }
+
+  return blocks.map((block) => {
+    const body = block.closeBrace !== null
+      ? text.slice(block.openBrace, block.closeBrace + 1)
+      : text.slice(block.openBrace);
+    const stripped = body.replace(/#[^\n]*/g, '');
+    const has443 = block.listens.some((tokensForListen) => {
+      const spec = tokensForListen[0];
+      return parseListenPort(spec) === 443;
+    });
+    return { ...block, body, has443, hasChallenge: hasChallengeLocation(stripped) };
+  });
+}
+
 /**
- * Writes a domain's config, tests it, and restores the previous content on failure.
+ * True when every port-443 server block in the text has the ACME challenge
+ * location (or there is no 443 block and one is not required).
+ */
+export function confServes443Challenge(text, { require443 = false } = {}) {
+  const tlsBlocks = nginxServerBlocks(text).filter((block) => block.has443);
+  if (tlsBlocks.length === 0) return !require443;
+  return tlsBlocks.every((block) => block.hasChallenge);
+}
+
+// ─── Classification for a stored domain ──────────────────────────────────────
+
+/**
+ * Classifies a domain's config file synchronously.
+ * @returns {{ file: string, exists: boolean, status: string, reason: string }}
+ */
+export function confStatusForDomain(domain) {
+  const config = loadConfig();
+  const name = typeof domain === 'string' ? domain : domain?.name;
+  if (!name || typeof name !== 'string') {
+    return {
+      file: null,
+      exists: false,
+      status: 'missing',
+      reason: 'no domain name was given',
+    };
+  }
+  const file = path.join(getConfDDir(config.nginxDir), `${name}.conf`);
+  let text;
+  try {
+    text = fsSync.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return { file, exists: false, status: 'missing', reason: 'the config file does not exist' };
+    }
+    return {
+      file,
+      exists: true,
+      status: 'hand-edited',
+      reason: `could not read the config file (${err.code ?? err.message})`,
+    };
+  }
+  const domainObj = typeof domain === 'object' && domain ? domain : { name };
+  const verdict = classifyConfText(text, domainObj, config);
+  return { file, exists: true, status: verdict.status, reason: verdict.reason };
+}
+
+// ─── Write / test / restore a domain config ──────────────────────────────────
+
+/**
+ * Writes a domain's config, tests it, and restores the previous content on
+ * failure. Restores are byte-exact through snapshotFiles().
+ *
+ * A hand-edited file is refused with an Error whose code is `hand_edited`
+ * unless `overwrite: true` is passed; with overwrite the manual version is
+ * backed up into the shared backup store first.
  *
  * On Windows, if the test fails specifically because nginx could not load this
  * config's certificates, the config is rewritten once with escaped backslash
  * paths and tested again.
  *
- * Always targets the configured nginx directory: generateConf() resolves it
- * from loadConfig(), so an override here would silently disagree with the file
- * actually written.
- *
  * @param {Object} domain Domain object (v2 schema); its configFile/updatedAt are set on success
- * @returns {Promise<{
- *   ok: boolean,
- *   confPath: string|null,
- *   style: string|null,
- *   output: string,
- *   error: string|null,
- *   restored: boolean,
- *   existed: boolean
- * }>}
+ * @param {{ overwrite?: boolean, deps?: Object }} [options]
  */
-export async function writeConfWithTest(domain) {
-  const { nginxDir } = loadConfig();
+export async function writeConfWithTest(domain, { overwrite = false, deps = {} } = {}) {
+  const config = loadConfig();
+  const { nginxDir } = config;
 
   // Resolve the target path without writing, so we can snapshot it first.
   const confPath = path.join(getConfDDir(nginxDir), `${domain.name}.conf`);
 
-  const previous = await snapshot(confPath);
-  const existed = previous !== null;
+  const snapshotTool = snapshotFiles([confPath], { fsApi: deps?.fsApi });
+  const previousEntry = snapshotTool.entries[0];
+  const existed = previousEntry.bytes !== null;
+  let backupId = null;
+
+  if (existed) {
+    const verdict = classifyConfText(previousEntry.bytes.toString('utf8'), domain, config);
+    const handEdited = verdict.status === 'hand-edited';
+    if (handEdited && !overwrite) {
+      // Refused before anything is touched: no write, no backup, no test.
+      const err = new Error(
+        `The nginx config for ${domain.name} (${confPath}) was edited by hand. `
+        + 'To keep your changes, copy the manual version or keep it as a backup and '
+        + 'edit the domain settings there; to replace it with the generated config, '
+        + 'save with overwrite: true (the manual version is backed up first).',
+      );
+      err.code = 'hand_edited';
+      throw err;
+    }
+    // Release rule: one verified, persistent backup before any overwrite (the
+    // in-memory snapshot alone would not survive a crash).
+    try {
+      const saved = backupFile(confPath, backupOptions(handEdited ? 'overwrite-hand-edited' : 'domain-save', deps));
+      backupId = saved?.id ?? null;
+    } catch (err) {
+      return {
+        ok: false, confPath: null, style: null, output: '',
+        error: `${err.message} The domain config was not changed.`, restored: false, existed,
+      };
+    }
+  }
 
   // Windows gets a fallback attempt; Linux behaviour is unchanged.
   const styles = isWindows
@@ -152,23 +344,47 @@ export async function writeConfWithTest(domain) {
       if (err instanceof NginxFieldError && i === 0) {
         return { ok: false, confPath: null, style: null, output: '', error: err.message, restored: false, existed };
       }
-      await restore(confPath, previous);
+      const restored = snapshotTool.restore();
       return {
         ok: false,
         confPath: null,
         style: null,
         output: '',
         error: `Failed to write ${confPath}: ${err.message}`,
-        restored: true,
+        restored: restored.ok,
         existed,
       };
     }
 
-    const { ok, output } = await runNginxTest(nginxDir);
+    const { ok, output } = await runNginxTest(nginxDir, deps);
     attempts.push({ style, output });
 
     if (ok) {
-      return { ok: true, confPath, style, output, error: null, restored: false, existed };
+      if (!existed) {
+        // On a new install, the first domain config also writes the catch-all.
+        // Optional until the catch-all module exists; never fail the domain write.
+        try {
+          const catchAll = await import('./nginx-catchall.js');
+          if (typeof catchAll.ensureCatchAllForNewInstall === 'function') {
+            await catchAll.ensureCatchAllForNewInstall({
+              nginxDir,
+              sslDir: config.sslDir,
+              config,
+              deps,
+            });
+          }
+        } catch { /* optional: never fail the domain write */ }
+      }
+      return {
+        ok: true,
+        confPath,
+        style,
+        output,
+        error: null,
+        restored: false,
+        existed,
+        ...(backupId ? { backupId } : {}),
+      };
     }
 
     const isLastAttempt = i === styles.length - 1;
@@ -177,16 +393,344 @@ export async function writeConfWithTest(domain) {
     if (isLastAttempt || !isCertPathErrorFor(output, confPath)) break;
   }
 
-  const restored = await restore(confPath, previous);
+  const restored = snapshotTool.restore();
   return {
     ok: false,
     confPath,
     style: null,
     output: attempts[attempts.length - 1]?.output ?? '',
     error: describeFailure(confPath, attempts),
-    restored,
+    restored: restored.ok,
     existed,
   };
+}
+
+/**
+ * Safely regenerates managed domain configs (contract G.4): classify every
+ * enabled domain file, skip hand-edited files, back up every file it touches,
+ * write all, run ONE `nginx -t`, and on failure restore every file byte for
+ * byte with no reload. Files whose bytes are unchanged are not written.
+ *
+ * @param {{ reason?: string, domains?: Array<Object>, deps?: Object }} [options]
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   regenerated: string[],
+ *   skippedHandEdited: Array<{ file: string, domain: string }>,
+ *   unchanged: string[],
+ *   restored: boolean,
+ *   error: string|null
+ * }>}
+ */
+export async function regenerateManagedConfs({ reason = 'regenerate', domains, deps = {} } = {}) {
+  const config = loadConfig();
+  const { nginxDir } = config;
+  const confDir = getConfDDir(nginxDir);
+
+  let list = domains;
+  if (!Array.isArray(list)) {
+    try {
+      const db = await import('./domains-db.js');
+      list = db.getDomains();
+    } catch (err) {
+      return {
+        ok: false,
+        regenerated: [],
+        skippedHandEdited: [],
+        unchanged: [],
+        restored: false,
+        error: `Could not read the stored domains: ${err.message}`,
+      };
+    }
+  }
+
+  const enabled = list.filter((domain) => domain && typeof domain.name === 'string' && domain.enabled !== false);
+  const skippedHandEdited = [];
+  const unchanged = [];
+  const plan = [];
+
+  for (const domain of enabled) {
+    const file = path.join(confDir, `${domain.name}.conf`);
+    let bytes;
+    try {
+      bytes = await fs.readFile(file);
+    } catch (err) {
+      if (err.code === 'ENOENT') continue;
+      return {
+        ok: false,
+        regenerated: [],
+        skippedHandEdited,
+        unchanged,
+        restored: false,
+        error: `Could not read ${file}: ${err.message}`,
+      };
+    }
+    const text = bytes.toString('utf8');
+    const verdict = classifyConfText(text, domain, config);
+    if (verdict.status === 'hand-edited') {
+      skippedHandEdited.push({ file, domain: domain.name });
+      continue;
+    }
+    let newText;
+    try {
+      // Keep the certificate path style the file already uses (Windows may
+      // have needed the escaped fallback); forward when it cannot be told.
+      newText = withManagedHeader(buildConf(domain, nginxDir, config.sslDir, {
+        ...confOptions(domain, config),
+        certPathStyle: verdict.certPathStyle ?? CERT_PATH_STYLES.FORWARD,
+      }));
+    } catch (err) {
+      // A domain that cannot build a config is left alone, like hand-edited.
+      skippedHandEdited.push({ file, domain: domain.name });
+      continue;
+    }
+    if (newText === text) {
+      unchanged.push(file);
+      continue;
+    }
+    plan.push({ file, content: newText });
+  }
+
+  if (plan.length === 0) {
+    return {
+      ok: true,
+      regenerated: [],
+      skippedHandEdited,
+      unchanged,
+      restored: false,
+      error: null,
+    };
+  }
+
+  const files = plan.map((entry) => entry.file);
+  const snapshot = snapshotFiles(files, { fsApi: deps?.fsApi });
+
+  // Back up every file before any write. A failed backup throws and writes nothing.
+  try {
+    for (const file of files) {
+      backupFile(file, backupOptions(reason, deps));
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      regenerated: [],
+      skippedHandEdited,
+      unchanged,
+      restored: false,
+      error: `${err.message} Nothing was changed.`,
+    };
+  }
+
+  try {
+    await fs.mkdir(confDir, { recursive: true });
+    for (const entry of plan) {
+      await fs.writeFile(entry.file, entry.content, 'utf8');
+    }
+  } catch (err) {
+    const restored = snapshot.restore();
+    return {
+      ok: false,
+      regenerated: [],
+      skippedHandEdited,
+      unchanged,
+      restored: restored.ok,
+      error: `Could not write the regenerated configuration: ${err.message}`,
+    };
+  }
+
+  const tested = await runNginxTest(nginxDir, deps);
+  if (!tested.ok) {
+    const restored = snapshot.restore();
+    return {
+      ok: false,
+      regenerated: [],
+      skippedHandEdited,
+      unchanged,
+      restored: restored.ok,
+      error: tested.output || 'nginx rejected the regenerated configuration.',
+    };
+  }
+
+  const reloaded = await runNginxReload(nginxDir, deps);
+  if (!reloaded.ok) {
+    const restored = snapshot.restore();
+    const recheck = await runNginxTest(nginxDir, deps);
+    const again = await runNginxReload(nginxDir, deps);
+    const error = [
+      'nginx rejected the reload after regenerating the configuration.',
+      restored.ok
+        ? 'Every changed file was restored to its previous bytes, tested and reloaded again.'
+        : 'WARNING: not every changed file could be restored; check the configs by hand.',
+      `Configuration test output:\n${tested.output || '(no output)'}`,
+      `Reload failure:\n${reloaded.output || '(no output)'}`,
+      `Config test after restoring: ${recheck.ok ? 'ok' : 'FAILED'}${recheck.output ? `\n${recheck.output}` : ''}`,
+      `Reload after restoring: ${again.ok ? 'ok' : 'FAILED'}${again.output ? `\n${again.output}` : ''}`,
+      'Check nginx, run `nginx -t`, then reload nginx again.',
+    ].join('\n');
+    return {
+      ok: false,
+      regenerated: [],
+      skippedHandEdited,
+      unchanged,
+      restored: restored.ok,
+      error,
+    };
+  }
+
+  return {
+    ok: true,
+    regenerated: files,
+    skippedHandEdited,
+    unchanged,
+    restored: false,
+    error: null,
+  };
+}
+
+/**
+ * One-click fix for "nginx answered but does not route the challenge" (G.5).
+ *
+ * A managed-unmodified file is regenerated; a hand-edited file gets the
+ * challenge location inserted as the first line of each matching server block
+ * without touching any other byte. `confirm: false` only previews the diff.
+ *
+ * @param {string} domainName
+ * @param {{ confirm?: boolean, deps?: Object }} [options]
+ */
+export async function addChallengeLocation(domainName, { confirm = false, deps = {} } = {}) {
+  const config = loadConfig();
+  const { nginxDir } = config;
+  const file = path.join(getConfDDir(nginxDir), `${domainName}.conf`);
+
+  let record = null;
+  try {
+    const db = await import('./domains-db.js');
+    record = db.findDomain(domainName) ?? null;
+  } catch {
+    record = null;
+  }
+
+  let originalBytes;
+  try {
+    originalBytes = await fs.readFile(file);
+  } catch (err) {
+    if (!confirm) {
+      return { diff: '', file, mode: 'insert', changed: false };
+    }
+    return {
+      ok: false,
+      diff: '',
+      file,
+      backupId: null,
+      error: err.code === 'ENOENT'
+        ? `No nginx config exists for ${domainName} (${file}). Save the domain to generate one, then try again.`
+        : `Could not read ${file}: ${err.message}`,
+    };
+  }
+
+  const text = originalBytes.toString('utf8');
+  const verdict = classifyConfText(text, record ?? undefined, config);
+  const mode = verdict.status === 'managed' ? 'regenerate' : 'insert';
+
+  let newText;
+  let changed = false;
+
+  if (mode === 'regenerate') {
+    if (!record) {
+      const message = `Easy DevOps has no stored domain named ${domainName}; save the domain to regenerate its config.`;
+      if (!confirm) return { diff: '', file, mode, changed: false };
+      return { ok: false, diff: '', file, backupId: null, error: message };
+    }
+    newText = withManagedHeader(buildConf(record, nginxDir, config.sslDir, {
+      ...confOptions(record, config),
+      certPathStyle: verdict.certPathStyle ?? CERT_PATH_STYLES.FORWARD,
+    }));
+    changed = newText !== text;
+  } else {
+    const names = [domainName, `www.${domainName}`];
+    const port = Number(config.acmeChallengePort) || DEFAULT_ACME_CHALLENGE_PORT;
+    const inserted = insertChallengeLocation(text, names, port);
+    newText = inserted.text;
+    changed = inserted.changed && newText !== text;
+  }
+
+  const diff = changed
+    ? unifiedDiff(text, newText, { oldName: `${domainName}.conf`, newName: `${domainName}.conf` })
+    : '';
+
+  if (!confirm) {
+    return { diff, file, mode, changed };
+  }
+
+  if (!changed) {
+    return { ok: true, diff: '', file, backupId: null, error: null };
+  }
+
+  let backupId = null;
+  try {
+    const backup = backupFile(
+      file,
+      backupOptions(mode === 'regenerate' ? 'regenerate' : 'add-challenge-location', deps),
+    );
+    backupId = backup?.id ?? null;
+  } catch (err) {
+    return {
+      ok: false,
+      diff,
+      file,
+      backupId: null,
+      error: `${err.message} Nothing was changed.`,
+    };
+  }
+
+  const snapshot = snapshotFiles([file], { fsApi: deps?.fsApi });
+
+  try {
+    await fs.writeFile(file, newText, 'utf8');
+  } catch (err) {
+    const restored = snapshot.restore();
+    return {
+      ok: false,
+      diff,
+      file,
+      backupId,
+      error: `Could not write ${file}: ${err.message}${restored.ok ? ' The previous file was restored.' : ''}`,
+    };
+  }
+
+  const tested = await runNginxTest(nginxDir, deps);
+  if (!tested.ok) {
+    const restored = snapshot.restore();
+    const reloaded = await runNginxReload(nginxDir, deps);
+    const error = [
+      tested.output || `nginx rejected the configuration for ${domainName}.`,
+      restored.ok
+        ? 'The previous configuration was restored.'
+        : 'WARNING: the previous configuration could not be restored; check the file by hand.',
+      `Reload after restoring: ${reloaded.ok ? 'ok' : `FAILED${reloaded.output ? `\n${reloaded.output}` : ''}`}`,
+      'Fix the config or choose a different fix, then try again.',
+    ].join('\n');
+    return { ok: false, diff, file, backupId, error };
+  }
+
+  const reloaded = await runNginxReload(nginxDir, deps);
+  if (!reloaded.ok) {
+    const restored = snapshot.restore();
+    const recheck = await runNginxTest(nginxDir, deps);
+    const again = await runNginxReload(nginxDir, deps);
+    const error = [
+      `nginx accepted the configuration in ${file} but the reload failed.`,
+      restored.ok
+        ? 'The previous configuration was restored, tested and reloaded again.'
+        : 'WARNING: the previous configuration could not be fully restored; check the file by hand.',
+      `Reload failure:\n${reloaded.output || '(no output)'}`,
+      `Config test after restoring: ${recheck.ok ? 'ok' : 'FAILED'}${recheck.output ? `\n${recheck.output}` : ''}`,
+      `Reload after restoring: ${again.ok ? 'ok' : 'FAILED'}${again.output ? `\n${again.output}` : ''}`,
+      'Check nginx, run `nginx -t`, then reload nginx again.',
+    ].join('\n');
+    return { ok: false, diff, file, backupId, error };
+  }
+
+  return { ok: true, diff, file, backupId, error: null };
 }
 
 /**

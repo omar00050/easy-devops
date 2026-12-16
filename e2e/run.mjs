@@ -299,6 +299,10 @@ function runSuite(suite, { file = null, timeoutMs = null, idleMs = null, env = {
         ...process.env,
         EZ_TEST: '1',
         EASY_DEVOPS_DATA_DIR: dataDir,
+        // Rule 21, enforced: no suite reads the real ~/.pm2 (a pid read once
+        // made a check depend on whether this machine's PM2 was running).
+        // An empty per-suite folder; a suite may still set its own.
+        PM2_HOME: path.join(dataRoot, 'pm2-home'),
         ...env,
       },
       // stdin and stderr stay inherited. stdout goes to the file opened above.

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Directory, [switch]$ServerMode)
+param([Parameter(Mandatory=$true)][string]$Directory, [switch]$ServerMode, [string]$OperatorSid = '')
 $ErrorActionPreference = 'Stop'
 
 # Pin each path component until both ACL changes finish. Denying delete sharing
@@ -56,6 +56,13 @@ $identities = @(
 )
 if ($ServerMode) {
     $identities += [Security.Principal.NTAccount]::new('NT SERVICE\EasyDevOps').Translate([Security.Principal.SecurityIdentifier])
+    # 1.4.10: the operator recorded at install. Only one account SID (a user,
+    # never a group), so no caller can widen the list to Users or Everyone.
+    if ($OperatorSid) {
+        if ($OperatorSid -notmatch '^S-1-(5-21|12-1)(-\d+){2,}$') { throw "Not an account SID: $OperatorSid" }
+        $operator = [Security.Principal.SecurityIdentifier]::new($OperatorSid)
+        if (-not ($identities | Where-Object { $_.Value -eq $operator.Value })) { $identities += $operator }
+    }
 }
 $pins = [Collections.Generic.List[IDisposable]]::new()
 try {

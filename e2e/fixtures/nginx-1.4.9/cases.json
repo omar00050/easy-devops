@@ -1,0 +1,467 @@
+{
+  "generatorVersion": "1.4.9",
+  "platform": "win32",
+  "cases": [
+    {
+      "id": "plain-http",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": false,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "plain.example.com",
+        "port": 3000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "ssl-redirect",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": true,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "secure.example.com",
+        "port": 3000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "ssl-no-redirect",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": true,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": false,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "noredir.example.com",
+        "port": 3000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "www",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": true,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": false,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "wwwsite.example.com",
+        "port": 3000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "wildcard",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": true,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": true,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "wild.example.com",
+        "port": 3000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "behind-cloudflare",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": true,
+        "ssl": {
+          "enabled": true,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "cf.example.com",
+        "port": 3000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "websocket-socketio",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": true,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "ws.example.com",
+        "port": 4000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "rate-limit",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": false,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": true,
+          "rateLimitRate": 20,
+          "rateLimitBurst": 40,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "ratelimit.example.com",
+        "port": 3000
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "custom-upstream-url",
+      "domain": {
+        "backendHost": "https://app.vercel.app",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": false,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "external.example.com",
+        "port": 443
+      },
+      "nginxDir": "/etc/nginx",
+      "sslDir": "/etc/easy-devops/ssl",
+      "options": {
+        "acmeChallengePort": 8089
+      }
+    },
+    {
+      "id": "windows-escaped-ssl",
+      "domain": {
+        "backendHost": "127.0.0.1",
+        "upstreamType": "http",
+        "www": false,
+        "wildcard": false,
+        "enabled": true,
+        "behindCloudflare": false,
+        "ssl": {
+          "enabled": true,
+          "certPath": "",
+          "keyPath": "",
+          "redirect": true,
+          "hsts": false,
+          "hstsMaxAge": 31536000
+        },
+        "performance": {
+          "maxBodySize": "10m",
+          "readTimeout": 60,
+          "connectTimeout": 10,
+          "proxyBuffers": false,
+          "gzip": true,
+          "gzipTypes": "text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript"
+        },
+        "security": {
+          "rateLimit": false,
+          "rateLimitRate": 10,
+          "rateLimitBurst": 20,
+          "securityHeaders": false,
+          "custom404": false,
+          "custom50x": false
+        },
+        "advanced": {
+          "accessLog": true,
+          "customLocations": ""
+        },
+        "name": "win.example.com",
+        "port": 3000
+      },
+      "nginxDir": "C:\\nginx",
+      "sslDir": "C:\\ssl",
+      "options": {
+        "acmeChallengePort": 8089,
+        "certPathStyle": "escaped"
+      }
+    }
+  ]
+}

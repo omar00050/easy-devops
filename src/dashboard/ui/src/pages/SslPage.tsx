@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -14,15 +14,20 @@ import { useRealtime } from '../app/RealtimeProvider';
 import { useSslProgress } from '../hooks/useSslProgress';
 import {
   SSL_ISSUANCE_STAGES,
+  challengeFixDomain,
+  failingRenewalsFromCerts,
+  hasChallengeFixInPreflight,
   newSslOpId,
   preflightFrom,
+  servedCertificateDiffers,
   sslFailureFrom,
 } from '../lib/sslProgress';
 import type {
   Certificate,
-  CertConfigReference,
+  CertificateDeleteResult,
   CertStatus,
   Domain,
+  FailingRenewalsResponse,
   IssuanceSuccess,
   RenewAllResult,
 } from '../lib/types';
@@ -42,6 +47,7 @@ import { ContentTransition } from '../components/ui/ContentTransition';
 import { Badge, StatusDot, type Tone } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Modal } from '../components/ui/Modal';
+import { ElevationCallout, elevationFrom, type ElevationInfo } from '../components/ui/ElevationCallout';
 import {
   EmptyState,
   ErrorState,
@@ -55,9 +61,13 @@ import {
   IssuanceSuccessPanel,
   formatDurationMs,
 } from '../components/ssl/IssuancePanels';
+import { CertInUseDialog, type CertInUseState } from '../components/ssl/CertInUseDialog';
+import { ChallengeFixDialog } from '../components/ssl/ChallengeFixDialog';
+import { FailingRenewalsBanner } from '../components/ssl/FailingRenewalsBanner';
 import { IssueCertificateModal } from '../components/ssl/IssueCertificateModal';
 import { PreflightResult } from '../components/ssl/PreflightResult';
 import { StageList } from '../components/ssl/StageList';
+import { StopNginxDialog, type StopNginxRequest } from '../components/ssl/StopNginxDialog';
 
 const CERT_STATUS: Record<CertStatus, { label: string; tone: Tone }> = {
   valid: { label: 'Valid', tone: 'ok' },
@@ -130,6 +140,12 @@ interface RenewAllRun {
   error?: unknown;
 }
 
+type StopRetry = { kind: 'renew'; cert: Certificate } | { kind: 'renew-all' };
+
+interface PendingStop extends StopNginxRequest {
+  retry: StopRetry;
+}
+
 export function SslPage() {
   useDocumentTitle('SSL certificates');
   const toast = useToast();
@@ -137,6 +153,9 @@ export function SslPage() {
   const navigate = useNavigate();
   const { connected } = useRealtime();
   const resource = useResource<Certificate[]>((signal) => api.ssl.list(signal));
+  const failingResource = useResource<FailingRenewalsResponse>((signal) =>
+    api.ssl.failingRenewals(signal)
+  );
   const [params, setParams] = useSearchParams();
 
   // One id for the page's own renew/renew-all operations. It is created before
@@ -156,16 +175,25 @@ export function SslPage() {
   const [renewRun, setRenewRun] = useState<RenewRun | null>(null);
   const [renewAllRun, setRenewAllRun] = useState<RenewAllRun | null>(null);
   const [collapsedRows, setCollapsedRows] = useState<Record<string, boolean>>({});
-  const [blockedDelete, setBlockedDelete] = useState<{
-    domain: string;
-    directory: string | null;
-    references: CertConfigReference[];
-  } | null>(null);
+  const [certInUse, setCertInUse] = useState<CertInUseState | null>(null);
+  const [stopRequest, setStopRequest] = useState<PendingStop | null>(null);
+  const [stopBusy, setStopBusy] = useState(false);
+  const [fixDomain, setFixDomain] = useState<string | null>(null);
+  const [elevation, setElevation] = useState<ElevationInfo | null>(null);
+  const renewAllCarried = useRef<RenewAllResult[]>([]);
 
-  useRefreshOnVisible(resource.reload);
-  useLocalChange(['ssl', 'domains'], resource.reload);
+  const reloadAll = () => {
+    resource.reload();
+    failingResource.reload();
+  };
+
+  useRefreshOnVisible(reloadAll);
+  useLocalChange(['ssl', 'domains'], reloadAll);
 
   const certs = resource.data;
+  const failingRenewals =
+    failingResource.data?.failingRenewals ??
+    (failingResource.error ? failingRenewalsFromCerts(certs ?? []) : []);
   const counts = useMemo(() => {
     const list = certs ?? [];
     return {
@@ -197,17 +225,35 @@ export function SslPage() {
   const heardFor = (domain: string) =>
     connected && Object.keys(progress.byDomain[domain] ?? {}).length > 0;
 
-  const renewOne = async (cert: Certificate) => {
+  const renewOne = async (cert: Certificate, allowStop = false) => {
     if (renewing || removing) return;
+    setElevation(null);
     progress.clear(cert.domain);
     setRenewing(cert.domain);
     setRenewRun({ domain: cert.domain, done: false });
     try {
-      const result = await api.ssl.renew(cert.domain, opId);
+      const result = await api.ssl.renew(cert.domain, opId, allowStop === true ? true : undefined);
       setRenewRun({ domain: cert.domain, done: true, result });
       toast.success(`${cert.domain} renewed`, renewalSummary(result));
-      resource.reload();
+      reloadAll();
     } catch (error) {
+      if (
+        !allowStop &&
+        error instanceof ApiError &&
+        error.status === 409 &&
+        error.code === 'needs_stop_confirmation'
+      ) {
+        setRenewRun(null);
+        setStopRequest({
+          reason:
+            typeof error.payload.reason === 'string' && error.payload.reason
+              ? error.payload.reason
+              : error.message,
+          fix: typeof error.payload.fix === 'string' ? error.payload.fix : null,
+          retry: { kind: 'renew', cert },
+        });
+        return;
+      }
       setRenewRun({ domain: cert.domain, done: true, error });
     } finally {
       setRenewing(null);
@@ -224,17 +270,29 @@ export function SslPage() {
     });
     if (!ok) return;
 
+    setElevation(null);
     setRemoving(cert.domain);
     try {
       const result = await api.ssl.remove(cert.domain);
       toast.success(`${cert.domain} deleted`, `Removed ${result.directory}.`);
-      resource.reload();
+      reloadAll();
     } catch (error) {
-      if (error instanceof ApiError && error.code === 'cert_in_use') {
-        setBlockedDelete({
+      const refused = elevationFrom(error);
+      if (refused) {
+        setElevation(refused);
+      } else if (error instanceof ApiError && error.code === 'cert_in_use') {
+        const payload = error.payload;
+        const domains = Array.isArray(payload.domains)
+          ? payload.domains.filter((value): value is string => typeof value === 'string')
+          : Array.isArray(payload.usedBy)
+            ? payload.usedBy.filter((value): value is string => typeof value === 'string')
+            : [];
+        setCertInUse({
           domain: cert.domain,
-          directory: typeof error.payload.directory === 'string' ? error.payload.directory : null,
-          references: Array.isArray(error.payload.references) ? error.payload.references : [],
+          directory: typeof payload.directory === 'string' ? payload.directory : null,
+          domains,
+          references: Array.isArray(payload.references) ? payload.references : [],
+          hint: typeof payload.hint === 'string' ? payload.hint : null,
         });
       } else {
         const detail =
@@ -250,43 +308,151 @@ export function SslPage() {
     }
   };
 
-  const renewAll = async () => {
-    if (renewing || removing || renewable.length === 0) return;
-    const ok = await confirm({
-      title: `Renew ${pluralize(renewable.length, 'certificate')}?`,
-      body: 'Every certificate expiring within 30 days is renewed one at a time. nginx keeps running unless a challenge has to fall back to standalone mode, which stops it briefly.',
-      confirmLabel: 'Renew now',
-      tone: 'accent',
-    });
-    if (!ok) return;
+  const handleInUseDeleted = (result: CertificateDeleteResult) => {
+    const action = result.action;
+    setCertInUse(null);
+    toast.success(
+      `${result.deleted} deleted`,
+      action === 'remove-https'
+        ? `HTTPS was removed from ${pluralize(result.changedDomains?.length ?? 0, 'domain')}.`
+        : action === 'replace'
+          ? `${pluralize(result.changedDomains?.length ?? 0, 'domain')} now use the replacement certificate.`
+          : `Removed ${result.directory}.`
+    );
+    reloadAll();
+  };
 
-    const targets = renewable.map((cert) => cert.domain);
+  const renewInUse = (domain: string) => {
+    setCertInUse(null);
+    const cert = (certs ?? []).find((entry) => entry.domain === domain);
+    if (cert) void renewOne(cert);
+    else toast.error('Certificate not found in the list', 'Refresh the list and try again.');
+  };
+
+  const mergeRenewAllResults = (
+    previous: RenewAllResult[],
+    latest: RenewAllResult[]
+  ): RenewAllResult[] => {
+    const merged = new Map<string, RenewAllResult>();
+    for (const entry of previous) merged.set(entry.domain, entry);
+    for (const entry of latest) merged.set(entry.domain, entry);
+    return Array.from(merged.values());
+  };
+
+  const renewAll = async (allowStop = false, priorResults: RenewAllResult[] = []) => {
+    if (renewing || removing || renewable.length === 0) return;
+    if (!allowStop) {
+      const ok = await confirm({
+        title: `Renew ${pluralize(renewable.length, 'certificate')}?`,
+        body: 'Every certificate expiring within 30 days is renewed one at a time. nginx keeps running unless a challenge has to fall back to standalone mode, which stops it briefly.',
+        confirmLabel: 'Renew now',
+        tone: 'accent',
+      });
+      if (!ok) return;
+      renewAllCarried.current = [];
+    }
+
+    const carried = allowStop ? priorResults : [];
+    const targets = Array.from(
+      new Set([
+        ...renewable.map((cert) => cert.domain),
+        ...carried.map((entry) => entry.domain),
+      ])
+    );
+    setElevation(null);
     progress.clear();
     setCollapsedRows({});
     setRenewing('all');
-    setRenewAllRun({ domains: targets, done: false, results: null });
+    setRenewAllRun({ domains: targets, done: false, results: carried.length > 0 ? carried : null });
     try {
-      const results = await api.ssl.renewAll(opId);
-      setRenewAllRun({ domains: targets, done: true, results });
-      const failed = results.filter((entry) => !entry.success).length;
-      if (results.length === 0) {
+      const results = await api.ssl.renewAll(opId, allowStop === true ? true : undefined);
+      const merged = mergeRenewAllResults(carried, results);
+      const runDomains =
+        merged.length > 0 ? merged.map((entry) => entry.domain) : targets;
+      setRenewAllRun({ domains: runDomains, done: true, results: merged });
+      renewAllCarried.current = merged;
+      const failed = merged.filter((entry) => !entry.success).length;
+      if (merged.length === 0) {
         toast.info('Nothing to renew', 'No certificate expires within 30 days.');
       } else if (failed === 0) {
         toast.success(
-          `${pluralize(results.length, 'certificate')} renewed`,
+          `${pluralize(merged.length, 'certificate')} renewed`,
           'The new certificates are already on disk.'
         );
       } else {
         toast.warning(
           'Some certificates were not renewed',
-          `${results.length - failed} renewed, ${failed} failed.`
+          `${merged.length - failed} renewed, ${failed} failed.`
         );
       }
-      resource.reload();
+      reloadAll();
     } catch (error) {
-      setRenewAllRun({ domains: targets, done: true, results: null, error });
+      if (
+        !allowStop &&
+        error instanceof ApiError &&
+        error.status === 409 &&
+        error.code === 'needs_stop_confirmation'
+      ) {
+        const payloadResults = Array.isArray(error.payload.results)
+          ? (error.payload.results as unknown[]).filter(
+              (entry): entry is RenewAllResult =>
+                Boolean(
+                  entry &&
+                    typeof entry === 'object' &&
+                    typeof (entry as RenewAllResult).domain === 'string'
+                )
+            )
+          : [];
+        const partial = mergeRenewAllResults(carried, payloadResults);
+        renewAllCarried.current = partial;
+        // Keep what already ran on screen and refresh the list, so Cancel
+        // still shows the partial results instead of discarding them.
+        setRenewAllRun(
+          partial.length > 0
+            ? {
+                domains: partial.map((entry) => entry.domain),
+                done: true,
+                results: partial,
+              }
+            : null
+        );
+        reloadAll();
+        setStopRequest({
+          reason:
+            typeof error.payload.reason === 'string' && error.payload.reason
+              ? error.payload.reason
+              : error.message,
+          fix: typeof error.payload.fix === 'string' ? error.payload.fix : null,
+          note: 'The API cannot select only the remaining domains: confirming retries every certificate still expiring within 30 days. Certificates already renewed are skipped.',
+          retry: { kind: 'renew-all' },
+        });
+        return;
+      }
+      setRenewAllRun({
+        domains: targets,
+        done: true,
+        results: carried.length > 0 ? carried : null,
+        error,
+      });
     } finally {
       setRenewing(null);
+    }
+  };
+
+  const confirmStop = async () => {
+    if (!stopRequest || stopBusy) return;
+    const request = stopRequest;
+    setStopBusy(true);
+    try {
+      if (request.retry.kind === 'renew') {
+        // Only this confirm handler retries with allowStop: true.
+        await renewOne(request.retry.cert, true);
+      } else {
+        await renewAll(true, renewAllCarried.current);
+      }
+    } finally {
+      setStopBusy(false);
+      setStopRequest(null);
     }
   };
 
@@ -296,6 +462,12 @@ export function SslPage() {
     : renewRun?.result
       ? preflightFrom(renewRun.result)
       : null;
+  const renewRunElevation = renewRun?.error ? elevationFrom(renewRun.error) : null;
+  const renewRunFixDomain = renewRun?.error
+    ? challengeFixDomain(renewRun.error, renewRun.domain)
+    : null;
+  const renewRunPreflightHasFix = hasChallengeFixInPreflight(renewRunPreflight);
+  const renewAllElevation = renewAllRun?.error != null ? elevationFrom(renewAllRun.error) : null;
   const renewEmailRequired =
     renewRun?.error instanceof ApiError && renewRun.error.code === 'email_required';
 
@@ -326,9 +498,9 @@ export function SslPage() {
             <Button
               variant="secondary"
               size="sm"
-              loading={resource.loading}
+              loading={resource.loading || failingResource.loading}
               icon={<RefreshCw className="size-3.5" aria-hidden="true" />}
-              onClick={resource.reload}
+              onClick={reloadAll}
             >
               Refresh
             </Button>
@@ -337,7 +509,7 @@ export function SslPage() {
               size="sm"
               disabled={renewable.length === 0 || renewing !== null || removing !== null}
               loading={renewing === 'all'}
-              onClick={renewAll}
+              onClick={() => void renewAll()}
             >
               Renew expiring
               {renewable.length > 0 ? ` (${renewable.length})` : ''}
@@ -379,9 +551,21 @@ export function SslPage() {
         }
       >
         {!certs ? (
-          <ErrorState error={resource.error} onRetry={resource.reload} />
+          <ErrorState error={resource.error} onRetry={reloadAll} />
         ) : (
           <>
+            {elevation && (
+              <ElevationCallout
+                info={elevation}
+                onDismiss={() => setElevation(null)}
+                className="mb-4"
+              />
+            )}
+            <FailingRenewalsBanner
+              items={failingRenewals}
+              certs={certs}
+              className="mb-4"
+            />
             {attention && (
               <InlineAlert
                 tone={counts.expired > 0 || counts.unreadable > 0 ? 'danger' : 'warning'}
@@ -425,7 +609,7 @@ export function SslPage() {
                     <button
                       type="button"
                       className="font-medium text-ink underline-offset-2 hover:underline"
-                      onClick={resource.reload}
+                      onClick={reloadAll}
                     >
                       Try again
                     </button>
@@ -442,6 +626,9 @@ export function SslPage() {
                       const busyHere = renewing === cert.domain;
                       const unreadable = isUnreadable(cert.status);
                       const notIssued = cert.status === 'not_issued';
+                      const servedDiffers = servedCertificateDiffers(cert);
+                      const servedWarning =
+                        servedDiffers && cert.served?.fingerprintMatches === false;
                       return (
                         <li
                           key={cert.domain}
@@ -465,6 +652,29 @@ export function SslPage() {
                                 ) : (
                                   <>
                                     <span>Expires {formatDate(cert.expiry)}</span>
+                                    {servedDiffers && cert.served?.notAfter && (
+                                      <>
+                                        <span className="text-faint" aria-hidden="true">
+                                          ·
+                                        </span>
+                                        <span
+                                          className={cn(servedWarning && 'font-medium text-warn')}
+                                          title={
+                                            servedWarning
+                                              ? 'nginx is serving a different certificate than the file on disk.'
+                                              : 'nginx is serving this certificate.'
+                                          }
+                                        >
+                                          Served certificate expires on{' '}
+                                          {formatDate(cert.served.notAfter)}
+                                        </span>
+                                        {servedWarning && (
+                                          <Badge tone="warn">
+                                            Different from the certificate on disk
+                                          </Badge>
+                                        )}
+                                      </>
+                                    )}
                                     <span className="text-faint" aria-hidden="true">
                                       ·
                                     </span>
@@ -563,7 +773,7 @@ export function SslPage() {
           domains={domains.data ?? []}
           initialDomain={prefillDomain}
           onClose={closeIssue}
-          onIssued={() => resource.reload()}
+          onIssued={reloadAll}
         />
       )}
 
@@ -627,10 +837,15 @@ export function SslPage() {
               </BusyLine>
             )}
 
-            {renewRunPreflight && <PreflightResult preflight={renewRunPreflight} />}
+            {renewRunPreflight && (
+              <PreflightResult preflight={renewRunPreflight} onFixChallenge={setFixDomain} />
+            )}
+
+            {renewRunElevation && <ElevationCallout info={renewRunElevation} />}
 
             {renewRun.done &&
               (renewRun.error ? (
+                !renewRunElevation &&
                 !heardFor(renewRun.domain) && (
                   <IssuanceFailurePanel
                     value={renewRun.error}
@@ -642,6 +857,18 @@ export function SslPage() {
                   <IssuanceSuccessPanel result={renewRun.result} title="Certificate renewed" />
                 )
               ))}
+
+            {renewRunFixDomain && !renewRunPreflightHasFix && (
+              <div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setFixDomain(renewRunFixDomain)}
+                >
+                  Fix it
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </Modal>
@@ -685,6 +912,9 @@ export function SslPage() {
               const busy = Boolean(renewAllRun && !renewAllRun.done && !entry && !running);
               const failure = entry && !entry.success ? sslFailureFrom(entry) : null;
               const preflight = entry ? preflightFrom(entry) : null;
+              const entryFixDomain =
+                entry && !entry.success ? challengeFixDomain(entry, entry.domain) : null;
+              const entryPreflightHasFix = hasChallengeFixInPreflight(preflight);
               const expanded = !collapsedRows[domain];
               const summary = entry
                 ? entry.success
@@ -756,7 +986,13 @@ export function SslPage() {
                         </BusyLine>
                       ) : null}
 
-                      {preflight && <PreflightResult preflight={preflight} className="mt-2.5" />}
+                      {preflight && (
+                        <PreflightResult
+                          preflight={preflight}
+                          className="mt-2.5"
+                          onFixChallenge={setFixDomain}
+                        />
+                      )}
 
                       {entry && !entry.success && !heard && (
                         <div className="mt-2.5">
@@ -764,6 +1000,18 @@ export function SslPage() {
                             value={renewFailureValue(entry)}
                             title={`${entry.domain} was not renewed`}
                           />
+                        </div>
+                      )}
+
+                      {entryFixDomain && !entryPreflightHasFix && (
+                        <div className="mt-2">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setFixDomain(entryFixDomain)}
+                          >
+                            Fix it
+                          </Button>
                         </div>
                       )}
 
@@ -781,58 +1029,37 @@ export function SslPage() {
         )}
         {renewAllRun?.error != null && (
           <div className="mt-3">
-            <IssuanceFailurePanel value={renewAllRun.error} title="The renewal run failed" />
+            {renewAllElevation ? (
+              <ElevationCallout info={renewAllElevation} />
+            ) : (
+              <IssuanceFailurePanel value={renewAllRun.error} title="The renewal run failed" />
+            )}
           </div>
         )}
       </Modal>
 
-      <Modal
-        open={blockedDelete !== null}
-        onClose={() => setBlockedDelete(null)}
-        title={
-          blockedDelete
-            ? `${blockedDelete.domain} is still referenced`
-            : 'Certificate is still referenced'
-        }
-        description="Nothing was deleted. At least one nginx configuration file still points at this certificate."
-        size="md"
-        footer={
-          <Button variant="secondary" onClick={() => setBlockedDelete(null)}>
-            Close
-          </Button>
-        }
-      >
-        {blockedDelete && (
-          <div className="space-y-3">
-            <p className="text-xs text-muted">
-              Disable SSL on the domain that uses this certificate — or remove the matching
-              lines — then try deleting it again.
-            </p>
-            {blockedDelete.directory && (
-              <p className="break-all font-mono text-2xs text-faint">
-                {blockedDelete.directory}
-              </p>
-            )}
-            {blockedDelete.references.length > 0 && (
-              <ul className="space-y-2">
-                {blockedDelete.references.map((reference) => (
-                  <li
-                    key={`${reference.file}:${reference.line}`}
-                    className="rounded-md border border-line bg-raised/30 px-3 py-2"
-                  >
-                    <div className="break-all font-mono text-2xs font-medium text-ink">
-                      {reference.file}:{reference.line}
-                    </div>
-                    <pre className="mt-1 whitespace-pre-wrap break-all font-mono text-2xs text-muted">
-                      {reference.text}
-                    </pre>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </Modal>
+      <CertInUseDialog
+        state={certInUse}
+        certificates={certs ?? []}
+        onClose={() => setCertInUse(null)}
+        onRenew={renewInUse}
+        onDeleted={handleInUseDeleted}
+      />
+
+      <StopNginxDialog
+        request={stopRequest}
+        busy={stopBusy}
+        onCancel={() => {
+          if (!stopBusy) setStopRequest(null);
+        }}
+        onConfirm={() => void confirmStop()}
+      />
+
+      <ChallengeFixDialog
+        domain={fixDomain}
+        onClose={() => setFixDomain(null)}
+        onApplied={reloadAll}
+      />
     </>
   );
 }

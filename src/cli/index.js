@@ -56,13 +56,15 @@ function parseArgs(argv) {
     // any command module is loaded, and an unknown flag must still be
     // refused rather than silently ignored.
     'purge', 'yes',
+    // 1.4.10 CLI subcommands.
+    'json', 'allow-stop', 'all', 'overwrite', 'disable-distro-default',
     // With `service install`: what to do with an earlier Server-mode install's
     // data in C:\ProgramData\easy-devops when the Server-mode marker is gone.
     'adopt-existing-data', 'set-aside-existing-data',
   ]);
   // Options that take a value, so `--days 30` does not leave `30` looking
   // like a positional argument.
-  const valued = new Set(['days']);
+  const valued = new Set(['days', 'in-use', 'replacement', 'lines']);
   const flags = new Set();
   const unknown = [];
   const positionals = [];
@@ -137,6 +139,26 @@ Commands:
   uninstall         Remove Easy DevOps. Needs --purge to do anything.
   dashboard <action>
                     Actions: setup-code (issue a new first-run setup code)
+  domains <action>  Manage reverse-proxy domains.
+                    Actions: list, add, edit <name>, enable <name>,
+                    disable <name>, delete <name>
+  ssl <action>      Manage certificates.
+                    Actions: list, issue <domain>, renew <domain>,
+                    renew --all, delete <domain>
+  nginx <action>    Control nginx and the unknown-domain catch-all.
+                    Actions: status, start, stop, reload, test,
+                    reject-unknown on|off,
+                    config backups <file>, config restore <file> <id>
+  deploy <action>   Manage deployments.
+                    Actions: list, create, run <app>, rollback <app>,
+                    logs <app>, status <app>
+  processes <action>
+                    Manage PM2 processes.
+                    Actions: list, start <name>, stop <name>, restart <name>,
+                    logs <name>
+  notifications <action>
+                    Notification channels.
+                    Actions: list, test <channel>
 
 Options:
   --dash            Start the web dashboard in the foreground and print its
@@ -154,6 +176,24 @@ Options:
                     reclaimable (default 14).
   --yes             Answer the confirmations yes. For scripts;
                     "uninstall --purge" still prints what it will do.
+                    Never confirms stopping nginx (--allow-stop) or disabling
+                    a distribution default site (--disable-distro-default).
+  --json            Print one JSON document and nothing else; exit 0 or 1.
+  --allow-stop      With "ssl issue|renew": allow a brief nginx stop for the
+                    standalone ACME challenge. Never implied by --yes.
+  --all             With "ssl renew": renew every certificate expiring within
+                    30 days.
+  --overwrite       With "domains edit": replace a hand-edited nginx config
+                    (the manual version is kept as a backup first).
+  --disable-distro-default
+                    With "nginx reject-unknown on": back up and disable the
+                    distribution default site. Never implied by --yes.
+  --in-use <choice> With "ssl delete" on a certificate in use:
+                    renew | replace | remove-https | refuse.
+  --replacement <certificate>
+                    With "ssl delete --in-use=replace": the certificate that
+                    replaces the one being deleted.
+  --lines N         With "deploy logs" or "processes logs": number of lines.
   --adopt-existing-data
   --set-aside-existing-data
                     With "service install", when C:\ProgramData\easy-devops
@@ -184,6 +224,14 @@ Examples:
   ezz hub unlink --yes      Remove the pairing (the Hub keeps the server, offline)
   ezz cleanup               Show what can be reclaimed (nothing is deleted)
   ezz dashboard setup-code  Issue a new first-run setup code
+  ezz domains list          List reverse-proxy domains (--json for scripts)
+  ezz ssl list              List certificates, expiry and failing renewals
+  ezz nginx reject-unknown on
+                            Reject requests for unknown domains
+  ezz deploy list           List deployments (secrets are never printed)
+  ezz processes list        List PM2 processes
+  ezz processes boot-restore on|off|status   Restore PM2 apps after a server reboot (default on)
+  ezz notifications list    List notification channels
   npm run dev               Interactive menu against .dev-data
 
 `);
@@ -436,8 +484,32 @@ try {
   if (!skipsServiceHealth) await reportServiceHealth();
 
   if (flags.has('dash')) {
+    // G.2: prove this process can write the live nginx and SSL folders before
+    // the dashboard starts. A denied folder offers elevation in a terminal, or
+    // prints the exact fix and exits 1.
+    const { ensureConfigDirAccess } = await import('./commands/access.js');
+    const gate = await ensureConfigDirAccess({
+      args: process.argv.slice(2),
+      yes: flags.has('yes'),
+      json: flags.has('json'),
+      what: 'Starting the dashboard',
+    });
+    // An elevated copy took over: this one is done. Otherwise the dashboard
+    // still starts (as in 1.4.9): the fix was printed above, and every nginx
+    // or SSL action answers elevation_required with the same fix.
+    if (gate.handedOff) process.exit(0);
+    if (!gate.proceed) {
+      process.stdout.write('  Starting the dashboard anyway; nginx and SSL actions will show the fix above until it is applied.\n');
+    }
     const { runDashboard } = await import('./dash.js');
     await runDashboard();
+  } else if (['domains', 'ssl', 'nginx', 'deploy', 'processes', 'notifications'].includes(command)) {
+    const { runCommand } = await import('./commands/index.js');
+    process.exit(await runCommand(command, args, {
+      flags,
+      options,
+      argv: process.argv.slice(2),
+    }));
   } else if (command === 'system-info') {
     const { systemInfo } = await import('./menu.js');
     await systemInfo();

@@ -188,7 +188,32 @@ function renderCertRow(cert) {
  * @returns {Promise<Object>} Result object from issueCertificate()
  */
 export async function issueCert(domainName, options = {}) {
-  return issueCertificate(domainName, options);
+  return withStopConfirmation((allowStop) => issueCertificate(domainName, { ...options, allowStop }), options);
+}
+
+/**
+ * 1.4.10 G.8: issuance that would stop nginx returns
+ * `needs_stop_confirmation` instead. In this interactive menu the person is
+ * asked, default No; only a Yes retries with `allowStop: true`. Without a
+ * terminal nothing is asked and the refusal (with its fix) is returned.
+ */
+async function withStopConfirmation(invoke, options = {}) {
+  const first = await invoke(options.allowStop === true);
+  const needsStop = first?.code === 'needs_stop_confirmation' || first?.error?.code === 'needs_stop_confirmation';
+  if (!needsStop || options.allowStop === true || !process.stdin.isTTY || !process.stdout.isTTY) return first;
+  let approved = false;
+  try {
+    const answer = await inquirer.prompt([{
+      type: 'confirm',
+      name: 'stop',
+      message: `${first?.reason ?? first?.error?.cause ?? 'This needs nginx stopped briefly.'} Stop nginx for a few seconds?`,
+      default: false,
+    }]);
+    approved = answer?.stop === true;
+  } catch {
+    approved = false;
+  }
+  return approved ? invoke(true) : first;
 }
 
 /**
@@ -201,7 +226,7 @@ export async function issueCert(domainName, options = {}) {
  * than silently replaced by a single-name HTTP-01 certificate.
  */
 export async function renewCert(domainName, options = {}) {
-  return renewCertificate(domainName, options);
+  return withStopConfirmation((allowStop) => renewCertificate(domainName, { ...options, allowStop }), options);
 }
 
 /**

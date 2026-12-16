@@ -27,9 +27,12 @@
  * since the common case is "nothing happened".
  */
 
+import { createHash } from 'node:crypto';
 import {
   evaluateTransition,
   commitNotification,
+  getNotificationState,
+  setNotificationState,
   getEffectiveChannelIds,
   getAllDomainChannelIds,
 } from '../domainNotifier.js';
@@ -151,4 +154,106 @@ export async function dispatchTransition({
  */
 export function resolveChannelIds(domain, eventType) {
   return domain ? getEffectiveChannelIds(domain, eventType) : getAllDomainChannelIds(eventType);
+}
+
+/** Stable notification-state key for one event shape (type + subtype). */
+export function eventStateType(event) {
+  const type = event?.type ?? 'event';
+  const subtype = event?.subtype ?? event?.reason ?? 'default';
+  return `${type}:${subtype}`;
+}
+
+/**
+ * Sends a one-off event (not a state transition) at most once per dedupe key
+ * across processes and runs.
+ *
+ * The key lives on the event (`event.dedupeKey`, falling back to `event.id`).
+ * Urgent certificate-renewal failures include the run timestamp, so each run
+ * gets a fresh key and sends again; non-urgent failures use a stable key and
+ * are sent once until the state is cleared (on renewal success). The claim
+ * still serialises concurrent senders for the same key within one run.
+ *
+ * Order matches dispatchTransition(): claim → send → record → commit.
+ */
+export async function dispatchEvent({
+  event,
+  domain = event?.domain ?? null,
+  eventType = null,
+  channelIds = null,
+  emitLocal = null,
+  dataDir = undefined,
+  send = sendNotification,
+  now = Date.now(),
+} = {}) {
+  if (!event) {
+    return { sent: false, reason: 'no event', event: null, send: null, claimed: false, deduped: false };
+  }
+
+  const stateType = eventType ?? eventStateType(event);
+  const dedupeKey = event.dedupeKey ?? event.id ?? null;
+  if (dedupeKey) {
+    const previous = getNotificationState(domain, stateType);
+    if (previous?.notifiedFor === dedupeKey) {
+      return { sent: false, reason: 'already sent for this dedupe key', event, send: null, claimed: false, deduped: true };
+    }
+  }
+
+  const claimToken = dedupeKey
+    ? createHash('sha256').update(String(dedupeKey)).digest('hex').slice(0, 16)
+    : 'event';
+  const held = claim({ domain, eventType: stateType, status: claimToken, dataDir });
+  if (!held.ok) {
+    return {
+      sent: false,
+      reason: `another process has it: ${held.reason}`,
+      event,
+      send: null,
+      claimed: false,
+      deduped: true,
+    };
+  }
+
+  let result = null;
+  try {
+    const ids = channelIds ?? resolveChannelIds(domain, event.type);
+    result = await send(event, ids);
+    if (!result?.ok) {
+      held.release();
+      return {
+        sent: false,
+        reason: `delivery failed on every channel (${result?.failed?.length ?? 0} error(s)); will retry`,
+        event,
+        send: result,
+        claimed: true,
+        deduped: false,
+      };
+    }
+
+    if (dedupeKey) {
+      setNotificationState(domain, stateType, {
+        status: 'sent',
+        lastNotifiedAt: now,
+        notifiedFor: dedupeKey,
+      });
+    }
+    if (emitLocal) {
+      try {
+        emitLocal(event);
+      } catch (err) {
+        console.error('[dispatch] local emit failed:', err.message);
+      }
+    }
+    held.commit();
+    return { sent: true, reason: 'sent', event, send: result, claimed: true, deduped: false };
+  } catch (err) {
+    held.release();
+    return {
+      sent: false,
+      reason: `send threw: ${err.message}; will retry`,
+      event,
+      send: result,
+      claimed: true,
+      deduped: false,
+    };
+  }
 }

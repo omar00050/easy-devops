@@ -242,24 +242,30 @@ async function main() {
 
   {
     const challenge = challengeMock({
-      onGet: () => ({ ok: true, status: 301, body: '', headers: { location: 'https://cf.example.com/' } }),
+      onGet: ({ url }) => (/(?:127\.0\.0\.1|\[::1\])/.test(url)
+        ? { ok: false, status: null, body: '', error: 'ECONNREFUSED' }
+        : { ok: true, status: 301, body: '', headers: { location: 'https://redirect.example.com/' } }),
     });
     const outcome = await preflight.runPreflight('redirect.example.com', {
       deps: {
         ...dnsMock({ a: ['10.0.0.5'] }),
         ...challenge.deps,
+        httpsGet: async () => ({ ok: true, status: 200, body: 'not the token', headers: {} }),
         localAddresses: ['10.0.0.5'],
       },
     });
     const http = outcome.results.find((r) => r.id.startsWith('http:'));
-    check('an http -> https redirect fails the check', !outcome.ok && http?.status === 'fail');
+    check('an http -> https redirect that cannot serve the token fails the check',
+      !outcome.ok && http?.status === 'fail');
     check('and names Cloudflare Always Use HTTPS', /Always Use HTTPS/.test(http?.message ?? ''), http?.message);
     check('with the Cloudflare fix', /Cloudflare/.test(http?.fix ?? ''), http?.fix);
   }
 
   {
     const challenge = challengeMock({
-      onGet: () => ({ ok: true, status: 404, body: 'not here', headers: {} }),
+      onGet: ({ url, expected }) => (url.startsWith('http://127.0.0.1')
+        ? { ok: true, status: 200, body: expected, headers: {} }
+        : { ok: true, status: 404, body: 'not here', headers: {} }),
     });
     const outcome = await preflight.runPreflight('wrong.example.com', {
       deps: {
@@ -270,7 +276,8 @@ async function main() {
     });
     const http = outcome.results.find((r) => r.id.startsWith('http:'));
     check('a different server answering is a fail', !outcome.ok && http?.status === 'fail');
-    check('and says another server answers', /another server answers/.test(http?.message ?? ''), http?.message);
+    check('and says another server answers when this nginx serves the token on loopback',
+      /another server answers/.test(http?.message ?? ''), http?.message);
   }
 
   {

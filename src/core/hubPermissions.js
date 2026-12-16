@@ -349,6 +349,9 @@ export function permissionForCommand(command, payload = {}) {
         reload: 'nginx.reload',
         test: 'nginx.test',
       };
+      // Turning "reject unknown domains" on or off writes/removes the
+      // catch-all config file AND reloads nginx: both capabilities.
+      if (payload?.action === 'rejectUnknown') return ['nginx.config.edit', 'nginx.reload'];
       return fromMap(map, payload?.action);
     }
 
@@ -368,6 +371,22 @@ export function permissionForCommand(command, payload = {}) {
     }
 
     case 'hub:manageSSL': {
+      if (payload?.action === 'delete') {
+        const inUse = payload?.inUse;
+        if (inUse === 'remove-https' || inUse === 'replace') {
+          // Detaching a live domain from its certificate is a domain edit and
+          // needs a reload, not just permission to delete the files.
+          return ['ssl.delete', 'domains.edit', 'nginx.reload'];
+        }
+        return 'ssl.delete';
+      }
+      if (payload?.action === 'fixChallenge') {
+        // A preview shows a diff of config text (view); applying it writes the
+        // file and reloads nginx (edit + reload). Only an explicit true applies.
+        return payload?.confirm === true
+          ? ['nginx.config.edit', 'nginx.reload']
+          : 'nginx.config.view';
+      }
       const map = {
         renew: 'ssl.renew',
         renewAll: 'ssl.renewAll',
@@ -375,7 +394,6 @@ export function permissionForCommand(command, payload = {}) {
         // Suggestions include absolute certificate paths, so they use the
         // same path-disclosure permission as the nginx configuration view.
         suggest: 'nginx.config.view',
-        delete: 'ssl.delete',
       };
       return fromMap(map, payload?.action);
     }
@@ -425,6 +443,12 @@ export function permissionForCommand(command, payload = {}) {
         move: 'deploy.manage',
         getEnv: 'deploy.env',
         setEnv: 'deploy.env',
+        // Controlling a deployed app's own PM2 process is the same capability
+        // as controlling a process by name; the app id lets the Hub narrow it
+        // per app like the other per-app actions.
+        start: 'process.start',
+        stop: 'process.stop',
+        restart: 'process.restart',
       };
       return fromMap(map, action);
     }
@@ -438,7 +462,18 @@ export function permissionForCommand(command, payload = {}) {
       return 'nginx.config.view';
 
     case 'hub:saveConfig':
-      return 'nginx.config.edit';
+      // Previewing computes a diff and writes nothing, so it needs only the
+      // configuration view permission. Only an explicit boolean true previews.
+      return payload?.preview === true ? 'nginx.config.view' : 'nginx.config.edit';
+
+    case 'hub:configBackup': {
+      const map = {
+        list: 'nginx.config.view',
+        // Restoring writes the file and reloads nginx.
+        restore: ['nginx.config.edit', 'nginx.reload'],
+      };
+      return fromMap(map, payload?.action);
+    }
 
     case 'hub:getLogs':
       return 'nginx.logs.view';

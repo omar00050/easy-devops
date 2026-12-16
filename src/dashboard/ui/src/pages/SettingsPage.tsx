@@ -34,6 +34,7 @@ import {
 } from '../hooks/useResource';
 import { PageHeader } from '../components/layout/PageHeader';
 import { HubPanel } from '../components/settings/HubPanel';
+import { ServiceOperatorStatus } from '../components/settings/ServiceOperatorStatus';
 import { UpdatePanel } from '../components/settings/UpdatePanel';
 import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card';
 import { Badge } from '../components/ui/Badge';
@@ -77,6 +78,7 @@ interface GeneralDraft {
   acmeEmail: string;
   autoRenew: boolean;
   autoRenewDays: string;
+  pm2Restore: boolean;
   deployDir: string;
   ui: DashboardUi;
 }
@@ -99,6 +101,7 @@ function toGeneralDraft(settings: Settings): GeneralDraft {
     acmeEmail: settings.acmeEmail,
     autoRenew: settings.sslAutoRenew ?? true,
     autoRenewDays: String(settings.sslAutoRenewDays ?? AUTO_RENEW_FALLBACK.days),
+    pm2Restore: settings.pm2RestoreAfterReboot ?? true,
     deployDir: settings.deployDir ?? '',
     ui: settings.dashboardUi ?? 'classic',
   };
@@ -208,6 +211,8 @@ export function SettingsPage() {
   // A backend older than the setting does not send it; the control is hidden
   // rather than shown as something that would silently not save.
   const autoRenewSupported = settings.data?.sslAutoRenew !== undefined;
+  const pm2RestoreSupported = settings.data?.pm2RestoreAfterReboot !== undefined;
+  const pm2RestoreServerMode = service?.backgroundService.mode === 'server';
   const uiSupported = settings.data?.dashboardUi !== undefined;
   const autoRenewMin = settings.data?.sslAutoRenewDaysMin ?? AUTO_RENEW_FALLBACK.min;
   const autoRenewMax = settings.data?.sslAutoRenewDaysMax ?? AUTO_RENEW_FALLBACK.max;
@@ -235,7 +240,10 @@ export function SettingsPage() {
           (general.autoRenew !== (settings.data.sslAutoRenew ?? true) ||
             (general.autoRenew &&
               autoRenewDaysNumber !==
-                (settings.data.sslAutoRenewDays ?? AUTO_RENEW_FALLBACK.days)))))
+                (settings.data.sslAutoRenewDays ?? AUTO_RENEW_FALLBACK.days)))) ||
+        (pm2RestoreSupported &&
+          !pm2RestoreServerMode &&
+          general.pm2Restore !== (settings.data.pm2RestoreAfterReboot ?? true)))
   );
 
   const accessDirty = Boolean(
@@ -270,6 +278,9 @@ export function SettingsPage() {
               // renewal off must not require a valid number in a hidden field.
               ...(general.autoRenew ? { sslAutoRenewDays: autoRenewDaysNumber } : {}),
             }
+          : {}),
+        ...(pm2RestoreSupported && !pm2RestoreServerMode
+          ? { pm2RestoreAfterReboot: general.pm2Restore }
           : {}),
       });
       setNeedsRestart(result.needsRestart);
@@ -647,6 +658,21 @@ export function SettingsPage() {
                   )}
                 </div>
               )}
+              {pm2RestoreSupported && (
+                <div className="space-y-4 border-t border-line pt-5">
+                  <Switch
+                    checked={general.pm2Restore}
+                    onChange={(checked) => setGeneral({ ...general, pm2Restore: checked })}
+                    disabled={pm2RestoreServerMode}
+                    label="Restore PM2 apps after a server reboot"
+                    description={
+                      pm2RestoreServerMode
+                        ? 'Not used in Windows Server mode: the service account cannot reach your PM2; planned for 1.4.11 with the operator helper.'
+                        : 'Brings your saved PM2 apps back on the first start of the Easy DevOps daemon after the server boots. Later restarts never restore, so apps you stopped stay stopped.'
+                    }
+                  />
+                </div>
+              )}
             </CardBody>
             <CardFooter>
               <span className="text-2xs text-faint">
@@ -699,7 +725,7 @@ export function SettingsPage() {
                 </Link>
               }
             />
-            <CardBody>
+            <CardBody className="space-y-4">
               <ContentTransition
                 transitionKey="service"
                 ready={service != null || serviceError != null}
@@ -779,6 +805,7 @@ export function SettingsPage() {
                   </div>
                 ) : null}
               </ContentTransition>
+              <ServiceOperatorStatus service={service} />
             </CardBody>
           </Card>
         </div>

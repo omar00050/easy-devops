@@ -28,9 +28,12 @@ import {
   CHALLENGE_STEPS,
   PRELUDE_STEPS,
   TAIL_STEPS,
+  challengeFixCheck,
   emitSslProgress,
+  failMockChallengeFix,
   failMockPreflight,
   isCloudflareRedirectExample,
+  mockChallengeDiff,
   mockOpId,
   mockPreflight,
   playMockStages,
@@ -63,6 +66,7 @@ import type {
   DomainNotifications,
   HubStatus,
   HubAgentStateEvent,
+  NginxBackup,
   NginxStatus,
   NotificationChannel,
   PermissionMap,
@@ -86,6 +90,10 @@ export type MockScenario =
   | 'service-not-installed'
   | 'service-elevation'
   | 'service-pending'
+  | 'service-operator-access'
+  | 'nginx-reject-on'
+  | 'nginx-reject-conflict'
+  | 'nginx-elevation'
   | 'update-elevation'
   | 'login'
   | 'setup'
@@ -100,6 +108,10 @@ const SCENARIOS: MockScenario[] = [
   'service-not-installed',
   'service-elevation',
   'service-pending',
+  'service-operator-access',
+  'nginx-reject-on',
+  'nginx-reject-conflict',
+  'nginx-elevation',
   'update-elevation',
   'login',
   'setup',
@@ -125,6 +137,21 @@ interface MockRateLimit {
   blockedUntil: number | null;
 }
 
+interface MockBackup extends NginxBackup {
+  content: string;
+}
+
+interface MockRejectUnknownState {
+  enabled: boolean;
+  setting: boolean;
+  notice: boolean;
+  mode: 'reject_handshake' | 'self_signed' | null;
+  conflicts: Array<{ file: string; port: number; line: number; distroDefault: boolean }>;
+  hosts: Array<{ host: string; count: number; lastSeen: string }>;
+  source: string;
+  note: string;
+}
+
 interface MockState {
   scenario: MockScenario;
   authenticated: boolean;
@@ -146,6 +173,10 @@ interface MockState {
    *  first (StrictMode-doubled) reads all see the unfinished-probe shape. */
   pendingUntil: number | null;
   settings: Settings;
+  handEditedDomains: string[];
+  nginxBackups: Record<string, MockBackup[]>;
+  challengeFixed: string[];
+  rejectUnknown: MockRejectUnknownState;
   /** Whether /etc/sudoers.d/easy-devops is installed and working. */
   permissionsConfigured: boolean;
   hub: HubStatus;
@@ -301,7 +332,132 @@ function serviceForScenario(scenario: MockScenario): ServiceStatus {
     };
   }
 
+  if (scenario === 'service-operator-access') {
+    service.configDirAccess = {
+      ok: false,
+      failures: [{ dir: 'C:\\nginx', status: 'denied', code: 'EACCES', op: 'write' }],
+      results: [{ dir: 'C:\\nginx', status: 'denied', code: 'EACCES', op: 'write' }],
+      fix: 'Run the same command from an Administrator PowerShell (ezz --dash), or once: ezz service repair from an Administrator PowerShell, which gives your account access.',
+    };
+    service.operatorConfigAccess = {
+      ok: false,
+      dirs: [
+        {
+          dir: 'C:\\nginx',
+          status: 'failed',
+          reason: 'the grant failed: access is denied',
+          restored: true,
+        },
+        {
+          dir: 'C:\\ssl',
+          status: 'failed',
+          reason: 'the grant failed: access is denied',
+          restored: true,
+        },
+      ],
+      fix: 'Run ezz service repair from an Administrator PowerShell.',
+      at: new Date().toISOString(),
+    };
+    service.pm2Boot = 'pm2-startup';
+  }
+
   return service;
+}
+
+function seedRejectUnknown(scenario: MockScenario): MockRejectUnknownState {
+  const hosts = [
+    { host: 'unknown.example.net', count: 14, lastSeen: isoDaysFromNow(-0.2) },
+    { host: 'scanner.invalid', count: 3, lastSeen: isoDaysFromNow(-1.4) },
+  ];
+  if (scenario === 'nginx-reject-on') {
+    return {
+      enabled: true,
+      setting: true,
+      notice: false,
+      mode: 'reject_handshake',
+      conflicts: [],
+      hosts,
+      source: '/etc/nginx/logs/easy-devops-unknown.log',
+      note: '',
+    };
+  }
+  if (scenario === 'nginx-reject-conflict') {
+    return {
+      enabled: false,
+      setting: false,
+      notice: true,
+      mode: null,
+      conflicts: [
+        {
+          file: '/etc/nginx/conf.d/custom-default.conf',
+          port: 80,
+          line: 2,
+          distroDefault: false,
+        },
+      ],
+      hosts,
+      source: '/var/log/nginx/access.log',
+      note: '',
+    };
+  }
+  return {
+    enabled: false,
+    setting: false,
+    notice: true,
+    mode: null,
+    conflicts: [
+      {
+        file: '/etc/nginx/sites-enabled/default',
+        port: 80,
+        line: 2,
+        distroDefault: true,
+      },
+    ],
+    hosts,
+    source: '/var/log/nginx/access.log',
+    note: '',
+  };
+}
+
+function seedMockBackups(configs: Record<string, string>): Record<string, MockBackup[]> {
+  const appConfig = configs['app.example.com.conf'] ?? '';
+  const brokenConfig = configs['broken.example.com.conf'] ?? '';
+  return {
+    'app.example.com.conf': [
+      {
+        id: '2026-12-14T10-00-00-000Z-a1b2c3',
+        path: '/var/lib/easy-devops/nginx-backups/app.example.com.conf-a1b2c3d4/2026-12-14T10-00-00-000Z-a1b2c3.conf',
+        reason: 'editor',
+        at: isoDaysFromNow(-1),
+        size: appConfig.length,
+        sha256: 'a1b2c3d4e5f6',
+        content: appConfig.replace(
+          'proxy_pass http://127.0.0.1:3000;',
+          'proxy_pass http://127.0.0.1:3001;'
+        ),
+      },
+      {
+        id: '2026-12-12T08-30-00-000Z-d4e5f6',
+        path: '/var/lib/easy-devops/nginx-backups/app.example.com.conf-a1b2c3d4/2026-12-12T08-30-00-000Z-d4e5f6.conf',
+        reason: 'domain-save',
+        at: isoDaysFromNow(-3),
+        size: appConfig.length,
+        sha256: 'd4e5f6a1b2c3',
+        content: appConfig.replace('gzip on;', 'gzip off;'),
+      },
+    ],
+    'broken.example.com.conf': [
+      {
+        id: '2026-12-13T09-15-00-000Z-b2c3d4',
+        path: '/var/lib/easy-devops/nginx-backups/broken.example.com.conf-b2c3d4e5/2026-12-13T09-15-00-000Z-b2c3d4.conf',
+        reason: 'editor',
+        at: isoDaysFromNow(-2),
+        size: brokenConfig.length,
+        sha256: 'b2c3d4e5f6a1',
+        content: brokenConfig,
+      },
+    ],
+  };
 }
 
 function createState(scenario: MockScenario): MockState {
@@ -311,9 +467,24 @@ function createState(scenario: MockScenario): MockState {
   const settings = seedSettings();
 
   const authenticated =
-    scenario === 'dashboard' || scenario === 'none' || scenario.startsWith('service-');
+    scenario === 'dashboard' ||
+    scenario === 'none' ||
+    scenario.startsWith('service-') ||
+    scenario.startsWith('nginx-');
   const firstRun =
     scenario === 'setup' || scenario === 'setupcode' || scenario === 'setupcode-expired';
+  const certs = seedCertificates();
+  const configs = seedNginxConfigs();
+  const service = serviceForScenario(scenario);
+  service.failingRenewals = certs
+    .filter((cert) => cert.renewal?.lastResult === 'failed')
+    .map((cert) => ({
+      domain: cert.domain,
+      lastError: cert.renewal?.lastError ?? null,
+      failures: cert.renewal?.failures ?? 0,
+      lastAttemptAt: cert.renewal?.lastAttemptAt ?? null,
+      lastResult: cert.renewal?.lastResult ?? null,
+    }));
 
   return {
     scenario,
@@ -326,20 +497,27 @@ function createState(scenario: MockScenario): MockState {
       setup: { failures: 0, blockedUntil: null },
     },
     domains,
-    certs: seedCertificates(),
+    certs,
     channels: seedChannels(),
     nginx: seedNginxStatus(),
-    configs: seedNginxConfigs(),
+    configs,
     errorLog: seedErrorLog(),
     accessLog: seedAccessLog(),
     processes: { ...seedProcesses(), apps },
-    service: serviceForScenario(scenario),
+    service,
     pendingUntil: scenario === 'service-pending' ? Date.now() + 1_200 : null,
     settings: {
       ...settings,
       dashboardAuth: scenario === 'none' ? 'none' : 'password',
       canUseNoPassword: true,
+      platform: (scenario === 'service-operator-access'
+        ? 'win32'
+        : settings.platform) as Settings['platform'],
     },
+    handEditedDomains: ['blog.example.com'],
+    nginxBackups: seedMockBackups(configs),
+    challengeFixed: [],
+    rejectUnknown: seedRejectUnknown(scenario),
     permissionsConfigured: false,
     hub: seedHub(permissions),
     update: {
@@ -377,6 +555,11 @@ function getState(): MockState {
     if (raw) {
       const parsed = JSON.parse(raw) as MockState;
       if (parsed && parsed.scenario === scenario) {
+        parsed.handEditedDomains ??= ['blog.example.com'];
+        parsed.nginxBackups ??= seedMockBackups(parsed.configs ?? {});
+        parsed.challengeFixed ??= [];
+        parsed.rejectUnknown ??= seedRejectUnknown(scenario);
+        parsed.settings.pm2RestoreAfterReboot ??= true;
         state = parsed;
         return state;
       }
@@ -530,12 +713,143 @@ function certStatus(daysLeft: number | null): Certificate['status'] {
 
 function upsertCertificate(s: MockState, name: string, days = 90): void {
   const daysLeft = days;
+  const expiry = isoDaysFromNow(days);
   s.certs = s.certs.filter((c) => c.domain !== name);
   s.certs.push({
     domain: name,
-    expiry: isoDaysFromNow(days),
+    expiry,
     daysLeft,
     status: certStatus(daysLeft),
+    renewal: { lastResult: 'renewed', lastError: null, failures: 0, lastAttemptAt: Date.now() },
+    served: { notAfter: expiry, fingerprintMatches: true },
+  });
+}
+
+function failingFromState(s: MockState) {
+  return s.certs
+    .filter((cert) => cert.renewal?.lastResult === 'failed')
+    .map((cert) => ({
+      domain: cert.domain,
+      lastError: cert.renewal?.lastError ?? null,
+      failures: cert.renewal?.failures ?? 0,
+      lastAttemptAt: cert.renewal?.lastAttemptAt ?? null,
+      lastResult: cert.renewal?.lastResult ?? null,
+    }));
+}
+
+function mockSslBase(s: MockState): string {
+  return s.settings.sslDir
+    .replace(/\\/g, '/')
+    .replace(/\/{2,}/g, '/')
+    .replace(/\/+$/, '');
+}
+
+function domainsUsingCertMock(s: MockState, name: string): string[] {
+  const base = mockSslBase(s);
+  const needle = `${base}/${name}/`;
+  return s.domains
+    .filter((domain) => domain.enabled !== false && domain.ssl?.enabled)
+    .filter((domain) => {
+      const certPath = (
+        domain.ssl.certPath || `${base}/${domain.name}/fullchain.pem`
+      )
+        .replace(/\\/g, '/')
+        .replace(/\/{2,}/g, '/');
+      const keyPath = (domain.ssl.keyPath || `${base}/${domain.name}/privkey.pem`)
+        .replace(/\\/g, '/')
+        .replace(/\/{2,}/g, '/');
+      if (certPath.includes(needle) || keyPath.includes(needle)) return true;
+      return !domain.ssl.certPath && domain.name === name;
+    })
+    .map((domain) => domain.name);
+}
+
+function pushMockBackup(
+  s: MockState,
+  filename: string,
+  content: string,
+  reason: string
+): MockBackup | null {
+  if (content === undefined) return null;
+  const at = new Date().toISOString();
+  const suffix = Math.floor(Math.random() * 0xffffff)
+    .toString(16)
+    .padStart(6, '0');
+  const id = `${at.replace(/[:.]/g, '-')}-${suffix}`;
+  const backup: MockBackup = {
+    id,
+    path: `/var/lib/easy-devops/nginx-backups/${filename}/${id}.conf`,
+    reason,
+    at,
+    size: content.length,
+    sha256: 'mock-sha256',
+    content,
+  };
+  s.nginxBackups[filename] = [backup, ...(s.nginxBackups[filename] ?? [])].slice(0, 20);
+  return backup;
+}
+
+function publicBackups(s: MockState, filename: string): NginxBackup[] {
+  return (s.nginxBackups[filename] ?? []).map((backup) => ({
+    id: backup.id,
+    path: backup.path,
+    reason: backup.reason,
+    at: backup.at,
+    size: backup.size,
+    sha256: backup.sha256,
+  }));
+}
+
+function mockConfigDiff(oldText: string, newText: string, filename: string): string {
+  if (oldText === newText) return '';
+  const oldLines = oldText.split(/\r?\n/);
+  const newLines = newText.split(/\r?\n/);
+  let start = 0;
+  while (
+    start < oldLines.length &&
+    start < newLines.length &&
+    oldLines[start] === newLines[start]
+  ) {
+    start += 1;
+  }
+  let oldEnd = oldLines.length;
+  let newEnd = newLines.length;
+  while (
+    oldEnd > start &&
+    newEnd > start &&
+    oldLines[oldEnd - 1] === newLines[newEnd - 1]
+  ) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+  const out = [
+    `--- ${filename}`,
+    `+++ ${filename}`,
+    `@@ -${start + 1},${oldLines.length} +${start + 1},${newLines.length} @@`,
+    ...oldLines.slice(Math.max(0, start - 3), start).map((line) => ` ${line}`),
+    ...oldLines.slice(start, oldEnd).map((line) => `-${line}`),
+    ...newLines.slice(start, newEnd).map((line) => `+${line}`),
+    ...oldLines.slice(oldEnd, oldEnd + 3).map((line) => ` ${line}`),
+  ];
+  return out.join('\n');
+}
+
+function mockElevationFailure(): never {
+  fail(403, 'elevation_required', {
+    code: 'elevation_required',
+    message: 'EACCES: permission denied writing the nginx configuration folder.',
+    command: 'ezz --dash',
+    shell: 'Administrator PowerShell',
+    fix: 'Run the same command from an Administrator PowerShell (ezz --dash), or once: ezz service repair from an Administrator PowerShell, which gives your account access.',
+  });
+}
+
+function mockNeedsStop(name: string, opId: string): never {
+  fail(409, 'needs_stop_confirmation', {
+    code: 'needs_stop_confirmation',
+    reason: `Standalone mode stops nginx for a few seconds to answer the ACME HTTP-01 challenge for ${name}.`,
+    fix: 'Confirm the brief nginx stop (SSL page → Renew, confirm the brief stop; CLI: pass --allow-stop; API: allowStop: true), then retry.',
+    opId,
   });
 }
 
@@ -923,20 +1237,42 @@ function handle(
 
     if (!suffix && method === 'PUT') {
       if (!existing) fail(404, `Domain not found: ${name}`);
+      if (s.handEditedDomains.includes(name) && data.overwrite !== true) {
+        fail(409, 'hand_edited', {
+          code: 'hand_edited',
+          message:
+            `The nginx config for ${name} (/etc/nginx/conf.d/${name}.conf) was edited by hand. ` +
+            'To keep your changes, copy the manual version or keep it as a backup and edit the ' +
+            'domain settings there; to replace it with the generated config, save with ' +
+            'overwrite: true (the manual version is backed up first).',
+          fix:
+            'Save with overwrite: true to replace the generated config, or keep the manual version (it is backed up first).',
+        });
+      }
+      const { overwrite: _overwrite, ...domainData } = data;
       const merged: Domain = {
         ...existing,
-        ...(data as Partial<Domain>),
+        ...(domainData as Partial<Domain>),
         name,
         updatedAt: new Date().toISOString(),
-        ssl: { ...existing.ssl, ...asRecord(data.ssl) },
-        performance: { ...existing.performance, ...asRecord(data.performance) },
-        security: { ...existing.security, ...asRecord(data.security) },
-        advanced: { ...existing.advanced, ...asRecord(data.advanced) },
-        notifications: data.notifications
-          ? normaliseNotifications(data.notifications)
+        ssl: { ...existing.ssl, ...asRecord(domainData.ssl) },
+        performance: { ...existing.performance, ...asRecord(domainData.performance) },
+        security: { ...existing.security, ...asRecord(domainData.security) },
+        advanced: { ...existing.advanced, ...asRecord(domainData.advanced) },
+        notifications: domainData.notifications
+          ? normaliseNotifications(domainData.notifications)
           : existing.notifications,
       };
       sslShapeCheck(s, merged);
+      if (s.handEditedDomains.includes(name) && data.overwrite === true) {
+        s.handEditedDomains = s.handEditedDomains.filter((entry) => entry !== name);
+        pushMockBackup(
+          s,
+          `${name}.conf`,
+          s.configs[`${name}.conf`] ?? '',
+          'overwrite-hand-edited'
+        );
+      }
       s.domains[index] = merged;
       persist();
       return merged;
@@ -955,12 +1291,27 @@ function handle(
   // ── SSL ───────────────────────────────────────────────────────────────────
   if (path === '/ssl' && method === 'GET') return s.certs;
 
+  if (path === '/ssl/failing-renewals' && method === 'GET') {
+    return { failingRenewals: failingFromState(s) };
+  }
+
   if (path === '/ssl/create' && method === 'POST') {
     const input = data as unknown as SslCreateInput;
     const name = String(input.domain ?? '').trim();
     if (!name) fail(400, 'domain is required');
     const opId = mockOpId(input.opId);
     const startedAt = Date.now();
+
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    if (name.startsWith('challenge.')) {
+      return failMockChallengeFix(opId, name, startedAt);
+    }
+    if (
+      (name.startsWith('standalone.') || name.includes('stopnginx')) &&
+      input.allowStop !== true
+    ) {
+      mockNeedsStop(name, opId);
+    }
 
     if (input.validationMethod === 'dns') {
       const token = Math.random().toString(36).slice(2, 12);
@@ -1081,6 +1432,13 @@ function handle(
     if (!s.certs.some((c) => c.domain === name)) fail(404, `Domain '${name}' not found`);
     const opId = mockOpId(data.opId);
     const startedAt = Date.now();
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    if (name === 'api.example.com' && data.allowStop !== true) {
+      mockNeedsStop(name, opId);
+    }
+    if (name === 'legacy.example.com' && !s.challengeFixed.includes(name)) {
+      return failMockChallengeFix(opId, name, startedAt);
+    }
     // Renewal plays the same nine stages; the mock keeps it a little shorter.
     return playMockStages(
       opId,
@@ -1109,13 +1467,68 @@ function handle(
   if (path === '/ssl/renew-all' && method === 'POST') {
     const opId = mockOpId(data.opId);
     const startedAt = Date.now();
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
     const expiring = s.certs.filter((c) => c.daysLeft !== null && c.daysLeft < 30);
+    if (
+      data.allowStop !== true &&
+      expiring.some((cert) => cert.domain === 'api.example.com')
+    ) {
+      const reason =
+        'Standalone mode stops nginx for a few seconds to answer the ACME HTTP-01 challenge for api.example.com.';
+      const fix =
+        'Confirm the brief nginx stop (SSL page → Renew, confirm the brief stop; CLI: pass --allow-stop; API: allowStop: true), then retry.';
+      fail(409, 'needs_stop_confirmation', {
+        code: 'needs_stop_confirmation',
+        reason,
+        fix,
+        opId,
+        results: [
+          {
+            domain: 'api.example.com',
+            opId,
+            success: false,
+            certPath: null,
+            keyPath: null,
+            error: 'needs_stop_confirmation',
+            code: 'needs_stop_confirmation',
+            reason,
+            fix,
+          },
+        ],
+      });
+    }
 
     // One domain at a time, exactly like the server: every frame shares the
     // request's opId and is told apart by its domain.
     return (async () => {
       const results = [];
       for (const cert of expiring) {
+        if (
+          cert.domain === 'legacy.example.com' &&
+          !s.challengeFixed.includes(cert.domain)
+        ) {
+          const check = challengeFixCheck(cert.domain);
+          results.push({
+            domain: cert.domain,
+            opId,
+            success: false,
+            certPath: null,
+            keyPath: null,
+            error: {
+              step: 'preflight',
+              stage: 'preflight',
+              cause: check.message,
+              fix: check.fix,
+              fixId: 'add-challenge-location',
+              file: check.file,
+              reason: check.reason,
+            },
+            detail: check.message,
+            preflight: [check],
+            summary: 'Preflight checks failed.',
+          });
+          continue;
+        }
         await playMockStages(
           opId,
           cert.domain,
@@ -1140,31 +1553,155 @@ function handle(
           summary: 'Renewed over HTTP-01 with nginx serving the challenge.',
         });
       }
+      persist();
       return results;
     })();
+  }
+
+  const fixChallengeMatch = /^\/ssl\/fix-challenge\/([^/]+)$/.exec(path);
+  if (fixChallengeMatch && method === 'POST') {
+    const name = decodeURIComponent(fixChallengeMatch[1]);
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    const confirm = data.confirm === true;
+    const file = `/etc/nginx/conf.d/${name}.conf`;
+    const fixed = s.challengeFixed.includes(name);
+    const diff = fixed ? '' : mockChallengeDiff(name);
+    if (!confirm) {
+      return { diff, file, mode: 'insert', changed: !fixed };
+    }
+    if (!fixed) {
+      s.challengeFixed.push(name);
+      persist();
+    }
+    return {
+      ok: true,
+      diff,
+      file,
+      backupId: fixed ? null : `2026-12-15T12-00-00-000Z-${Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0')}`,
+      error: null,
+    };
   }
 
   const deleteSslMatch = /^\/ssl\/([^/]+)$/.exec(path);
   if (deleteSslMatch && method === 'DELETE') {
     const name = decodeURIComponent(deleteSslMatch[1]);
     if (!s.certs.some((c) => c.domain === name)) fail(404, `Certificate '${name}' not found`);
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
 
-    const base = s.settings.sslDir
-      .replace(/\\/g, '/')
-      .replace(/\/{2,}/g, '/')
-      .replace(/\/+$/, '');
+    const base = mockSslBase(s);
     const directory = `${base}/${name}`;
     const references = certConfigReferences(s, name);
+    const usedBy = domainsUsingCertMock(s, name);
+    const inUse = usedBy.length > 0 || references.length > 0;
+    const mode = String(data.inUse ?? query?.inUse ?? 'refuse');
+    const replacement =
+      typeof data.replacement === 'string'
+        ? data.replacement
+        : typeof query?.replacement === 'string'
+          ? query.replacement
+          : null;
 
-    if (references.length > 0) {
-      fail(409, 'certificate is still referenced by nginx', {
-        error: 'cert_in_use',
+    if (mode !== 'refuse' && mode !== 'replace' && mode !== 'remove-https') {
+      fail(400, 'invalid_option', { code: 'invalid_option', message: `Unknown inUse option: ${mode}` });
+    }
+
+    if (inUse && mode === 'refuse') {
+      fail(409, 'cert_in_use', {
+        code: 'cert_in_use',
         directory,
+        usedBy,
+        domains: usedBy,
+        choices: ['renew', 'replace', 'remove-https'],
         references,
         hint:
           'At least one nginx config still points at this certificate. ' +
-          'Disable SSL on those domains (or remove the lines) before deleting it.',
+          'Renew it, replace it with another certificate, or remove HTTPS from those domains; ' +
+          'or pass inUse: "refuse" | "remove-https" | "replace" explicitly.',
       });
+    }
+
+    if (inUse && mode === 'replace') {
+      const replacementEntry = replacement
+        ? s.certs.find((cert) => cert.domain === replacement)
+        : null;
+      let detail: string | null = null;
+      if (!replacement) detail = 'No replacement certificate was named.';
+      else if (replacement === name)
+        detail = 'The replacement must be a different certificate from the one being deleted.';
+      else if (
+        !replacementEntry ||
+        replacementEntry.status === 'not_issued' ||
+        replacementEntry.status === 'unreadable'
+      )
+        detail = `No usable certificate named ${replacement} exists on this server.`;
+      if (detail) {
+        fail(409, 'replacement_mismatch', {
+          code: 'replacement_mismatch',
+          domain: name,
+          directory,
+          replacement: replacement || null,
+          uncovered: usedBy,
+          mismatches: usedBy.map((domain) => ({ domain, uncovered: [domain] })),
+          message: `${detail} Choose another certificate; nothing was changed and ${name} was kept.`,
+        });
+      }
+      const covered = (domain: string) =>
+        domain === replacement ||
+        domain === `www.${replacement}` ||
+        replacement === `www.${domain}`;
+      const uncovered = usedBy.filter((domain) => !covered(domain));
+      if (uncovered.length > 0) {
+        fail(409, 'replacement_mismatch', {
+          code: 'replacement_mismatch',
+          domain: name,
+          directory,
+          replacement,
+          uncovered,
+          mismatches: uncovered.map((domain) => ({ domain, uncovered: [domain] })),
+          message:
+            `The replacement certificate ${replacement} does not cover: ${uncovered.join(', ')}. ` +
+            `Choose a certificate that covers every name; nothing was changed and ${name} was kept.`,
+        });
+      }
+      for (const domain of s.domains) {
+        if (!usedBy.includes(domain.name)) continue;
+        domain.ssl = {
+          ...domain.ssl,
+          enabled: true,
+          certPath: `${base}/${replacement}/fullchain.pem`,
+          keyPath: `${base}/${replacement}/privkey.pem`,
+        };
+        domain.updatedAt = new Date().toISOString();
+      }
+      s.certs = s.certs.filter((c) => c.domain !== name);
+      persist();
+      return { deleted: name, directory, action: 'replace', changedDomains: usedBy };
+    }
+
+    if (inUse && mode === 'remove-https') {
+      const handEdited = usedBy
+        .map((domain) => `${domain}.conf`)
+        .filter((file) => (s.configs[file] ?? '').includes('# hand-edited'));
+      if (handEdited.length > 0) {
+        fail(409, 'hand_edited', {
+          code: 'hand_edited',
+          domain: name,
+          directory,
+          files: handEdited,
+          details: handEdited.map((file) => ({ file, domain: file.replace(/\.conf$/, ''), reason: 'edited by hand' })),
+          message:
+            `These nginx config files were edited by hand or are not managed by Easy DevOps: ${handEdited.join(', ')}. ` +
+            'Edit them by hand or restore a managed version, then try again; nothing was changed.',
+        });
+      }
+      for (const domain of s.domains) {
+        if (!usedBy.includes(domain.name)) continue;
+        domain.ssl = { ...domain.ssl, enabled: false };
+        domain.updatedAt = new Date().toISOString();
+      }
+      s.certs = s.certs.filter((c) => c.domain !== name);
+      persist();
+      return { deleted: name, directory, action: 'remove-https', changedDomains: usedBy };
     }
 
     s.certs = s.certs.filter((c) => c.domain !== name);
@@ -1179,6 +1716,127 @@ function handle(
 
   if (path === '/nginx/logs' && method === 'GET') return { lines: s.errorLog };
 
+  const previewMatch = /^\/nginx\/config\/([^/]+)\/preview$/.exec(path);
+  if (previewMatch && method === 'POST') {
+    const filename = decodeURIComponent(previewMatch[1]);
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    const content = String(data.content ?? '');
+    const exists = Object.prototype.hasOwnProperty.call(s.configs, filename);
+    const oldText = exists ? s.configs[filename] : '';
+    const domainName = filename.endsWith('.conf') ? filename.slice(0, -5) : null;
+    const status = !exists || !domainName
+      ? null
+      : s.handEditedDomains.includes(domainName)
+        ? 'hand-edited'
+        : s.domains.some((domain) => domain.name === domainName)
+          ? 'managed'
+          : null;
+    return { diff: mockConfigDiff(oldText, content, filename), exists, status };
+  }
+
+  const backupsMatch = /^\/nginx\/config\/([^/]+)\/backups$/.exec(path);
+  if (backupsMatch && method === 'GET') {
+    const filename = decodeURIComponent(backupsMatch[1]);
+    return publicBackups(s, filename);
+  }
+
+  const restoreMatch = /^\/nginx\/config\/([^/]+)\/restore$/.exec(path);
+  if (restoreMatch && method === 'POST') {
+    const filename = decodeURIComponent(restoreMatch[1]);
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    const id = typeof data.id === 'string' ? data.id.trim() : '';
+    const backup = (s.nginxBackups[filename] ?? []).find((entry) => entry.id === id);
+    if (!backup) {
+      fail(400, `That backup no longer exists for ${filename}; choose another from the list.`);
+    }
+    const current = s.configs[filename];
+    const replacementBackup =
+      current === undefined ? null : pushMockBackup(s, filename, current, 'restore');
+    s.configs[filename] = backup.content;
+    persist();
+    return {
+      success: true,
+      output: nginxTestOutput(),
+      backupId: replacementBackup?.id ?? null,
+      reloaded: true,
+    };
+  }
+
+  if (path === '/nginx/reject-unknown' && method === 'GET') {
+    const state = s.rejectUnknown;
+    return {
+      enabled: state.enabled,
+      setting: state.setting,
+      notice: state.notice,
+      mode: state.mode,
+      conflicts: state.conflicts,
+      nginxVersion: s.nginx.version ? `nginx/${s.nginx.version}` : 'nginx/1.26.2',
+      unknownHostsSeen: { hosts: state.hosts, source: state.source, note: state.note },
+      hosts: state.hosts,
+      source: state.source,
+      note: state.note,
+    };
+  }
+
+  if (path === '/nginx/reject-unknown' && method === 'POST') {
+    if (typeof data.enabled !== 'boolean') fail(400, 'enabled must be true or false');
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    const enabled = data.enabled === true;
+    const state = s.rejectUnknown;
+
+    if (enabled) {
+      const conflicts = state.conflicts ?? [];
+      const nonDistro = conflicts.filter((entry) => !entry.distroDefault);
+      if (nonDistro.length > 0) {
+        const files = [...new Set(nonDistro.map((entry) => entry.file))];
+        fail(409, 'default_server_conflict', {
+          code: 'default_server_conflict',
+          conflicts,
+          message: 'Another default_server already exists in the nginx configuration.',
+          fix: `Remove or change the other default_server blocks, then try again. Conflicting file(s): ${files.join(', ')}.`,
+        });
+      }
+      const distroFiles = [
+        ...new Set(
+          conflicts.filter((entry) => entry.distroDefault).map((entry) => entry.file)
+        ),
+      ];
+      if (distroFiles.length > 0 && data.confirmDisableDistroDefault !== true) {
+        fail(409, 'needs_confirmation', {
+          code: 'needs_confirmation',
+          file: distroFiles[0],
+          conflicts,
+          message: 'The distribution default site also claims default_server.',
+          fix: `${distroFiles[0]} is the distribution default site. Retry with confirmDisableDistroDefault: true to back it up and disable it; the original is never deleted.`,
+        });
+      }
+      state.enabled = true;
+      state.setting = true;
+      state.notice = false;
+      state.mode = 'reject_handshake';
+      state.conflicts = [];
+      state.source = '/etc/nginx/logs/easy-devops-unknown.log';
+      persist();
+      return {
+        ok: true,
+        enabled: true,
+        mode: 'reject_handshake',
+        file: '/etc/nginx/conf.d/00-easy-devops-catchall.conf',
+        logPath: '/etc/nginx/logs/easy-devops-unknown.log',
+        disabledDistroDefaults:
+          distroFiles.length > 0
+            ? distroFiles.map((file) => ({ file, kind: 'symlink' }))
+            : [],
+      };
+    }
+
+    state.enabled = false;
+    state.setting = false;
+    state.mode = null;
+    persist();
+    return { ok: true, enabled: false, removed: true, distroDefault: null, note: '' };
+  }
+
   const configMatch = /^\/nginx\/config\/([^/]+)$/.exec(path);
   if (configMatch) {
     const filename = decodeURIComponent(configMatch[1]);
@@ -1188,20 +1846,29 @@ function handle(
       return { content };
     }
     if (method === 'POST') {
+      if (s.scenario === 'nginx-elevation') mockElevationFailure();
       const content = String(data.content ?? '');
+      const backup = Object.prototype.hasOwnProperty.call(s.configs, filename)
+        ? pushMockBackup(s, filename, s.configs[filename] ?? '', 'editor')
+        : null;
       if (content.includes('definitely-broken')) {
+        persist();
         throw new ApiError(400, {
-          error: 'nginx config test failed',
           success: false,
           output:
-            'nginx: [emerg] unknown directive "definitely-broken" in /etc/nginx/conf.d/' +
+            `nginx: [emerg] unknown directive "definitely-broken" in /etc/nginx/conf.d/` +
             filename +
             ':1\nnginx: configuration file /etc/nginx/nginx.conf test failed\nThe previous file was restored.',
         });
       }
       s.configs[filename] = content;
       persist();
-      return { success: true, output: nginxTestOutput() };
+      return {
+        success: true,
+        output: nginxTestOutput(),
+        backupId: backup?.id ?? null,
+        reloaded: true,
+      };
     }
   }
 
@@ -1236,7 +1903,7 @@ function handle(
       s.pendingUntil = null;
       persist();
     }
-    return s.service;
+    return { ...s.service, failingRenewals: failingFromState(s) };
   }
 
   const serviceActionMatch = /^\/service\/(start|stop|restart)$/.exec(path);
@@ -1438,6 +2105,12 @@ function handle(
         fail(400, 'Auto-renew days must be a whole number from 1 to 30');
       }
       next.sslAutoRenewDays = days;
+    }
+    if (data.pm2RestoreAfterReboot !== undefined) {
+      if (typeof data.pm2RestoreAfterReboot !== 'boolean') {
+        fail(400, 'pm2RestoreAfterReboot must be true or false');
+      }
+      next.pm2RestoreAfterReboot = data.pm2RestoreAfterReboot;
     }
 
     const nextAuth = next.dashboardAuth;
