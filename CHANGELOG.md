@@ -7,6 +7,246 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.11] — 2026-12-16
+
+**Windows Server gets its operator helper and a service-owned nginx, updates stop colliding with open files, and nginx certificate problems are easier to see and fix.** 1.4.11 adds the opt-in Windows Server operator helper so the Hub can control your PM2 apps and deploys, lets nginx be owned by the service (with a one-click owner fix and Startup cleanup), and makes every nginx config write apply itself or say clearly that it is saved but not applied yet. It also catches a new domain behind Cloudflare before the catch-all blocks the challenge, explains conflicting server names and unmanaged certificates, normalises certificate paths, and makes Windows updates survive an open PM2 daemon or terminal.
+
+### Added
+
+- **Windows Server operator helper (opt-in).** `ezz operator status|install|start|stop|restart|logs|uninstall` (with `--json`; `logs` takes `--lines N`). Status and logs need no elevation; install, start, stop, restart and uninstall need an Administrator PowerShell. Install creates a private key and ACL, copies the PowerShell pipe host, registers the scheduled task `EasyDevOps-OperatorHelper` and waits for it to be ready. The task runs as your operator account with S4U (no password stored or asked for), least privilege (not highest), one trigger at startup, on-demand start, no execution time limit and restart on failure. It is **never** installed by install, repair, recover or update. Once installed, repair, recover and the post-update step refresh its script, version and task command when needed, and any failure is only a warning. A helper failure never breaks the service: without a usable helper the service behaves as before and status reports the reason and fix. Status also reports a version mismatch with the fix `ezz service repair`. The helper confirms its version with the service before accepting work and verifies both sides with an HMAC challenge over the private pipe.
+- **The PowerShell pipe host is locked down.** A Windows PowerShell 5.1 pipe server (`pipe-host.ps1`, copied under `<dataDir>/operator-helper/`) creates the named pipe `\\.\pipe\easy-devops-operator-helper` with an explicit DACL: SYSTEM and Administrators full control, `NT SERVICE\EasyDevOps` read/write and the recorded operator SID read/write — no Users, no Everyone. It reads the DACL back and exits non-zero on a mismatch, creates the first instance with the anti-squatting flag, identifies every client with its Windows token (the PS host tags the channel as service or operator, never the client message), and relays newline-delimited JSON without interpreting it. The key file gets its own verified ACL and is never logged or passed in argv. The service can run only a fixed, validated allow-list: `pm2`, `npm` and `git` commands with individual arguments, no shell, no arbitrary program; a deploy step command may use the helper only when it parses as a simple `npm`, `node` or `git` command, otherwise the deploy fails with a clear error.
+- **The helper runs PM2, npm and git in a neutral working directory** (your home directory, or the temp directory when it does not exist), never the package, runtime or release folder. The same neutral working directory is now used for every Easy DevOps spawn of `pm2`, `npm` and `git` on all platforms.
+- **Restore PM2 apps after a reboot reaches Windows Server through the helper.** When "Restore PM2 apps after a server reboot" is on and the helper is installed, the helper's first start after an OS boot runs `pm2 resurrect` and then `pm2 save` once, when PM2 is installed, its daemon is not running and a non-empty dump exists. Later restarts never restore. After every mutating pm2 command the helper runs `pm2 save`.
+- **Helper-backed Hub control on Windows Server.** Hub process actions, app-scoped deploy process control and Hub deploys work through the helper when it is installed, reachable, authenticated and version-matched; without it they are refused with the account named and the fix `ezz operator install`. `service:state` reports `pm2.via: "helper"` and the helper status, and `nginx:status` reports the nginx owner.
+- **Windows Server: "nginx is managed by the service" and "Start nginx with the service".** Two new Windows Server settings, both **off** by default: `nginxManagedByService` and `nginxStartWithService` (the second applies only with the first). With the first on, nginx start, stop, restart, reload and test go through the service account — from the dashboard, CLI and Hub — over the same operator helper pipe; it never falls back to signalling nginx from the wrong account. With the second on, the daemon starts nginx at service start when it is not running. Linux and Windows Personal are unchanged.
+- **Who owns nginx on Windows Server, and one-click owner fix.** Detection shows the running nginx owner and every Startup shortcut or script, scheduled task and service that mentions nginx: `ezz service status` and `ezz nginx status` print `Nginx owner: ...` and `Nginx startup entry: ...`; `GET /api/service`, `GET /api/nginx/owner` and a dashboard banner show it too. `ezz nginx owner-fix --confirm` (or the dashboard button) asks for confirmation, stops nginx briefly, turns both settings on, stops the foreign nginx, starts it under the service through the helper (or restarts the service when the channel is unavailable), verifies, and on any failure puts nginx back running as before and restores the previous settings. `ezz nginx startup-cleanup --confirm` moves Startup shortcuts and scripts to `<dataDir>/nginx-backups/startup/<YYYY-MM-DD>/` (copy, verify, remove — never delete), exports scheduled task XML and service configuration to that folder and disables the entry, and restores on failure. `--yes` never confirms either action.
+- **Access-denied nginx reload explained.** A reload that fails with `Access is denied` / `OpenEvent(...) failed (5: Access is denied)` now says that nginx is owned by the other account and cannot be signalled by the service, with the fix: turn on "nginx is managed by the service" and run the one-click owner fix (`ezz nginx owner-fix`). A renewal reports this cause instead of guessing, and still succeeds only when the served certificate is the new one.
+- **Windows updates run in a detached worker.** On Windows, `ezz update` and Settings → Update do the pre-update checks and stop the service, write a handoff record to `update-status.json`, then start a detached worker that waits for the calling process to exit before running `npm install -g easy-devops@<version>`. The worker completes the post-update step, service restart and verification, records every phase in `update-status.json` and writes `<dataDir>/logs/update.log`. The next `ezz` start prints a one-time summary of the finished CLI update (from → to, result, reason, log path). If the worker cannot start, or fails before npm runs, the update falls back to the 1.4.10 in-process path; a broken worker never blocks an update.
+- **Blocking processes listed instead of guessed at.** Before npm runs, the updater checks which processes have their working directory, executable or a loaded module inside the package folder — the PM2 God Daemon, or a lingering `ezz`/dashboard process — and logs each one with its fix. It never kills a process. When the npm step fails with EBUSY and the old version is still on disk, the failure says `Nothing changed: easy-devops@<from> is intact.` and gives manual steps (close listed processes, `npm install -g easy-devops@<to>`, `ezz service repair` if the service is not running, the log path). It no longer suggests reinstalling the old version when nothing changed. The Hub reports the blocking processes too.
+- **Catch-all keeps the Let's Encrypt challenge path on 80 and 443.** The generated `00-easy-devops-catchall.conf` now serves `location ^~ /.well-known/acme-challenge/` (forwarding to the loopback challenge port, like domain blocks) before its reject rules on both port 80 and port 443, so a new domain behind Cloudflare can be added and get its first certificate before its own config exists. An enabled catch-all from 1.4.10 is regenerated once per package version at daemon start (backup, `nginx -t`, reload, restore on failed test, pending on failed reload). Preflight now recognises Cloudflare origin errors 520 (no/empty response), 521 (origin refused/down), 522 (timeout) and 525 (TLS handshake failed) and gives the matching explanation and fix.
+- **`nginx -t` warnings never fail a config test.** Windows `nginx -t` now returns nginx's own exit code; warnings (`[warn]` lines) are collected separately from the error text and shown as "nginx accepted the configuration with N warnings: …". Every caller continues on warnings, and the warnings are carried in API results and CLI JSON.
+- **Conflicting server names and legacy duplicates.** `ezz nginx conflicts` (API `GET /api/nginx/conflicts`, dashboard panel) lists every `server_name` defined by more than one file on the same port, which file wins (nginx load order) and whether each definition is managed, hand-edited or legacy. `ezz nginx conflicts resolve <name> <file> --confirm` moves a non-winning legacy duplicate (a hand-edited or old certbot file without a managed header) to `<nginxDir>/conf/easy-devops-backup/<YYYY-MM-DD>/<filename>` — never deletes it — then tests and reloads, restoring the file byte for byte on failure. A managed duplicate is refused with `not_legacy`; edit the domain in Easy DevOps instead.
+- **"The nginx file does not match this domain's settings".** A managed domain config whose text differs from the config built from its stored settings is reported as `out-of-step` with `matchesSettings: false`, a unified diff and a `reason`. The dashboard and API show the message and diff with **Rewrite from settings** (`POST /api/domains/:name/rewrite-config`, `ezz domains rewrite <name>`, Hub `hub:manageDomain rewrite`), which backs up, writes, tests, reloads and keeps the tested file pending if the reload fails; hand-edited files still need confirmation or `--overwrite`. The served-certificate check now reports the real reason when nginx serves another certificate: `no-https-server-block`, `other-file-serves` (with the serving file) or `fingerprint-differs`.
+- **Cloudflare Flexible redirect-loop warning.** Saving a domain marked behind Cloudflare with the HTTP → HTTPS redirect on returns a non-fatal `cloudflare_redirect_loop` warning (API `warnings`, CLI, and the domain form before saving): if Cloudflare's SSL/TLS mode is Flexible, the redirect loops; set it to Full (strict). The API response is otherwise unchanged.
+- **Unmanaged certificates and Take over.** `ezz ssl unmanaged` (API `GET /api/ssl/unmanaged`, dashboard Certificates section, Hub `ssl:certs` additive `unmanaged`) lists every certificate path referenced by active nginx files that is not under `sslDir` (for example `C:/certbot/live/...`), with names, expiry, days left, expired, near expiry (14 days or less) and the files that use it. **Take over with Easy DevOps** (`ezz ssl take-over <file|domain> [--confirm] [--domain <name>]`, API `POST /api/ssl/unmanaged/take-over`) issues a managed certificate for the name through the normal issue path, then points the nginx file's certificate paths at the managed files with backup, `nginx -t`, reload and restore on failure; an issuance failure changes nothing.
+- **Issuance progress stays in order.** The progress reporter closes earlier running stages as `ok` before a later stage is reported, and an earlier stage can never be reported running after a later stage finished. `challenge ready` is reported ok even when acme-client accepts a cached valid authorization and skips the challenge callback. The dashboard applies the same invariant.
+- **Unused certificate renewal is a note, not a failure.** Renewing a certificate that no enabled domain or active nginx file uses returns immediately with `skipped: "unused"`, `notUsed: true` and the message `not used: SSL is off for this domain (or no file uses it)`. CLI shows it as a note (`○` in renew-all) and exits 0; automatic renewal sends no failure alert and clears an earlier failed state for it.
+- **Every nginx write applies automatically.** One pipeline now handles every write of nginx files — backup → write → `nginx -t` → reload → confirm. A failed test restores every file byte for byte and never reloads. Multiple changes in one action get one test and one reload. If nginx is not running, the file is saved and tested and the message says `Saved; nginx is not running, it will use this when it starts`. If the test passes but the reload fails, the tested change stays on disk and the exact reload error is reported alongside a pending marker (`<dataDir>/nginx-pending-apply.json`, reasons `reload_failed`, `nginx_stopped`, `service_unreachable`). The dashboard shows a "Saved changes not applied yet" banner with a Reload button on Overview, Nginx, Domains and SSL; `ezz service status` and `ezz nginx status` print the same line; `service:state` carries `pendingNginxApply`. Any successful reload clears the marker. CLI output now distinguishes `Applied — nginx reloaded`, saved-while-stopped, and saved-but-not-applied (with exit 1).
+- **Backslash certificate paths are corrected safely.** The warning now comes from the real nginx file text, never from stored settings, so a file with forward slashes no longer warns. Stored `ssl.certPath` and `ssl.keyPath` are normalised to forward slashes on every create or update (dashboard, CLI and Hub) and existing stored settings are normalised on update and `ezz service repair` (database only; nginx files are not touched when already correct). Active managed nginx files that really contain backslash certificate directives are converted on Windows through the shared pipeline (backup, write, `nginx -t`, reload; restore on failed test, pending on failed reload); disabled files are listed only and hand-edited files are reported only.
+- **Hub "Reject unknown domains" agent contract.** The agent's `nginx:status` `rejectUnknown` now carries `capabilities: { manage: true, challengePath: <bool> }`; `challengePath` is true only when the catch-all it would write or keep contains the challenge location. Enabling and disabling the catch-all return `output` (the `nginx -t` output) and `reloaded`, and every failure result carries `restored` (true when previous files are back or untouched, false when a reload failed and the tested change is pending). `hub:nginxAction { action: "rejectUnknown" }` accepts an optional `expectedEnabled` boolean (or null); a mismatch refuses without changing anything with `code: "state_changed"` and `current: { enabled, setting, notice, mode, nginxVersion }`. Old Hubs ignore the new fields and keep working.
+
+### Changed
+
+- **Upgrade step after 1.4.10 is automatic.** After the new package starts, the post-update step refreshes the Windows Server runtime copy and service definition, refreshes the operator helper only when it is already installed, runs the once-per-version managed nginx config upgrade (now also adding the challenge location to an existing catch-all), and normalises stored certificate paths. On Windows the update runs in the detached worker.
+- **Dashboard API (contract 2.20.0).** Additive routes for `POST /api/domains/:name/rewrite-config`, `GET /api/ssl/unmanaged`, `POST /api/ssl/unmanaged/take-over`, `GET /api/nginx/owner`, `POST /api/nginx/owner-fix`, `POST /api/nginx/startup-cleanup`, `GET /api/nginx/conflicts`, `POST /api/nginx/conflicts/resolve`, `POST /api/service/operator-helper/:action` and `GET /api/service/operator-helper/logs`; additive fields `operatorHelper`, `nginxOwner`, `pendingNginxApply` on service state/status and apply results. Existing fields stay compatible.
+- **`ezz nginx` and `ezz ssl` output semantics.** `nginx start|stop|restart|reload` and every domain/SSL/catch-all write show `Applied — nginx reloaded` only when nginx took the change; saved-while-stopped and saved-but-not-applied are separate states with distinct JSON fields.
+- **Version updates to 1.4.11** in `package.json`, `package-lock.json` and the README banner. No new npm dependencies were added.
+
+### Upgrading from 1.4.10
+
+Most of this happens by itself:
+
+- **After the update starts the new package**, the post-update step copies the new package into the Windows Server runtime and refreshes the service definition. The operator helper is refreshed only if it was already installed (it is still never installed automatically). Stored certificate paths in settings are normalised to forward slashes (database only; nginx files are untouched when already correct).
+- **The daemon runs the once-per-version managed nginx config upgrade** on first start: managed domain configs get the port-443 challenge location and an enabled catch-all from 1.4.10 is regenerated with the challenge location on 80 and 443. Files are backed up, tested and reloaded; a failed test restores them and the upgrade is retried at the next daemon start. Hand-edited files are never touched.
+- **Windows updates now use the detached worker** (`update-status.json`, `logs/update.log`), and the next `ezz` run prints the finished result once. If the worker cannot start, the update still runs in-process as before.
+- **Run `ezz service repair` from an Administrator PowerShell on Windows Server** when `ezz service status` asks for it — for example for a helper version mismatch, a failed operator helper refresh, or folder access. Repair also normalises stored certificate paths and refreshes an installed helper's script, version and task command.
+- **Remove nginx from the Windows Startup folder.** If nginx was started by a Startup shortcut or script (or as SYSTEM), the service account cannot signal it and reloads fail with `Access is denied`. Run `ezz nginx startup-cleanup --confirm` from an Administrator PowerShell, then either turn on Settings → Service → "nginx is managed by the service" and use `ezz nginx owner-fix --confirm`, or use an nginx installation run as a Windows service (the NSIS service-managed nginx option). `ezz nginx status` shows the current owner and any leftover Startup entries.
+- **Installing the operator helper is optional.** If you want the Hub to control PM2 and deploys (or want service-owned nginx control), run `ezz operator install` from an Administrator PowerShell. Nothing changes if you do not.
+- **Rollback to 1.4.10** if you need to: `npm dist-tag add easy-devops@1.4.10 latest`, `npm i -g easy-devops@1.4.10`, then `ezz service repair` from an Administrator PowerShell on Windows Server. Data, domains and certificates stay in place.
+
+### Fixed
+
+- A missing `nginx.exe` no longer looks like a passing `nginx -t` on Windows: the test command now exits non-zero when nginx is absent.
+- A reload while nginx is stopped on a temporary or alternate prefix is recognised as the nginx-stopped saved state, not reported as an access-denied error.
+- The dashboard no longer loses track of a saved config change when the reload fails; it keeps the tested file and shows the pending state instead of restoring silently.
+- Certificate renewal on an unused certificate no longer creates a failure alert, and a previous failure state for it is cleared.
+
+## [1.4.10] — 2026-12-15
+
+**Safer nginx and SSL changes, a calmer dashboard, and a working Windows Server account.** 1.4.10 adds
+a catch-all that rejects requests for domains you did not configure, guards every nginx config save with
+a verified backup and an automatic rollback, fixes certificate renewal behind Cloudflare "Always Use
+HTTPS", tells you plainly when a renewal fails, and lets certificate deletion handle a certificate that
+is still in use. On Windows Server your own account now gets access to the nginx and SSL folders and can
+read certificate keys renewed by the daemon. The operator helper that would let the Hub control your PM2
+is moved to 1.4.11; the 1.4.9 refusals stay with their reason. It also brings the 1.4.10 dashboard
+transition improvements and direct CLI commands for domains, SSL, nginx, deployments, processes and
+notifications.
+
+### Added
+
+- **Reject unknown domains.** A generated catch-all default server (`00-easy-devops-catchall.conf`)
+  closes the connection on port 80 (`return 444`) and on port 443 refuses the TLS handshake
+  (`ssl_reject_handshake on` on nginx 1.19.4 or newer) or presents a one-time self-signed certificate
+  kept under `<sslDir>/_easy-devops-catchall/` and closes it. It is on by default for **new** installs
+  only; an existing server is migrated once to off with a recommendation and the unknown host names
+  seen in the last 7 days (or a note that the log format does not record host names). The
+  distribution default site (`sites-enabled/default`, `000-default`) is backed up and disabled only
+  after you confirm (`--disable-distro-default` in the CLI; `--yes` does not imply it). Any other
+  `default_server` is refused with `default_server_conflict` and the file name. Let's Encrypt is
+  unaffected because a challenge carries the domain's Host name. Every change is backed up, tested
+  with `nginx -t`, reloaded, and restored on failure. With it on, rejected hosts are logged to
+  `easy-devops-unknown.log`. Dashboard, CLI (`ezz nginx reject-unknown on|off`) and Hub.
+- **Nginx config editor safety.** The raw editor moved under Nginx → Advanced with a warning. Every
+  save writes a verified backup first into `<dataDir>/nginx-backups/` (last 20 per file), the editor
+  shows a unified diff before saving, `nginx -t` runs after writing, the previous bytes are restored
+  automatically on a failed test or reload, and nginx is reloaded only after a successful test. You
+  can list and restore stored backups with one click, from the CLI (`ezz nginx config backups|restore`)
+  and from the Hub. Domain configs carry a managed header with a body hash; a file edited by hand is
+  marked and refused (`409 hand_edited`) unless you overwrite it — with overwrite your manual version
+  is backed up first. Existing managed configs are updated once after the upgrade to add the port-443
+  challenge location; hand-edited files are never touched.
+- **HTTP-01 challenge on port 443 and Cloudflare "Always Use HTTPS".** Every port-443 server block now
+  has `location ^~ /.well-known/acme-challenge/` pointing at the local challenge listener, so a
+  port-80 redirect that Cloudflare adds still reaches the token. Preflight follows one redirect to
+  HTTPS and also probes this server's own port 443. When this server's nginx answers but does not route
+  the challenge, the message names the config file and the reason, and a one-click fix shows the diff,
+  backs the file up, applies it (regenerating a managed file or inserting only the location in a
+  hand-edited one), tests and reloads, and restores on failure. Dashboard, CLI (`ezz ssl issue|renew`)
+  and Hub (`fixChallenge`).
+- **Served certificate check.** Renewal succeeds only when the new files were written, nginx reloaded
+  (in proxy mode) and this server's own nginx on `127.0.0.1:443` actually serves the new certificate.
+  Otherwise the files stay on disk, the result carries `error.step: "served certificate"` with the
+  reason, and the next run retries. The SSL list, `ezz ssl list` and the Hub show "served certificate
+  expires on …" whenever the served certificate differs from the stored expiry.
+- **Renewal failure visibility.** Every failed automatic renewal notifies on the configured channels;
+  when 3 days or less remain the event is urgent (`severity: "danger"`) and is sent on every run. A
+  failing renewal is also shown without any notification channel: a banner on Overview and SSL, the
+  `FAILING RENEWALS` section and `FAILING` mark in `ezz ssl list`, and
+  `Certificate renewals: N failing — <domain>: <reason>` in `ezz service status`. The API adds
+  `renewal` and `served` per certificate and `GET /api/ssl/failing-renewals`; the Hub agent sends the
+  same fields additively.
+- **Manual certificate deletion choices.** Deleting a certificate still in use refuses with
+  `cert_in_use` (keeping `usedBy`) and now also lists `domains` and `choices: ["renew", "replace",
+  "remove-https"]`. `replace` points the affected domains at another certificate after checking it
+  covers every name (otherwise `replacement_mismatch`); `remove-https` disables SSL on them; both are
+  one transaction that backs up configs and the domain record, regenerates, tests, reloads and then
+  deletes, restoring everything byte for byte and keeping the certificate on any failure. Every
+  certificate deletion writes a verified backup under `<dataDir>/cert-backups/<domain>/<stamp>/`
+  first; if a copy does not verify, nothing is deleted. CLI: `--in-use` and `--replacement`; API:
+  `inUse` and `replacement`.
+- **Windows Server: your account gets access to the nginx and SSL folders.** Install, repair, recover
+  and the post-update step add one inherited Modify grant for the operator account (by SID) on the
+  live `nginxDir` and `sslDir` from Settings, saving the folder's own ACL first and restoring it if the
+  grant or its read-back fails. SYSTEM and Administrators keep Full Control; Users and Everyone are
+  never granted. Certificate private keys keep their explicit, non-inherited list (SYSTEM, Administrators, the
+  service account) and add the operator account, so keys renewed by the daemon stay readable by your
+  non-elevated dashboard.
+  `ezz service status` shows `Operator folder access: ok` or `failed — <reason>` with the repair
+  command.
+- **Folder access check and elevation guidance.** Before `ezz --dash` and before nginx, SSL or domain
+  writes, the CLI probes the nginx and SSL folders with a real write/unlink/list test. On Windows
+  Server a denial offers the existing "Relaunch as administrator?" flow in a terminal, and in a script
+  prints the exact fix and exits 1. On Linux it prints the sudo or `Settings → Linux Permissions`
+  hint and never prompts for a password. Dashboard routes answer `403 elevation_required` with
+  `command`, `shell` and `fix`, which the UI shows as a banner.
+- **Restore PM2 apps after a server reboot (Linux and Windows Personal).** On the **first daemon start
+  after the server boots**, the daemon runs `pm2 resurrect` once through `core/runner.js`, when PM2 is
+  installed, its daemon is not running (checked from the pid file only, so it never starts one), and
+  `<PM2_HOME>/dump.pm2` exists and is not empty. A later daemon restart in the same boot (an update,
+  `ezz service restart`, a crash) **never** restores, so apps you stopped on purpose (`pm2 stop`,
+  `pm2 kill`) stay stopped. The boot is recognised by the kernel's boot id on Linux and by the boot time
+  elsewhere, recorded in `<dataDir>/pm2-boot-marker.json`. Right after the upgrade to 1.4.10 nothing is
+  restored unless the server booted in the last 15 minutes. A new setting, "Restore PM2 apps after a
+  server reboot" (on by default), turns it off: Settings → General in the dashboard, the interactive
+  Settings menu, or `ezz processes boot-restore on|off|status`. It is skipped when PM2's own systemd unit
+  is enabled, so the two never both run, and logs one `[pm2] boot restore: ...` line. On Linux root,
+  `ezz service install` offers `pm2 startup` + `pm2 save` as the alternative (default No; recorded as
+  `pm2Boot`). Windows Server is unchanged: sign in as the administrator and run `pm2 resurrect`.
+- **Direct CLI commands and JSON output.** `ezz domains`, `ezz ssl`, `ezz nginx`, `ezz deploy`,
+  `ezz processes` and `ezz notifications` run without the interactive menu, with `--json` for one JSON
+  document. New flags: `--allow-stop`, `--all`, `--overwrite`, `--disable-distro-default`,
+  `--in-use`, `--replacement`, `--lines`. `--yes` never implies stopping nginx, overwriting a
+  hand-edited config, choosing how to delete an in-use certificate, or disabling the distribution
+  default site. Every successful local dashboard or CLI change is recorded in
+  `<dataDir>/action-log.jsonl` and sent to the Hub as the new `action:log` event.
+- **Hub agent additions (all additive).** `hub:manageDeploy { action: start|stop|restart, id }`
+  (refused on Windows Server like process actions); `hub:nginxAction { action: "rejectUnknown" }`;
+  `hub:saveConfig` preview; `hub:configBackup` list/restore; `hub:manageSSL` `fixChallenge` and
+  `delete` with `inUse`/`replacement`; `allowStop` forwarded only on exact `true` with
+  `needs_stop_confirmation` returned when a stop is needed; `cert:expiry` carries `renewal` and
+  `served`; `service:state` carries `failingRenewals`, `operatorConfigAccess` and `pm2Boot`;
+  `nginx:status` carries `rejectUnknown`; `command:progress` carries `serverId`. Permission checks for
+  actions that write a config and reload nginx were tightened to require both.
+- **Smoother dashboard page and data transitions.** Route changes no longer remount with the
+  page-enter animation. A shared `ContentTransition` fades old content, waits 300 ms before showing a
+  skeleton, fades in new content, keeps the header and scroll position in place, never animates live
+  updates, reserves space, honours reduced motion, and uses tabular numbers for live values.
+
+### Changed
+
+- **The Windows Server operator helper moves to 1.4.11.** The helper that would let the Hub control
+  the administrator's PM2 needs a locked-down channel between the service account and the operator
+  account. Node cannot create one with the security Windows requires without a native module, so
+  1.4.10 keeps the 1.4.9 refusals with their reason and appends "The operator helper that lets the Hub
+  control PM2 is planned for 1.4.11." The design (a Windows PowerShell pipe host with an
+  explicit DACL, client identity check and HMAC challenge) will be built and tested on a real Windows
+  Server before 1.4.11 is published. `ezz operator` does not exist in 1.4.10.
+- **Automatic renewal never stops nginx.** Unattended renewal always uses proxy mode while nginx is
+  running, whatever `sslChallengeMode` says, and never falls back to standalone; the error says
+  "automatic renewal does not stop nginx; renew by hand (SSL page → Renew, confirm the brief stop) or
+  fix: <the preflight fix>". Manual issuance or renewal still may use standalone, but only after the
+  explicit "Stop nginx for a few seconds?" confirmation (`--allow-stop` / `allowStop: true`).
+- **Renewal window stays 7 days (1–30).** `DEFAULT_AUTO_RENEW_DAYS` is still 7, the bounds stay 1–30,
+  and a stored value such as 10 is honoured.
+- **Service account refusals and status.** `ezz processes` run as the operator uses the operator's own
+  PM2; run from the Windows Server service account it refuses with the 1.4.9 message and the 1.4.11
+  sentence. `ezz service status` shows the PM2 boot mechanism, the operator folder access result and
+  the failing certificate renewals.
+- **Dashboard API (contract 2.19.0).** Additive fields and routes for the features above; `GET /api/ssl`
+  remains an array, with per-item `renewal` and `served`, plus `GET /api/ssl/failing-renewals`.
+  `GET /api/service` adds `configDirAccess`, `operatorConfigAccess`, `failingRenewals` and `pm2Boot`.
+  `POST /api/nginx/reject-unknown` and the config preview/backups/restore routes are new;
+  `PUT /api/domains/:name` accepts `overwrite: true`; `DELETE /api/ssl/:domain` accepts `inUse` and
+  `replacement`.
+- **Version updates to 1.4.10** in `package.json`, `package-lock.json` and the README banner. No new
+  npm dependencies were added.
+
+### Fixed
+
+- **Cloudflare "Always Use HTTPS" no longer reports the wrong cause.** A redirected challenge request
+  that this server's nginx answered but did not route was misdiagnosed as "another server answers".
+  Preflight now checks the local port 443 listener and reports "this server's nginx answered but does not
+  route the challenge" with the config file and reason, or the HTTPS path failure when the public edge does not reach it.
+- **A renewal counted as successful while nginx still served the old certificate.** Renewal now checks
+  the certificate served on `127.0.0.1:443` (works behind Cloudflare too) and fails with
+  `step: "served certificate"` if the new one is not being served yet.
+- **Certificate keys renewed by the daemon were unreadable by the operator's account.** The Windows
+  key-permission script granted the current user; it now also grants the recorded operator SID,
+  and a failure falls back to the 1.4.9 list without failing issuance.
+- **Nginx config failures cannot leave nginx reloaded into a broken state.** Saves, restores,
+  regenerations and the reject-unknown changes restore the previous bytes and test again before
+  returning an error, and reload only after a test passes. Backups are verified before any write.
+- **Certificate deletion cannot leave nginx pointing at missing files.** Replace and remove-https
+  restore configs and the domain record on failure and keep the certificate; a refused hand-edited
+  config is reported before anything is written; a failed certificate backup stops the deletion.
+- **Urgent renewal failures and failures without a channel are no longer silent.** Every failed
+  renewal notifies on each run; urgent events (3 days or less) carry `urgent: true` and `danger`
+  severity; failing renewals are shown in the dashboard, `ezz ssl list` and `ezz service status` even
+  with no notification channel.
+
+### Upgrading from 1.4.9
+
+- **Runs automatically after `ezz update`:** on Windows Server the post-update step grants your
+  account access to the nginx and SSL folders and refreshes certificate key permissions; the daemon
+  updates managed nginx configs once (adding the port-443 challenge location) and leaves hand-edited
+  files alone; on Linux and Windows Personal, after the next server reboot, the daemon's first start runs
+  `pm2 resurrect` when PM2 is installed, not running and a saved list exists (never on a later
+  restart, and never right after the update itself unless the server just booted; turn it off with
+  `ezz processes boot-restore off` or in Settings).
+- **Needs `ezz service repair` from an Administrator PowerShell on Windows Server** if the
+  post-update step reported the folder access failed (or `ezz service status` shows
+  `Operator folder access: failed`), or after `npm i -g easy-devops` without `ezz update` (which also
+  leaves the service running the old version until you update it). On Linux use
+  `sudo ezz service repair` when the service and CLI versions differ.
+- **"Reject unknown domains" stays off on existing servers** until you turn it on; the Nginx page
+  shows the recommendation and the unknown host names seen recently. New installs turn it on.
+- **The Windows Server operator helper is planned for 1.4.11.** Until then Hub process actions and
+  Hub deploys are refused on Windows Server with the reason and the next step; local dashboard, CLI
+  and PM2 work as before.
+- **No new npm dependencies.** The dashboard update transition changes need no build step change for
+  the published package; the prebuilt UI ships with the release.
+
 ## [1.4.9] — 2026-11-26
 
 **The Hub now sees what the server sees.** On a Windows Server in Server mode the

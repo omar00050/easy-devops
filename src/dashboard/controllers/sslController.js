@@ -10,7 +10,8 @@ import {
   autoRenewPlan,
 } from '../../core/cert-renewal.js';
 import { describeIssuance, prepareDomainForHttpChallenge } from '../../core/ssl-issuer.js';
-import { addChallengeLocation } from '../../core/nginx-apply.js';
+import { addChallengeLocation, confStatusForDomain } from '../../core/nginx-apply.js';
+import { listUnmanagedCertificates, takeOverUnmanagedCertificate } from '../../core/unmanaged-certs.js';
 import { resolveOpId } from '../../core/ssl/progress.js';
 import { publish } from '../../core/jobs/bus.js';
 import { findDomain, getDomains } from '../../core/domains-db.js';
@@ -109,6 +110,19 @@ export function stopSslController() {
 
 
 class SslController {
+  /**
+   * `deps` is injectable so a suite can mount the real routes in-process with
+   * fakes (issue/test/reload, renewCertificate, listAllCerts). Production uses
+   * the core functions directly.
+   */
+  constructor(deps = {}) {
+    this.deps = deps ?? {};
+  }
+
+  fn(name, fallback) {
+    return typeof this.deps[name] === 'function' ? this.deps[name] : fallback;
+  }
+
   async create(req, res, next) {
     try {
       const { domain, www = false, validationMethod = 'http', email = null } = req.body ?? {};
@@ -406,26 +420,52 @@ class SslController {
 
   async list(req, res, next) {
     try {
-      const certs = await listAllCerts({ includeUnusable: true });
+      const certs = await this.fn('listAllCerts', listAllCerts)({ includeUnusable: true });
 
       // Additive: what the background job intends for each certificate, so the
       // UI can show "auto-renews" / "manual renewal" instead of leaving the
       // operator to guess. Computed by the same function the job uses.
-      const config = loadConfig();
-      const settings = getAutoRenewSettings(config);
-      const domains = getDomains();
-      const state = getAutoRenewState();
+      const config = this.fn('loadConfig', loadConfig)();
+      const settings = this.fn('getAutoRenewSettings', getAutoRenewSettings)(config);
+      const domains = this.fn('getDomains', getDomains)();
+      const state = this.fn('getAutoRenewState', getAutoRenewState)();
+      const describe = this.fn('describeCertificate', describeCertificate);
+      const planFor = this.fn('autoRenewPlan', autoRenewPlan);
+      const confStatusFor = this.fn('confStatusForDomain', confStatusForDomain);
+      const domainsByName = new Map(
+        (Array.isArray(domains) ? domains : [])
+          .filter((domain) => domain && typeof domain.name === 'string')
+          .map((domain) => [domain.name, domain]),
+      );
 
       const withPlan = await Promise.all(certs.map(async (cert) => {
         let plan = 'off';
         let served = null;
         try {
           if (cert.status !== 'not_issued' && cert.status !== 'unreadable') {
-            const info = await describeCertificate(cert.domain);
-            plan = autoRenewPlan({ certDomain: cert.domain, info, settings, domains, sslDir: config.sslDir });
+            const info = await describe(cert.domain);
+            plan = planFor({ certDomain: cert.domain, info, settings, domains, sslDir: config.sslDir });
             served = info?.served ?? null;
           }
         } catch { /* unreadable certificate: report it as not handled */ }
+
+        // D.4: additive per-certificate settings-vs-file status. Null when no
+        // stored domain record uses this certificate name.
+        let configStatus = null;
+        const domain = domainsByName.get(cert.domain) ?? null;
+        if (domain) {
+          try {
+            const verdict = confStatusFor(domain);
+            if (verdict && typeof verdict === 'object') {
+              configStatus = {
+                matches: verdict.matches,
+                matchesSettings: verdict.matchesSettings === true,
+              };
+            }
+          } catch {
+            configStatus = null;
+          }
+        }
 
         const last = state[cert.domain] ?? null;
         const renewal = {
@@ -447,6 +487,7 @@ class SslController {
             : null,
           renewal,
           served,
+          configStatus,
         };
       }));
 
@@ -477,7 +518,7 @@ class SslController {
       // deletes through the same function and refuses the same way.
       const inUse = req.body?.inUse ?? req.query?.inUse ?? 'refuse';
       const replacement = req.body?.replacement ?? req.query?.replacement ?? null;
-      const outcome = await deleteCertificate(req.params.domain, { inUse, replacement });
+      const outcome = await this.fn('deleteCertificate', deleteCertificate)(req.params.domain, { inUse, replacement });
 
       if (outcome.code === 'cert_not_found') {
         return res.status(404).json({ error: `Certificate '${req.params.domain}' not found` });
@@ -540,6 +581,35 @@ class SslController {
           message: outcome.error,
         });
       }
+      // D.9: a save whose reload failed is kept on disk and tracked as pending.
+      // Never report it as a successful delete: 200 with applied:false, code
+      // and the exact error so the UI shows the real outcome.
+      const reloadPending = outcome && (
+        outcome.code === 'reload_failed'
+        || (outcome.saved === true && outcome.applied === false
+          && (outcome.pendingApply?.reason === 'reload_failed' || outcome.code === 'nginx_reload_failed'))
+        || (outcome.ok === true && outcome.applied === false
+          && outcome.pendingApply?.reason === 'reload_failed')
+      );
+      if (reloadPending) {
+        return res.json({
+          ...outcome,
+          ok: false,
+          code: 'reload_failed',
+          error: outcome.error ?? 'Saved, but nginx did not take the change — reload failed.',
+          applied: false,
+          saved: true,
+          reloaded: false,
+          pendingApply: outcome.pendingApply ?? { reason: 'reload_failed' },
+          deleted: outcome.deleted ?? outcome.domain ?? req.params.domain,
+          ...(outcome.directory ? { directory: outcome.directory } : {}),
+          ...(outcome.action
+            ? { action: outcome.action, changedDomains: Array.isArray(outcome.changedDomains) ? outcome.changedDomains : [] }
+            : {}),
+          ...(Array.isArray(outcome.warnings) ? { warnings: outcome.warnings } : {}),
+        });
+      }
+
       if (outcome.ok !== true) {
         const code = outcome.code ?? 'delete_failed';
         const status = code === 'nginx_test_failed' || code === 'nginx_reload_failed'
@@ -554,6 +624,10 @@ class SslController {
           message: outcome.error ?? outcome.detail,
           restored: outcome.restored,
           reloaded: outcome.reloaded,
+          ...(outcome.applied !== undefined ? { applied: outcome.applied } : {}),
+          ...(outcome.saved !== undefined ? { saved: outcome.saved } : {}),
+          ...(outcome.pendingApply !== undefined ? { pendingApply: outcome.pendingApply } : {}),
+          ...(Array.isArray(outcome.warnings) ? { warnings: outcome.warnings } : {}),
         });
       }
 
@@ -561,6 +635,13 @@ class SslController {
         deleted: outcome.domain,
         directory: outcome.directory,
         ...(outcome.action ? { action: outcome.action, changedDomains: outcome.changedDomains } : {}),
+        ...(outcome.applied !== undefined ? { applied: outcome.applied } : {}),
+        ...(outcome.saved !== undefined ? { saved: outcome.saved } : {}),
+        ...(outcome.reloaded !== undefined ? { reloaded: outcome.reloaded } : {}),
+        ...(outcome.pendingApply !== undefined ? { pendingApply: outcome.pendingApply } : {}),
+        ...(outcome.code ? { code: outcome.code } : {}),
+        ...(outcome.error ? { error: outcome.error } : {}),
+        ...(Array.isArray(outcome.warnings) ? { warnings: outcome.warnings } : {}),
       });
     } catch (error) {
       handleSslError(error, res, next);
@@ -570,7 +651,7 @@ class SslController {
   async renew(req, res, next) {
     try {
       const domain = req.params.domain;
-      const config = loadConfig();
+      const config = this.fn('loadConfig', loadConfig)();
       const progress = progressForRequest(req);
       if (progress.error) {
         return res.status(400).json({ error: 'invalid_opId', detail: progress.error });
@@ -584,7 +665,7 @@ class SslController {
         });
       }
 
-      const certs = await listAllCerts();
+      const certs = await this.fn('listAllCerts', listAllCerts)();
       const found = certs.find(cert => cert.domain === domain);
       if (!found) {
         return res.status(404).json({ error: `Domain '${domain}' not found`, opId: progress.opId });
@@ -594,12 +675,26 @@ class SslController {
       // regenerates a config that predates the ACME challenge location, keeps
       // the names the certificate already covers, and reloads nginx so the new
       // certificate is the one being served.
-      const result = await renewCertificate(domain, {
+      const result = await this.fn('renewCertificate', renewCertificate)(domain, {
         email: config.acmeEmail,
         allowStop: req.body?.allowStop === true,
         opId: progress.opId,
         onEvent: progress.onEvent,
+        ...(this.deps.renewDeps !== undefined ? { deps: this.deps.renewDeps } : {}),
       });
+
+      // D.8: an unused certificate (SSL off / no file uses it) is a note, not
+      // an error: no failure alert is written for it.
+      if (result.skipped === 'unused' || result.notUsed === true) {
+        return res.json({
+          ok: true,
+          skipped: 'unused',
+          notUsed: true,
+          domain,
+          message: 'not used: SSL is off for this domain (or no file uses it)',
+          opId: progress.opId,
+        });
+      }
 
       if (result.success) {
         // Tell the UI how the challenge ran: proxy (nginx stayed up), or a
@@ -616,6 +711,9 @@ class SslController {
           nginxReloaded: result.nginxReloaded,
           preflight: preflightChecks(result),
           summary: describeRenewal(result),
+          ...(result.applied !== undefined ? { applied: result.applied } : {}),
+          ...(result.pendingApply !== undefined ? { pendingApply: result.pendingApply } : {}),
+          ...(result.code ? { code: result.code } : {}),
         });
       }
 
@@ -660,6 +758,9 @@ class SslController {
         opId: progress.opId,
         error: result.error,
         preflight: preflightChecks(result),
+        ...(result.applied !== undefined ? { applied: result.applied } : {}),
+        ...(result.pendingApply !== undefined ? { pendingApply: result.pendingApply } : {}),
+        ...(result.code ? { code: result.code } : {}),
       });
     } catch (error) {
       handleSslError(error, res, next);
@@ -668,7 +769,7 @@ class SslController {
 
   async renewAll(req, res, next) {
     try {
-      const config = loadConfig();
+      const config = this.fn('loadConfig', loadConfig)();
       const progress = progressForRequest(req);
       if (progress.error) {
         return res.status(400).json({ error: 'invalid_opId', detail: progress.error });
@@ -682,18 +783,37 @@ class SslController {
         });
       }
 
-      const certs = await listAllCerts();
+      const certs = await this.fn('listAllCerts', listAllCerts)();
       const expiring = certs.filter(c => c.daysLeft !== null && c.daysLeft < 30);
       const results = [];
       let stopAsked = null;
 
       for (const cert of expiring) {
-        const result = await renewCertificate(cert.domain, {
+        const result = await this.fn('renewCertificate', renewCertificate)(cert.domain, {
           email: config.acmeEmail,
           allowStop: req.body?.allowStop === true,
           opId: progress.opId,
           onEvent: progress.onEvent,
+          ...(this.deps.renewDeps !== undefined ? { deps: this.deps.renewDeps } : {}),
         });
+
+        // D.8: report an unused certificate as skipped, never as a failure.
+        if (result.skipped === 'unused' || result.notUsed === true) {
+          results.push({
+            domain: cert.domain,
+            opId: progress.opId,
+            ok: true,
+            success: true,
+            skipped: 'unused',
+            notUsed: true,
+            message: 'not used: SSL is off for this domain (or no file uses it)',
+            certPath: null,
+            keyPath: null,
+            preflight: preflightChecks(result),
+            summary: describeRenewal(result),
+          });
+          continue;
+        }
 
         if (needsStop(result)) {
           const stop = needsStopBody(result, {
@@ -759,6 +879,9 @@ class SslController {
           nginxReloaded: result.nginxReloaded,
           preflight: preflightChecks(result),
           summary: describeRenewal(result),
+          ...(result.applied !== undefined ? { applied: result.applied } : {}),
+          ...(result.pendingApply !== undefined ? { pendingApply: result.pendingApply } : {}),
+          ...(result.code ? { code: result.code } : {}),
         });
       }
 
@@ -786,7 +909,24 @@ class SslController {
   async fixChallenge(req, res, next) {
     try {
       const confirm = req.body?.confirm === true;
-      const result = await addChallengeLocation(req.params.domain, { confirm });
+      const result = await this.fn('addChallengeLocation', addChallengeLocation)(req.params.domain, {
+        confirm,
+        ...(this.deps.applyDeps !== undefined ? { deps: this.deps.applyDeps } : {}),
+      });
+      // D.9: the tested file stays when the reload failed; never pretend the
+      // apply succeeded. Return 200 with applied:false + code/error + pending.
+      if (confirm && result?.code === 'reload_failed' && result?.saved === true) {
+        return res.json({
+          ...result,
+          ok: false,
+          applied: false,
+          saved: true,
+          reloaded: false,
+          pendingApply: result.pendingApply ?? { reason: 'reload_failed' },
+          code: 'reload_failed',
+          error: result.error,
+        });
+      }
       if (confirm && result?.ok === false) {
         return res.status(400).json({
           error: 'fix_challenge_failed',
@@ -795,6 +935,98 @@ class SslController {
         });
       }
       res.json(result);
+    } catch (error) {
+      handleSslError(error, res, next);
+    }
+  }
+
+  /** GET /api/ssl/unmanaged — D.6: certificates referenced outside sslDir. */
+  async unmanaged(req, res, next) {
+    try {
+      const config = this.fn('loadConfig', loadConfig)();
+      const certificates = await this.fn('listUnmanagedCertificates', listUnmanagedCertificates)({
+        nginxDir: config.nginxDir,
+        sslDir: config.sslDir,
+      });
+      res.json({ certificates: Array.isArray(certificates) ? certificates : [] });
+    } catch (error) {
+      handleSslError(error, res, next);
+    }
+  }
+
+  /**
+   * POST /api/ssl/unmanaged/take-over { file, domain?, confirm? }
+   * D.6: issues a managed certificate and points the nginx file at it. A
+   * missing/false confirm answers needs_confirmation and changes nothing.
+   */
+  async takeOverUnmanaged(req, res, next) {
+    try {
+      const body = req.body ?? {};
+      const file = typeof body.file === 'string' && body.file.trim() ? body.file : null;
+      const domain = typeof body.domain === 'string' && body.domain.trim()
+        ? body.domain.trim()
+        : undefined;
+      const takeOver = this.fn('takeOverUnmanagedCertificate', takeOverUnmanagedCertificate);
+      const options = {
+        file,
+        ...(domain !== undefined ? { domain } : {}),
+        confirm: body.confirm === true,
+        ...(this.deps.takeOverDeps !== undefined ? { deps: this.deps.takeOverDeps } : {}),
+      };
+
+      if (body.confirm !== true) {
+        let preview = null;
+        if (file) {
+          try { preview = await takeOver({ ...options, confirm: false }); } catch { preview = null; }
+        }
+        const isConfirm = preview?.code === 'needs_confirmation';
+        return res.status(409).json({
+          ok: false,
+          code: 'needs_confirmation',
+          message: isConfirm && preview.message
+            ? preview.message
+            : 'Take over the unmanaged certificate with Easy DevOps? The domain config will be backed up, nginx tested and reloaded; an issuance failure changes nothing.',
+          fix: (isConfirm && preview.fix)
+            || 'Retry with confirm: true (issue a managed certificate and point the nginx file at it).',
+          domain: (isConfirm ? preview.domain : null) ?? domain ?? null,
+        });
+      }
+
+      const result = await takeOver(options);
+      if (result?.ok === true) {
+        return res.json({
+          ...result,
+          ok: true,
+          reloaded: result.reloaded !== false,
+        });
+      }
+
+      const code = typeof result?.code === 'string' && result.code
+        ? result.code
+        : 'take_over_failed';
+      const unchangedCodes = new Set([
+        'issue_failed',
+        'missing_file',
+        'no_domain',
+        'unreadable_file',
+        'no_ssl_directive',
+      ]);
+      const restored = result?.restored === true || unchangedCodes.has(code);
+      const error = result?.error ?? result?.message ?? 'The unmanaged certificate could not be taken over.';
+      const fix = result?.fix
+        ?? 'Fix the reported problem, then run the take-over again.';
+      const status = code === 'needs_confirmation' ? 409
+        : code === 'elevation_required' ? 403
+          : unchangedCodes.has(code) ? 400
+            : 500;
+      return res.status(status).json({
+        ...(result && typeof result === 'object' ? result : {}),
+        ok: false,
+        code,
+        error,
+        fix,
+        restored,
+      });
     } catch (error) {
       handleSslError(error, res, next);
     }

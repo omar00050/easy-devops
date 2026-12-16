@@ -22,6 +22,7 @@ import { recoverInterruptedUpdate } from './updateTransaction.js';
 import { clearStopRequest, readStopRequest, stopRequestPath } from '../daemon/stopRequest.js';
 import * as windowsPersonal from './windowsPersonal.js';
 import * as systemd from './systemd.js';
+import { refreshOperatorHelper } from './operatorHelper.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = path.resolve(HERE, '..', '..', '..');
@@ -101,7 +102,83 @@ async function onStaleStopRequest({ dataDir, log, deps }) {
 /**
  * @returns {Promise<{ok:boolean, step:string, version?:string, reason?:string}>}
  */
-export async function applyPostUpdate({
+export async function applyPostUpdate(options = {}) {
+  const result = await applyPostUpdateCore(options);
+  if (result?.ok) {
+    // D.10 is a Windows change: decide by the target mechanism (a Linux
+    // fixture upgraded on a Windows host must stay untouched) and fall back to
+    // the platform only when the caller named neither mode nor mechanism.
+    const named = Boolean(options.mode || options.mechanism);
+    const windowsHint = named
+      ? (options.mode === 'server' || options.mode === 'personal'
+        || options.mechanism === 'winsw' || options.mechanism === 'startup-supervisor')
+      : undefined;
+    const migration = await migrateCertPathStorage({
+      log: options.log,
+      deps: {
+        ...(options.deps ?? {}),
+        ...(windowsHint === undefined ? {} : { isWindows: options.deps?.isWindows ?? windowsHint }),
+      },
+    });
+    if (migration && typeof migration === 'object' && result && typeof result === 'object') {
+      result.certPathMigration = migration;
+    }
+  }
+  return result;
+}
+
+/**
+ * Part D.10 (1.4.11): Windows stored certificate paths are normalised to
+ * forward slashes (settings only), and active managed nginx files that really
+ * contain backslash certificate directives are converted through the shared
+ * apply pipeline. Best effort: a failure is a warning and never fails an
+ * update or a repair. Linux is untouched by design.
+ *
+ * `deps.certPathDeps` / `deps.migrateCertPaths` are the test seams.
+ */
+export async function migrateCertPathStorage({ log = () => {}, deps = {} } = {}) {
+  try {
+    if (typeof deps.migrateCertPaths === 'function') {
+      return await deps.migrateCertPaths({ log, deps: deps.certPathDeps ?? {} });
+    }
+    const platform = await import('../platform.js');
+    const windows = deps.isWindows !== undefined ? Boolean(deps.isWindows) : platform.isWindows;
+    if (!windows) return null;
+    const { normalizeStoredDomainCertPaths, convertBackslashCertFiles } = await import('../cert-paths.js');
+    const inner = deps.certPathDeps ?? {};
+    const normalized = await (deps.normalizeStoredDomainCertPaths ?? normalizeStoredDomainCertPaths)({
+      persist: true,
+      deps: inner,
+    });
+    if (normalized && normalized.ok === false) {
+      log(`warning: stored certificate paths could not be normalised: ${normalized.error ?? 'unknown error'}`);
+    } else if (normalized?.changed > 0) {
+      log(`Stored certificate paths normalised to forward slashes (${normalized.changed} domain(s)); no nginx file was changed for that.`);
+    }
+    // Under the test guard the conversion (which may run nginx -t) only runs
+    // when a suite injects its fakes; the settings half above is DB-only.
+    if (process.env.EZ_TEST === '1' && !deps.certPathDeps && !deps.convertBackslashCertFiles) {
+      return { ok: true, normalized, converted: { skipped: true, reason: 'test mode' } };
+    }
+    let converted = null;
+    try {
+      converted = await (deps.convertBackslashCertFiles ?? convertBackslashCertFiles)({ deps: inner });
+    } catch (error) {
+      converted = { ok: false, error: error?.message ?? String(error) };
+    }
+    if (converted && converted.ok === false) {
+      log(`warning: nginx configs with backslash certificate paths were not converted: ${converted.error ?? 'unknown error'}`);
+    } else if (converted?.converted?.length) {
+      log(`Nginx configs with backslash certificate paths converted: ${converted.converted.length}`);
+    }
+    return { ok: true, normalized, converted };
+  } catch (error) {
+    log(`warning: certificate path migration failed: ${error?.message ?? error}`);
+    return { ok: false, error: error?.message ?? String(error) };
+  }
+}
+
+async function applyPostUpdateCore({
   dataDir,
   mode,
   mechanism,
@@ -237,6 +314,30 @@ export async function applyPostUpdate({
       keyAccess = { ok: false, reason: error.message };
       log(`  warning: certificate key permissions were not refreshed: ${error.message}. Run ezz service repair from an Administrator PowerShell.`);
     }
+
+    // 1.4.11: once installed, an update keeps the operator helper current
+    // (script copy, task command/runtime paths, version). It never installs
+    // the helper and a failure is only a warning; the update still succeeds.
+    let operatorHelper = null;
+    try {
+      const refresh = await (deps.refreshOperatorHelper ?? refreshOperatorHelper)({
+        dataDir,
+        log,
+        ...(deps.operatorHelperDeps ? { deps: deps.operatorHelperDeps } : {}),
+      });
+      operatorHelper = refresh ?? null;
+      if (refresh && refresh.ok === false) {
+        const reason = refresh.reason ?? 'unknown error';
+        const next = /ezz operator install/i.test(reason)
+          ? ''
+          : '; run ezz operator install from an Administrator PowerShell';
+        log(`warning: the operator helper could not be refreshed: ${reason}${next}`);
+      }
+    } catch (error) {
+      const reason = error?.message ?? String(error);
+      operatorHelper = { ok: false, reason };
+      log(`warning: the operator helper could not be refreshed: ${reason}; run ezz operator install from an Administrator PowerShell`);
+    }
     return {
       ok: true,
       step: 'definition',
@@ -244,6 +345,7 @@ export async function applyPostUpdate({
       runtime: { version: native.version, abi: native.abi },
       operatorConfigAccess,
       keyAccess,
+      operatorHelper,
     };
   }
 

@@ -14,11 +14,21 @@ import * as certRenewal from '../../core/cert-renewal.js';
 import * as sslIssuer from '../../core/ssl-issuer.js';
 import * as certUsage from '../../core/cert-usage.js';
 import * as nginxApply from '../../core/nginx-apply.js';
+import * as unmanagedCerts from '../../core/unmanaged-certs.js';
 import { loadConfig } from '../../core/config.js';
 import {
   hasFlag, optionValue, makeIo, emit, fail, isInteractive, askConfirm,
   askExplicitConfirm, askList, recordAction, gateWriteCommand,
 } from './shared.js';
+
+const UNUSED_MESSAGE = 'not used: SSL is off for this domain (or no file uses it)';
+
+async function defaultListUnmanaged() {
+  // Under EZ_TEST the real nginx tree must never be scanned unless a suite
+  // injects its own result; real CLI runs (EZ_TEST unset) read the live files.
+  if (process.env.EZ_TEST === '1') return [];
+  return unmanagedCerts.listUnmanagedCertificates();
+}
 
 function defaults(deps = {}) {
   return {
@@ -33,6 +43,8 @@ function defaults(deps = {}) {
     describeIssuance: sslIssuer.describeIssuance,
     deleteCertificate: certUsage.deleteCertificate,
     addChallengeLocation: nginxApply.addChallengeLocation,
+    listUnmanagedCertificates: deps.listUnmanagedCertificates ?? defaultListUnmanaged,
+    takeOverUnmanagedCertificate: unmanagedCerts.takeOverUnmanagedCertificate,
     loadConfig,
     ...deps,
   };
@@ -69,6 +81,97 @@ function renewalFor(domain, d) {
   };
 }
 
+// ─── D.9 apply outcome helpers ──────────────────────────────────────────────
+
+function pendingReasonOf(pending) {
+  if (!pending) return null;
+  if (typeof pending === 'string') return pending;
+  return typeof pending === 'object' ? (pending.reason ?? null) : null;
+}
+
+function pendingNoteLines(pending) {
+  const reason = pendingReasonOf(pending) ?? 'reload_failed';
+  const lines = [
+    `Saved changes not applied yet — nginx has not reloaded them (${reason}). Run: ezz nginx reload`,
+  ];
+  const detail = typeof pending === 'object' ? pending?.detail : null;
+  if (detail) {
+    const first = String(detail).split(/\r?\n/)[0].trim();
+    if (first) lines.push(`  ${first.length > 160 ? `${first.slice(0, 160)}…` : first}`);
+  }
+  return lines;
+}
+
+function classifyApply(result) {
+  if (!result) return 'failed';
+  if (result.code === 'reload_failed') return 'reload_failed';
+  if (pendingReasonOf(result.pendingApply) === 'reload_failed') return 'reload_failed';
+  if (result.ok === false) return 'failed';
+  if (result.applied === false) {
+    if (pendingReasonOf(result.pendingApply) === 'nginx_stopped' || result.nginxRunning === false) {
+      return 'nginx_stopped';
+    }
+    if (result.code === 'service_unreachable'
+      || pendingReasonOf(result.pendingApply) === 'service_unreachable'
+      || result.pendingApply) {
+      return 'reload_failed';
+    }
+    return 'nginx_stopped';
+  }
+  return 'applied';
+}
+
+function reloadFailedText(result) {
+  const raw = typeof result?.error === 'string' ? result.error
+    : (typeof result?.applyError === 'string' ? result.applyError : '');
+  if (/^Saved, but nginx did not take it/.test(raw)) return raw;
+  if (raw) return `Saved, but nginx did not take it — reload failed: ${raw}`;
+  const detail = String(result?.output ?? '').trim() || 'nginx reload failed';
+  return `Saved, but nginx did not take it — reload failed: ${detail}`;
+}
+
+function describeServedReason(reason, servingFile) {
+  if (!reason) return null;
+  if (reason === 'no-https-server-block') {
+    return `no HTTPS server block for this domain; another file's certificate is served (${servingFile ?? 'another nginx config'})`;
+  }
+  if (reason === 'other-file-serves') {
+    return `another file's certificate is served (${servingFile ?? 'another nginx config'})`;
+  }
+  if (reason === 'fingerprint-differs') {
+    return 'the served certificate differs from the certificate on disk (fingerprint differs)';
+  }
+  return String(reason);
+}
+
+function unmanagedWarningLines(entry) {
+  const lines = [];
+  if (entry?.error) lines.push(`    ⚠ ${entry.error}`);
+  if (entry?.expired) {
+    const days = Number.isFinite(entry.daysLeft) ? Math.abs(entry.daysLeft) : null;
+    lines.push(`    ⚠ EXPIRED: ${entry.certFile}${days !== null ? ` (${days} day${days === 1 ? '' : 's'} ago)` : ''}`);
+  } else if (entry?.nearExpiry) {
+    const days = Number.isFinite(entry.daysLeft) ? `${entry.daysLeft}d left` : 'expires soon';
+    lines.push(`    ⚠ expires soon: ${entry.certFile} (${days})`);
+  }
+  return lines;
+}
+
+function renderUnmanagedHuman(io, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  io.line(`UNMANAGED CERTIFICATES: ${entries.length} — not managed by Easy DevOps (ezz ssl unmanaged)`);
+  for (const entry of entries) {
+    const names = Array.isArray(entry.names) && entry.names.length ? entry.names.join(', ') : '—';
+    const expiry = entry.notAfter ? fmtDate(entry.notAfter) : '—';
+    const days = entry.daysLeft === null || entry.daysLeft === undefined ? '—' : `${entry.daysLeft}d`;
+    const usedBy = Array.isArray(entry.usedBy) ? entry.usedBy.length : 0;
+    const mark = entry.expired ? '  EXPIRED' : (entry.nearExpiry ? '  NEAR EXPIRY' : '');
+    io.line(`  ${entry.certFile}${mark}`);
+    io.line(`    names: ${names}  expires: ${expiry} (${days})  used by: ${usedBy} file${usedBy === 1 ? '' : 's'}`);
+    for (const line of unmanagedWarningLines(entry)) io.line(line);
+  }
+}
+
 async function listCertificates(opts, d, io) {
   const certs = await d.listAllCerts({ includeUnusable: true });
   const failing = (() => {
@@ -90,17 +193,31 @@ async function listCertificates(opts, d, io) {
       || Math.abs(storedMs - servedMs) > 1000
       || info?.served?.fingerprintMatches === false
     );
+    const servedReason = info?.served?.reason ?? null;
+    const servedServingFile = info?.served?.servingFile ?? null;
+    const servedReasonText = servedDiffers ? describeServedReason(servedReason, servedServingFile) : null;
     const failEntry = failingByDomain.get(cert.domain) ?? null;
     certificates.push({
       ...cert,
       served: info?.served ?? null,
       servedExpiresOn: servedDiffers ? servedNotAfter : null,
       servedDiffers,
+      servedReason,
+      servedServingFile,
+      servedReasonText,
       failing: Boolean(failEntry || renewalFor(cert.domain, d).lastResult === 'failed'),
       renewal: renewalFor(cert.domain, d),
       ...(failEntry ? { lastError: failEntry.lastError ?? null, failures: failEntry.failures ?? 0 } : {}),
     });
   }
+
+  let unmanaged = [];
+  try {
+    if (typeof d.listUnmanagedCertificates === 'function') {
+      const listed = await d.listUnmanagedCertificates();
+      if (Array.isArray(listed)) unmanaged = listed;
+    }
+  } catch { unmanaged = []; }
 
   const failingRenewals = failing.map((entry) => ({
     domain: entry.domain,
@@ -110,7 +227,13 @@ async function listCertificates(opts, d, io) {
   }));
 
   if (io.json) {
-    return emit(io, 0, { ok: true, certificates, failingRenewals });
+    return emit(io, 0, {
+      ok: true,
+      certificates,
+      failingRenewals,
+      unmanaged,
+      unmanagedCount: unmanaged.length,
+    });
   }
 
   if (failingRenewals.length > 0) {
@@ -123,6 +246,7 @@ async function listCertificates(opts, d, io) {
 
   if (certificates.length === 0) {
     io.line('No certificates found.');
+    renderUnmanagedHuman(io, unmanaged);
     return 0;
   }
 
@@ -130,13 +254,153 @@ async function listCertificates(opts, d, io) {
     const expiry = cert.expiry ? `${fmtDate(cert.expiry)} (${cert.daysLeft}d)` : (cert.label ?? 'not issued');
     io.line(`  ${String(cert.domain).padEnd(36)} ${String(cert.status).padEnd(11)} ${expiry}${cert.failing ? '  FAILING' : ''}`);
     if (cert.servedDiffers) {
-      io.line(`    served certificate expires on ${fmtDate(cert.servedExpiresOn)}`);
+      io.line(`    served certificate expires on ${fmtDate(cert.servedExpiresOn)}`
+        + `${cert.servedReasonText ? ` — ${cert.servedReasonText}` : ''}`);
     }
     if (cert.failing) {
       io.line(`    renewal failing: ${cert.lastError ?? cert.renewal?.lastError ?? 'unknown error'}`);
     }
   }
+  if (unmanaged.length > 0) {
+    io.line('');
+    renderUnmanagedHuman(io, unmanaged);
+  }
   return 0;
+}
+
+async function listUnmanagedCommand(opts, d, io) {
+  let entries;
+  try {
+    entries = await d.listUnmanagedCertificates();
+  } catch (error) {
+    return fail(io, error?.message ?? String(error), {
+      action: 'unmanaged', code: 'list_failed',
+    }).code;
+  }
+  entries = Array.isArray(entries) ? entries : [];
+  if (io.json) {
+    return emit(io, 0, { ok: true, action: 'unmanaged', certificates: entries });
+  }
+  if (entries.length === 0) {
+    io.line('No unmanaged certificates found.');
+    return 0;
+  }
+  renderUnmanagedHuman(io, entries);
+  return 0;
+}
+
+async function takeOverCommand(opts, d, io, args = []) {
+  const deps = opts.deps ?? {};
+  const flags = opts.flags ?? new Set();
+  const options = opts.options ?? {};
+  const target = args[0];
+  if (!target) {
+    return fail(io,
+      'Name an unmanaged certificate file or domain: ezz ssl take-over <file|domain> [--confirm] [--domain <name>]',
+      { code: 'usage', action: 'take-over' }).code;
+  }
+  const explicitDomain = optionValue(options, 'domain') ?? null;
+  let entries = [];
+  try {
+    const listed = await d.listUnmanagedCertificates();
+    if (Array.isArray(listed)) entries = listed;
+  } catch { entries = []; }
+
+  const wanted = String(target).trim();
+  const matchByDomain = entries.find((entry) => {
+    const first = Array.isArray(entry?.names) ? entry.names[0] : null;
+    return typeof first === 'string' && first.toLowerCase() === wanted.toLowerCase();
+  });
+
+  let file;
+  let domain;
+  if (matchByDomain) {
+    const usedBy = Array.isArray(matchByDomain.usedBy) ? matchByDomain.usedBy : [];
+    file = usedBy[0] ?? matchByDomain.certFile ?? wanted;
+    domain = explicitDomain ?? wanted;
+  } else {
+    file = wanted;
+    domain = explicitDomain;
+  }
+
+  const confirmedFlag = hasFlag(flags, 'confirm');
+  if (!confirmedFlag) {
+    const answer = await askConfirm(
+      `Issue and install a managed certificate for ${domain ?? 'the certificate'}, then point ${file} at it? `
+      + 'A backup is kept; nginx is tested and reloaded, and restored on failure.',
+      { defaultValue: false, yes: false, deps },
+    );
+    if (answer === null) {
+      return fail(io, 'Cancelled; nothing was changed.', {
+        code: 'cancelled', action: 'take-over', file, domain: domain ?? null,
+      }).code;
+    }
+    if (answer !== true) {
+      return fail(io,
+        `Taking over the certificate used by ${file} needs confirmation. Re-run with --confirm to proceed.`,
+        {
+          code: 'needs_confirmation',
+          action: 'take-over',
+          file,
+          domain: domain ?? null,
+          fix: `ezz ssl take-over ${wanted} --confirm`,
+        },
+        ['Re-run with --confirm to proceed.']).code;
+    }
+  }
+
+  let result;
+  try {
+    result = await d.takeOverUnmanagedCertificate({
+      file,
+      domain: domain ?? null,
+      confirm: true,
+    });
+  } catch (error) {
+    return fail(io, error?.message ?? String(error), {
+      action: 'take-over', file, domain: domain ?? null,
+    }).code;
+  }
+
+  if (result?.ok === true && result?.code !== 'reload_failed') {
+    recordAction(deps, 'ssl.take-over', result.domain ?? domain ?? null);
+    const lines = [
+      `Took over the certificate for ${result.domain ?? domain ?? 'the domain'}: `
+      + `${result.certFile ?? file} → ${result.managedCertPath ?? '(managed certificate)'}`
+      + `${result.reloaded ? ' (nginx reloaded)' : ''}`,
+      ...(result.backupId ? [`Backup: ${result.backupId}`] : []),
+    ];
+    const payload = {
+      ...result,
+      ok: true,
+      action: 'take-over',
+      file: result.certFile ?? file,
+      domain: result.domain ?? domain ?? null,
+      reloaded: result.reloaded === true,
+    };
+    return emit(io, 0, payload, lines);
+  }
+
+  const message = result?.error ?? result?.fix ?? 'Could not take over the unmanaged certificate.';
+  const lines = [];
+  if (result?.restored === true) lines.push('(previous configuration restored)');
+  else if (result?.restored === false) lines.push('restored: false — check the nginx config file by hand.');
+  if (result?.fix) lines.push(String(result.fix));
+  const pending = result?.pendingApply ?? (result?.code === 'reload_failed' ? { reason: 'reload_failed' } : null);
+  if (pending) lines.push(...pendingNoteLines(pending));
+  return fail(io, message, {
+    action: 'take-over',
+    code: result?.code ?? 'take_over_failed',
+    file,
+    domain: result?.domain ?? domain ?? null,
+    saved: result?.saved === true,
+    applied: false,
+    reloaded: false,
+    restored: result?.restored === true,
+    pendingApply: pending,
+    backupId: result?.backupId ?? null,
+    fix: result?.fix ?? null,
+  }, lines).code;
 }
 
 function findChallengeFix(result) {
@@ -298,9 +562,13 @@ async function performIssue(domain, { opts, d, io }) {
       code: 'port_busy',
       hint: 'Stop the process using port 80 and try again.',
       error: err,
-    }).code;
+    }, err.fix ? [` ${err.fix}`] : []).code;
   }
-  return fail(io, err.cause ?? 'Certificate issuance failed', { success: false, error: err }).code;
+  return fail(io, err.cause ?? 'Certificate issuance failed', {
+    success: false,
+    error: err,
+    ...(err.fix ? { fix: err.fix } : {}),
+  }, err.fix ? [` ${err.fix}`] : []).code;
 }
 
 async function renewOutcome(domain, { opts, d, allowStopRequested, emitOutput, io }) {
@@ -340,7 +608,7 @@ async function renewOutcome(domain, { opts, d, allowStopRequested, emitOutput, i
   }
 
   let final = result;
-  if (!final?.success && final?.skipped !== 'manual') {
+  if (!final?.success && final?.skipped !== 'manual' && final?.skipped !== 'unused') {
     const fixOutcome = await applyChallengeFix(domain, final, { d, deps, io, yes });
     if (fixOutcome?.applied) {
       const retried = await withStopRetry(invoke, { allowStop, yes, deps, io });
@@ -357,6 +625,16 @@ async function renewOutcome(domain, { opts, d, allowStopRequested, emitOutput, i
     } else if (fixOutcome?.diff) {
       final = { ...final, fix: { id: 'add-challenge-location', file: fixOutcome.file, diff: fixOutcome.diff } };
     }
+  }
+
+  if (final?.skipped === 'unused' || result?.skipped === 'unused') {
+    const source = final?.skipped === 'unused' ? final : result;
+    return {
+      success: false,
+      unused: true,
+      message: source?.message ?? UNUSED_MESSAGE,
+      raw: source,
+    };
   }
 
   if (final?.success) {
@@ -385,7 +663,7 @@ async function renewOutcome(domain, { opts, d, allowStopRequested, emitOutput, i
     success: false,
     error: final?.error?.cause ?? 'Certificate renewal failed',
     errorDetail: final?.error ?? null,
-    fix: final?.fix ?? null,
+    fix: final?.fix ?? final?.error?.fix ?? null,
     raw: final,
   };
 }
@@ -393,6 +671,18 @@ async function renewOutcome(domain, { opts, d, allowStopRequested, emitOutput, i
 async function performRenew(domain, { opts, d, io }) {
   const deps = opts.deps ?? {};
   const outcome = await renewOutcome(domain, { opts, d, allowStopRequested: false, emitOutput: true, io });
+  if (outcome.unused) {
+    const message = outcome.message ?? UNUSED_MESSAGE;
+    const payload = {
+      ok: true,
+      action: 'renew',
+      domain,
+      skipped: 'unused',
+      notUsed: true,
+      message,
+    };
+    return emit(io, 0, payload, [message]);
+  }
   if (outcome.success) {
     recordAction(deps, 'ssl.renew', domain);
     const payload = {
@@ -461,20 +751,28 @@ async function renewAll(opts, d, io) {
         nginxReloaded: outcome.nginxReloaded,
         summary: outcome.summary,
       }
-      : {
-        domain: cert.domain,
-        success: false,
-        manual: outcome.code === 'manual_renewal_required',
-        code: outcome.code ?? null,
-        error: outcome.error ?? null,
-        hint: outcome.hint ?? null,
-        ...(outcome.raw?.fix ? { challengeFix: outcome.raw.fix } : {}),
-      };
+      : outcome.unused
+        ? {
+          domain: cert.domain,
+          success: false,
+          skipped: 'unused',
+          notUsed: true,
+          message: outcome.message ?? UNUSED_MESSAGE,
+        }
+        : {
+          domain: cert.domain,
+          success: false,
+          manual: outcome.code === 'manual_renewal_required',
+          code: outcome.code ?? null,
+          error: outcome.error ?? null,
+          hint: outcome.hint ?? null,
+          ...(outcome.raw?.fix ? { challengeFix: outcome.raw.fix } : {}),
+        };
     results.push(entry);
     if (entry.success) recordAction(deps, 'ssl.renew', cert.domain);
   }
 
-  const failed = results.filter((entry) => !entry.success).length;
+  const failed = results.filter((entry) => !entry.success && !entry.notUsed).length;
   const payload = { ok: failed === 0, action: 'renew-all', results };
   if (io.json) {
     io.jsonOut(payload);
@@ -483,6 +781,8 @@ async function renewAll(opts, d, io) {
   for (const entry of results) {
     if (entry.success) {
       io.line(`✓ ${entry.domain}${entry.summary ? `  ${entry.summary}` : ''}`);
+    } else if (entry.notUsed) {
+      io.line(`○ ${entry.domain}  ${entry.message ?? UNUSED_MESSAGE}`);
     } else if (entry.manual) {
       io.line(`⚠ ${entry.domain}  DNS-validated — renew it manually`);
     } else {
@@ -503,6 +803,84 @@ async function chooseInUseReplacement(domain, { d, deps }) {
     { deps },
   );
   return choice ?? null;
+}
+
+function emitDeleteOutcome(outcome, { io, domain, extra = {}, choice = null }) {
+  const kind = classifyApply(outcome);
+  const warnings = Array.isArray(outcome?.warnings) ? outcome.warnings : [];
+  const payloadBase = {
+    action: 'delete',
+    domain,
+    deleted: outcome?.domain ?? domain,
+    directory: outcome?.directory ?? null,
+    changedDomains: outcome?.changedDomains ?? [],
+    ...(choice ? { chosen: choice } : {}),
+    ...extra,
+  };
+
+  if (outcome?.code === 'reload_failed' || outcome?.code === 'nginx_reload_failed' || kind === 'reload_failed') {
+    const pending = outcome?.pendingApply ?? (outcome?.code === 'reload_failed' ? { reason: 'reload_failed' } : null);
+    const message = outcome?.error ?? reloadFailedText(outcome);
+    const lines = pending ? pendingNoteLines(pending) : [];
+    if (!pending && outcome?.restored === true) lines.push('(previous configuration restored)');
+    return fail(io, message, {
+      ok: false,
+      ...payloadBase,
+      code: outcome?.code === 'nginx_reload_failed' ? 'nginx_reload_failed' : 'reload_failed',
+      saved: outcome?.saved === true,
+      applied: false,
+      reloaded: false,
+      pendingApply: pending,
+      restored: outcome?.restored === true,
+      warnings,
+    }, lines).code;
+  }
+
+  if (kind === 'nginx_stopped') {
+    const pending = outcome?.pendingApply ?? { reason: 'nginx_stopped' };
+    return emit(io, 0, {
+      ok: true,
+      ...payloadBase,
+      saved: true,
+      applied: false,
+      reloaded: false,
+      pendingApply: pending,
+      warnings,
+    }, [
+      `Deleted certificate for ${domain}${choice ? ` (${choice})` : ''}.`,
+      'Saved; nginx is not running, it will use this when it starts.',
+    ]);
+  }
+
+  if (kind === 'failed') {
+    const message = outcome?.error ?? outcome?.detail ?? 'Could not delete the certificate.';
+    return fail(io, message, {
+      ...payloadBase,
+      code: outcome?.code ?? 'delete_failed',
+      saved: false,
+      applied: false,
+      reloaded: false,
+      restored: outcome?.restored === true,
+      pendingApply: outcome?.pendingApply ?? null,
+      warnings,
+    }).code;
+  }
+
+  const hasFields = outcome?.applied !== undefined
+    || outcome?.reloaded !== undefined
+    || outcome?.pendingApply !== undefined;
+  const applied = outcome?.applied === true;
+  const reloaded = outcome?.reloaded === true;
+  const lines = [hasFields && applied
+    ? `Deleted certificate for ${domain}${choice ? ` (${choice})` : ''}. Applied — nginx reloaded`
+    : `Deleted certificate for ${domain}${choice ? ` (${choice})` : ''}.`];
+  return emit(io, 0, {
+    ok: true,
+    ...payloadBase,
+    ...(hasFields ? { applied, reloaded } : {}),
+    pendingApply: outcome?.pendingApply ?? null,
+    warnings,
+  }, lines);
 }
 
 async function performDelete(domain, { opts, d, io }) {
@@ -529,15 +907,7 @@ async function performDelete(domain, { opts, d, io }) {
 
   if (outcome?.ok) {
     recordAction(deps, 'ssl.delete', domain);
-    const payload = {
-      ok: true,
-      action: 'delete',
-      domain,
-      deleted: outcome.domain ?? domain,
-      directory: outcome.directory ?? null,
-      changedDomains: outcome.changedDomains ?? [],
-    };
-    return emit(io, 0, payload, [`Deleted certificate for ${domain}.`]);
+    return emitDeleteOutcome(outcome, { io, domain });
   }
 
   if (outcome?.code === 'cert_in_use') {
@@ -578,15 +948,12 @@ async function performDelete(domain, { opts, d, io }) {
           });
           if (second?.ok) {
             recordAction(deps, 'ssl.delete', domain);
-            const payload = {
-              ok: true,
-              action: 'delete',
-              domain,
-              deleted: second.domain ?? domain,
-              chosen: choice,
-              changedDomains: second.changedDomains ?? [],
-            };
-            return emit(io, 0, payload, [`Deleted certificate for ${domain} (${choice}).`]);
+            return emitDeleteOutcome(second, { io, domain, choice });
+          }
+          if (second?.code === 'reload_failed'
+            || second?.code === 'nginx_reload_failed'
+            || classifyApply(second) === 'reload_failed') {
+            return emitDeleteOutcome(second, { io, domain, choice });
           }
           const message = second?.error ?? second?.detail ?? 'Could not delete the certificate.';
           return fail(io, message, {
@@ -639,9 +1006,20 @@ async function performDelete(domain, { opts, d, io }) {
       hint: 'Choose a replacement certificate that covers every name; nothing was changed.',
     }, [' Choose a replacement certificate that covers every name; nothing was changed.']).code;
   }
+  if (outcome?.code === 'reload_failed'
+    || outcome?.code === 'nginx_reload_failed'
+    || pendingReasonOf(outcome?.pendingApply)) {
+    return emitDeleteOutcome(outcome, { io, domain });
+  }
   return fail(io, outcome?.error ?? outcome?.detail ?? 'Could not delete the certificate.', {
     code: outcome?.code ?? 'delete_failed',
     domain,
+    saved: outcome?.saved === true,
+    applied: false,
+    reloaded: false,
+    restored: outcome?.restored === true,
+    pendingApply: outcome?.pendingApply ?? null,
+    warnings: Array.isArray(outcome?.warnings) ? outcome.warnings : [],
     hint: outcome?.code === 'hand_edited'
       ? 'Edit the listed config files by hand or restore a managed version, then try again; nothing was changed.'
       : undefined,
@@ -656,13 +1034,13 @@ export async function sslCommand(action, args = [], opts = {}) {
   const yes = hasFlag(flags, 'yes');
   const target = args[0] ?? null;
 
-  if (!['list', 'issue', 'renew', 'delete'].includes(action)) {
+  if (!['list', 'issue', 'renew', 'delete', 'unmanaged', 'take-over'].includes(action)) {
     return fail(io, `Unknown ssl action: ${action}`, {}, [
-      'Available: list, issue <domain>, renew <domain>, renew --all, delete <domain>',
+      'Available: list, issue <domain>, renew <domain>, renew --all, delete <domain>, unmanaged, take-over <file|domain>',
     ]).code;
   }
 
-  const isWrite = action === 'issue' || action === 'renew' || action === 'delete';
+  const isWrite = action === 'issue' || action === 'renew' || action === 'delete' || action === 'take-over';
   if (isWrite) {
     const gateCode = await gateWriteCommand({
       command: 'ssl',
@@ -679,6 +1057,10 @@ export async function sslCommand(action, args = [], opts = {}) {
 
   try {
     if (action === 'list') return await listCertificates(opts, d, io);
+    if (action === 'unmanaged') return await listUnmanagedCommand(opts, d, io);
+    if (action === 'take-over') {
+      return await takeOverCommand({ ...opts, flags, options, deps: opts.deps ?? {} }, d, io, args);
+    }
     if (action === 'issue') {
       if (!target) return fail(io, 'A domain name is required: ezz ssl issue <domain>').code;
       return await performIssue(target, { opts: { ...opts, flags, deps: opts.deps ?? {} }, d, io });

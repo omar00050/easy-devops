@@ -362,6 +362,7 @@ export function permissionForCommand(command, payload = {}) {
         if (payload.action === 'delete' && payload.deleteCert === true) needed.push('ssl.delete');
         return needed;
       }
+      if (payload?.action === 'rewrite') return ['domains.edit', 'nginx.reload'];
       const map = {
         create: 'domains.create',
         update: 'domains.edit',
@@ -385,6 +386,13 @@ export function permissionForCommand(command, payload = {}) {
         // file and reloads nginx (edit + reload). Only an explicit true applies.
         return payload?.confirm === true
           ? ['nginx.config.edit', 'nginx.reload']
+          : 'nginx.config.view';
+      }
+      if (payload?.action === 'takeOverUnmanaged') {
+        // A preview reads the nginx file (view); confirming issues a managed
+        // certificate, rewrites the config and reloads nginx.
+        return payload?.confirm === true
+          ? ['ssl.issue', 'nginx.config.edit', 'nginx.reload']
           : 'nginx.config.view';
       }
       const map = {

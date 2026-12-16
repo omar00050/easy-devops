@@ -14,6 +14,9 @@
  * the window reopens, so a stage's running -> ok/failed pair cannot be lost to
  * the throttle. A listener that throws never breaks the issuance that is doing
  * the real work.
+ *
+ * Stage order is an invariant too: an earlier stage cannot stay running after
+ * a later stage started or finished, and events leave in stage order.
  */
 
 import crypto from 'node:crypto';
@@ -22,6 +25,23 @@ export const OP_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 export const PROGRESS_WINDOW_MS = 1000;
 export const PROGRESS_MAX_PER_WINDOW = 5;
 export const PROGRESS_DETAIL_MAX = 300;
+
+/**
+ * The certificate operation stages, in the order they happen. Kept here so
+ * progress.js and ssl-issuer.js share one list without importing each other
+ * (ssl-issuer imports this module). Same strings as ISSUANCE_STAGES.
+ */
+export const PROGRESS_STAGE_ORDER = Object.freeze([
+  'preflight',
+  'account and order',
+  'challenge ready',
+  'waiting for validation',
+  'certificate received',
+  'files written',
+  'nginx config test',
+  'nginx reload',
+  'https verified',
+]);
 
 /** True for a caller-supplied operation id that is safe to echo back. */
 export function isValidOpId(value) {
@@ -72,6 +92,15 @@ export function sanitizeDetail(value) {
 /**
  * Creates the per-operation reporter.
  *
+ * Stage state is tracked per operation. Invariants:
+ *  - before a stage is reported, earlier stages still `running` are closed `ok`
+ *    ("finished before the next stage started");
+ *  - an earlier stage can never be reported `running` after a later stage has
+ *    a terminal state (ok/failed/skipped), and a terminal stage never goes back
+ *    to running;
+ *  - throttled events leave in stage order, and a pending terminal state is
+ *    never dropped in favour of a pending running event for the same stage.
+ *
  * @param {Object} [options]
  * @param {string|null} [options.opId]
  * @param {string|null} [options.domain]
@@ -106,6 +135,18 @@ export function createSslProgress({
   let sentInWindow = 0;
   let timer = null;
   const deferred = new Map();
+  const stageState = new Map();
+  const unknownRank = new Map();
+  let nextUnknownRank = PROGRESS_STAGE_ORDER.length;
+  const VALID_STATUSES = new Set(['running', 'ok', 'failed', 'skipped']);
+  const TERMINAL_STATUSES = new Set(['ok', 'failed', 'skipped']);
+
+  const rankOf = (stage) => {
+    const known = PROGRESS_STAGE_ORDER.indexOf(stage);
+    if (known !== -1) return known;
+    if (!unknownRank.has(stage)) unknownRank.set(stage, nextUnknownRank++);
+    return unknownRank.get(stage);
+  };
 
   const safeEmit = (payload) => {
     try { if (onEvent) onEvent(payload); } catch { /* never break the work */ }
@@ -126,56 +167,102 @@ export function createSslProgress({
     } catch { timer = null; }
   };
 
+  const sortedDeferred = () => [...deferred.entries()]
+    .sort((a, b) => rankOf(a[0]) - rankOf(b[0]));
+
+  const drain = () => {
+    if (deferred.size === 0) return;
+    const t = now();
+    if (t - windowStartedAt >= windowMs) {
+      windowStartedAt = t;
+      sentInWindow = 0;
+    }
+    for (const [stage, payload] of sortedDeferred()) {
+      if (sentInWindow >= maxPerWindow) break;
+      if (deferred.get(stage) !== payload) continue;
+      deferred.delete(stage);
+      sentInWindow += 1;
+      safeEmit(payload);
+    }
+    if (deferred.size) arm();
+  };
+
   const flush = () => {
-    try {
-      if (deferred.size === 0) return;
-      const t = now();
-      if (t - windowStartedAt >= windowMs) {
-        windowStartedAt = t;
-        sentInWindow = 0;
-      }
-      for (const [stage, payload] of [...deferred]) {
-        if (sentInWindow >= maxPerWindow) break;
-        deferred.delete(stage);
-        sentInWindow += 1;
-        safeEmit(payload);
-      }
-      if (deferred.size) arm();
-    } catch { /* never throw from a timer */ }
+    try { drain(); } catch { /* never throw from a timer */ }
+  };
+
+  const makePayload = (stage, status, detail) => {
+    const payload = {
+      opId,
+      domain,
+      stage,
+      status,
+      elapsedMs: Math.max(0, now() - startedAt),
+      at: new Date().toISOString(),
+    };
+    const clean = sanitizeDetail(detail);
+    if (clean) payload.detail = clean;
+    return payload;
+  };
+
+  const emitPayload = (payload) => {
+    const t = now();
+    if (t - windowStartedAt >= windowMs) {
+      windowStartedAt = t;
+      sentInWindow = 0;
+    }
+    // If older stages are waiting, emit them first so throttling can never
+    // reorder the timeline.
+    if (deferred.size > 0 && sentInWindow < maxPerWindow) drain();
+    if (deferred.size === 0 && sentInWindow < maxPerWindow) {
+      sentInWindow += 1;
+      safeEmit(payload);
+      return;
+    }
+    const existing = deferred.get(payload.stage);
+    if (existing && TERMINAL_STATUSES.has(existing.status)
+      && !TERMINAL_STATUSES.has(payload.status)) {
+      // Never drop a terminal state in favour of a later running heartbeat.
+      arm();
+      return;
+    }
+    deferred.set(payload.stage, payload);
+    arm();
+  };
+
+  const closeEarlierRunning = (rank) => {
+    const earlier = [];
+    for (const [stage, status] of stageState) {
+      if (status === 'running' && rankOf(stage) < rank) earlier.push(stage);
+    }
+    earlier.sort((a, b) => rankOf(a) - rankOf(b));
+    for (const stage of earlier) {
+      stageState.set(stage, 'ok');
+      emitPayload(makePayload(stage, 'ok', 'finished before the next stage started'));
+    }
   };
 
   const report = (stage, status, detail) => {
     try {
+      const stageName = String(stage);
       const statusName = String(status);
-      if (!['running', 'ok', 'failed', 'skipped'].includes(statusName)) return;
+      if (!VALID_STATUSES.has(statusName)) return;
+      const rank = rankOf(stageName);
 
-      const elapsedMs = Math.max(0, now() - startedAt);
-      const payload = {
-        opId,
-        domain,
-        stage: String(stage),
-        status: statusName,
-        elapsedMs,
-        at: new Date().toISOString(),
-      };
-      const clean = sanitizeDetail(detail);
-      if (clean) payload.detail = clean;
-
-      const t = now();
-      if (t - windowStartedAt >= windowMs) {
-        windowStartedAt = t;
-        sentInWindow = 0;
-      }
-
-      if (sentInWindow < maxPerWindow) {
-        sentInWindow += 1;
-        safeEmit(payload);
+      if (statusName === 'running') {
+        for (const [other, otherStatus] of stageState) {
+          if (!TERMINAL_STATUSES.has(otherStatus)) continue;
+          if (other === stageName || rankOf(other) > rank) return;
+        }
+        closeEarlierRunning(rank);
+        stageState.set(stageName, 'running');
+        emitPayload(makePayload(stageName, statusName, detail));
         return;
       }
 
-      // Over the budget: remember only the newest event for this stage.
-      deferred.set(payload.stage, payload);
-      arm();
+      closeEarlierRunning(rank);
+      stageState.set(stageName, statusName);
+      emitPayload(makePayload(stageName, statusName, detail));
     } catch { /* never throw */ }
   };
 

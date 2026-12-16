@@ -24,6 +24,17 @@ import { checkConfigDirAccess } from '../../core/configDirAccess.js';
 import { failingRenewals } from '../../core/cert-renewal.js';
 import { daemonStatus } from '../lib/daemonBridge.js';
 import { invalidate as invalidateProbe, probe } from '../../core/probeCache.js';
+import { readPendingApply } from '../../core/nginx-pending.js';
+import { isElevated as defaultIsElevated } from '../../core/service/windowsService.js';
+import {
+  helperStatus as defaultHelperStatus,
+  installOperatorHelper,
+  startOperatorHelper,
+  stopOperatorHelper,
+  restartOperatorHelper,
+  uninstallOperatorHelper,
+  readOperatorHelperLog,
+} from '../../core/service/operatorHelper.js';
 
 const SERVER_MODE = MODES.SERVER;
 
@@ -203,15 +214,129 @@ function invalidatePm2Probes() {
   try { invalidateProbe(PM2_PROBE_KEY); } catch { /* nothing cached */ }
 }
 
+/**
+ * The core operator-helper actions, grouped so tests can inject fakes and the
+ * routes stay one lookup table.
+ */
+const OPERATOR_HELPER_ACTIONS = Object.freeze({
+  install: installOperatorHelper,
+  start: startOperatorHelper,
+  stop: stopOperatorHelper,
+  restart: restartOperatorHelper,
+  uninstall: uninstallOperatorHelper,
+});
+
+const DEFAULT_OPERATOR_HELPER_API = Object.freeze({
+  helperStatus: defaultHelperStatus,
+  readOperatorHelperLog,
+  ...OPERATOR_HELPER_ACTIONS,
+});
+
+/** The elevation_required answer the dashboard already uses. */
+function operatorElevationBody(action) {
+  const command = `ezz operator ${action}`;
+  return {
+    error: 'elevation_required',
+    code: 'elevation_required',
+    action,
+    message: `The operator helper '${action}' action needs an Administrator PowerShell. Run: ${command}`,
+    command,
+    shell: 'Administrator PowerShell',
+    fix: `Open PowerShell with "Run as administrator" (Administrator PowerShell) and run: ${command}`,
+  };
+}
+
+function operatorHelperRefusalStatus(code) {
+  if (code === 'elevation_required') return 403;
+  if (code === 'unsupported' || code === 'bad_request' || code === 'invalid') return 400;
+  if (code === 'not_found') return 404;
+  if ([
+    'needs_confirmation',
+    'operator_not_recorded',
+    'runtime_missing',
+    'helper_not_running',
+    'version_mismatch',
+    'task_create_failed',
+    'task_start_failed',
+    'task_stop_failed',
+    'task_delete_failed',
+    'key_acl_failed',
+    'script_copy_failed',
+  ].includes(code)) return 409;
+  return 500;
+}
+
+function normalizeOperatorHelper(status) {
+  const s = status && typeof status === 'object' ? status : {};
+  return {
+    supported: s.supported === true,
+    installed: s.installed === true,
+    running: s.running === true,
+    state: typeof s.state === 'string' ? s.state : 'unsupported',
+    version: s.version ?? null,
+    expectedVersion: s.expectedVersion ?? null,
+    serviceConnected: s.serviceConnected === true,
+    lastError: s.lastError ?? null,
+    fix: s.fix ?? null,
+    text: typeof s.text === 'string' ? s.text : '',
+  };
+}
+
+function normalizeNginxOwner(owner, config = {}) {
+  const o = owner && typeof owner === 'object' ? owner : {};
+  const managed = o.managed !== undefined
+    ? o.managed === true
+    : config.nginxManagedByService === true;
+  const startWithService = o.startWithService !== undefined
+    ? o.startWithService === true
+    : config.nginxStartWithService === true;
+  return {
+    ...o,
+    managed,
+    startWithService,
+    running: o.running === true,
+    owner: o.owner ?? (o.running === true ? null : 'none'),
+    ownerName: o.ownerName ?? null,
+    isService: o.isService === true,
+    startupEntries: Array.isArray(o.startupEntries) ? o.startupEntries : [],
+    fix: o.fix ?? null,
+    text: typeof o.text === 'string' ? o.text : '',
+  };
+}
+
 class ProcessesController {
   /**
-   * @param {{ runner?: Object, invalidate?: Function }} [deps] Injected by
-   *   tests, so an install can be proved against a stub npm and never runs the
-   *   real one. Production uses the real runner and drops the real probes.
+   * @param {{ runner?: Object, invalidate?: Function, service?: Object,
+   *   operatorHelper?: Object, elevator?: Function, windows?: boolean,
+   *   pendingApplyReader?: Function, probePm2?: Function, detectPm2?: Function,
+   *   dataDir?: Function }} [deps] Injected by tests, so an action can be
+   *   proved against stubs and never runs a real command.
    */
-  constructor({ runner: runnerApi = runner, invalidate = invalidatePm2Probes } = {}) {
+  constructor({
+    runner: runnerApi = runner,
+    invalidate = invalidatePm2Probes,
+    service: serviceApi = service,
+    operatorHelper: operatorHelperApi = DEFAULT_OPERATOR_HELPER_API,
+    elevator = (opts) => defaultIsElevated(opts),
+    windows = isWindows,
+    pendingApplyReader = readPendingApply,
+    probePm2 = probe,
+    detectPm2: detectPm2Fn = detectPm2,
+    dataDir = () => getDataDir(),
+  } = {}) {
     this.runner = runnerApi;
     this.invalidate = invalidate;
+    this.service = serviceApi;
+    this.operatorHelper = {
+      ...DEFAULT_OPERATOR_HELPER_API,
+      ...(operatorHelperApi ?? {}),
+    };
+    this.elevator = elevator;
+    this.windows = windows === true;
+    this.pendingApplyReader = pendingApplyReader;
+    this.probePm2 = probePm2;
+    this.detectPm2 = detectPm2Fn;
+    this.dataDir = dataDir;
   }
 
   /**
@@ -428,21 +553,22 @@ class ProcessesController {
         // and refresh behind the response. See core/probeCache.js for the
         // measurements that made this necessary - this endpoint took about 20
         // seconds on Windows, where one spawn costs about a second.
-        service.status({ cache: true }),
+        this.service.status({ cache: true }),
         // Cached for the same reason, and under the same `service:` prefix so
         // one invalidation covers it. `probeVersion: false` unless PM2's daemon
         // is already up, and no daemon start: reporting must never bring a PM2
         // daemon to life on a machine that does not use one.
-        probe(PM2_PROBE_KEY, detectPm2, { ttlMs: PM2_TTL_MS }),
+        this.probePm2(PM2_PROBE_KEY, this.detectPm2, { ttlMs: PM2_TTL_MS }),
       ]);
 
       // The cheap, synchronous state plus `connected` — the same object the
       // `service:changed` socket event carries, so the UI has one shape.
       const live = daemonStatus();
 
+      let config = {};
       let configDirAccess = null;
       try {
-        const config = loadConfig();
+        config = loadConfig();
         configDirAccess = checkConfigDirAccess({
           nginxDir: config.nginxDir,
           sslDir: config.sslDir,
@@ -458,13 +584,32 @@ class ProcessesController {
 
       let recorded = {};
       try {
-        recorded = service.recordedState ? (service.recordedState() ?? {}) : {};
+        recorded = this.service.recordedState ? (this.service.recordedState() ?? {}) : {};
       } catch { recorded = {}; }
 
       let renewals = [];
       try {
         renewals = failingRenewals();
       } catch { renewals = []; }
+
+      // 1.4.11 (Parts A/B/D.9/D.3): the operator helper, the nginx owner and
+      // the saved-but-not-applied marker are additive. The service probes
+      // already supply the first two; helperStatus() is only the fallback.
+      let operatorHelperSource = native?.operatorHelper;
+      if (!operatorHelperSource && typeof this.operatorHelper.helperStatus === 'function') {
+        try {
+          operatorHelperSource = await this.operatorHelper.helperStatus({ dataDir: this.dataDir() });
+        } catch { operatorHelperSource = null; }
+      }
+      const operatorHelper = normalizeOperatorHelper(operatorHelperSource);
+      const nginxOwner = normalizeNginxOwner(native?.nginxOwner, config);
+      let pendingNginxApply;
+      try {
+        const pending = this.pendingApplyReader();
+        pendingNginxApply = pending && typeof pending === 'object' ? pending : { pending: false };
+      } catch {
+        pendingNginxApply = { pending: false };
+      }
 
       res.json({
         // ── The native background service ────────────────────────────────
@@ -492,6 +637,11 @@ class ProcessesController {
           installed: pm2.value?.installed ?? null,
           version: pm2.value?.version ?? null,
           path: pm2.value?.path ?? null,
+          // 1.4.11: 'helper' when this service account reaches PM2 through the
+          // operator helper, else null (same field as service:state.pm2.via).
+          via: (() => {
+            try { return this.runner.pm2Access()?.via ?? null; } catch { return null; }
+          })(),
         },
 
         // How old the measured parts are, and whether anything is still being
@@ -514,6 +664,11 @@ class ProcessesController {
         operatorConfigAccess: recorded.operatorConfigAccess ?? null,
         failingRenewals: renewals,
         pm2Boot: typeof recorded.pm2Boot === 'string' ? recorded.pm2Boot : null,
+
+        // ── 1.4.11 (all additive) ─────────────────────────────────────────
+        operatorHelper,
+        nginxOwner,
+        pendingNginxApply,
       });
     } catch (err) {
       res.status(500).json({ error: 'Internal server error' });
@@ -538,6 +693,123 @@ class ProcessesController {
    */
   async restart(req, res) {
     return runLifecycle(res, 'restart', () => service.restart({}));
+  }
+
+  async helperStatusOnly() {
+    if (typeof this.operatorHelper.helperStatus !== 'function') return null;
+    try {
+      return await this.operatorHelper.helperStatus({ dataDir: this.dataDir() });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * POST /api/service/operator-helper/:action
+   *
+   * The five Windows Server helper actions. They need elevation; the dashboard
+   * never elevates itself, so a non-elevated request gets the same 403
+   * elevation_required shape the service lifecycle endpoints use.
+   */
+  async operatorHelperAction(req, res) {
+    const action = req.params?.action;
+    try {
+      if (!Object.prototype.hasOwnProperty.call(OPERATOR_HELPER_ACTIONS, action)) {
+        return res.status(400).json({
+          error: `Unknown operator helper action: ${action}`,
+          code: 'unknown_action',
+          fix: 'Use one of: install, start, stop, restart, uninstall.',
+        });
+      }
+
+      if (this.windows) {
+        let elevated = false;
+        try {
+          elevated = (await this.elevator({})) === true;
+        } catch {
+          elevated = false;
+        }
+        if (!elevated) {
+          return res.status(403).json(operatorElevationBody(action));
+        }
+      }
+
+      const fn = this.operatorHelper[action] ?? OPERATOR_HELPER_ACTIONS[action];
+      const result = await fn({ dataDir: this.dataDir() });
+      try { this.service.invalidateProbes?.(); } catch { /* no cache to drop */ }
+
+      if (result?.ok === true) {
+        const status = result.status ?? await this.helperStatusOnly();
+        const text = typeof result.text === 'string'
+          ? result.text
+          : (typeof status?.text === 'string' ? status.text : '');
+        return res.json({ ok: true, action, status: status ?? null, text });
+      }
+
+      const code = typeof result?.code === 'string' && result.code
+        ? result.code
+        : 'operator_helper_failed';
+      const error = result?.error ?? result?.reason ?? result?.message
+        ?? `The operator helper '${action}' action failed.`;
+      const fix = result?.fix ?? `Check the operator helper status, then run ezz operator ${action} from an Administrator PowerShell.`;
+      return res.status(operatorHelperRefusalStatus(code)).json({
+        ...(result && typeof result === 'object' ? result : {}),
+        ok: false,
+        action,
+        code,
+        error,
+        fix,
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        action: typeof action === 'string' ? action : null,
+        code: 'operator_helper_failed',
+        error: err?.message ?? 'The operator helper action failed.',
+        fix: 'Run ezz operator status from an Administrator PowerShell, then try again.',
+      });
+    }
+  }
+
+  /**
+   * GET /api/service/operator-helper/logs?lines=N
+   * Returns the tail of the helper log; an uninstalled helper is an empty tail
+   * with a note, not an error.
+   */
+  async operatorHelperLogs(req, res) {
+    try {
+      const requested = Number(req.query?.lines);
+      const lines = Math.max(
+        1,
+        Math.min(500, Number.isFinite(requested) ? Math.trunc(requested) : 100),
+      );
+      const dataDir = this.dataDir();
+      const status = await this.helperStatusOnly();
+      if (status && status.installed !== true) {
+        return res.json({
+          lines: [],
+          text: '',
+          note: typeof status.text === 'string' && status.text
+            ? status.text
+            : 'The operator helper is not installed.',
+        });
+      }
+      const read = this.operatorHelper.readOperatorHelperLog ?? readOperatorHelperLog;
+      const result = await read({ dataDir, lines });
+      if (result?.ok === false) {
+        return res.status(500).json({
+          error: result.error ?? 'Could not read the operator helper log.',
+          lines: [],
+          text: '',
+        });
+      }
+      return res.json({
+        lines: Array.isArray(result?.lines) ? result.lines : [],
+        text: typeof result?.text === 'string' ? result.text : '',
+      });
+    } catch (err) {
+      return res.status(500).json({ error: 'Internal server error' });
+    }
   }
 }
 

@@ -90,6 +90,10 @@ class SettingsController {
 				sslAutoRenewDaysMin: MIN_AUTO_RENEW_DAYS,
 				sslAutoRenewDaysMax: MAX_AUTO_RENEW_DAYS,
 				pm2RestoreAfterReboot: config.pm2RestoreAfterReboot !== false,
+				// 1.4.11: nginx is started/stopped/reloaded by the Windows
+				// Server service. Both default to false; ignored on other modes.
+				nginxManagedByService: config.nginxManagedByService === true,
+				nginxStartWithService: config.nginxStartWithService === true,
 				// Where NEW deployed apps are created. Existing apps stay where they
 				// were created; moving one is an action on the Deployments page.
 				deployDir: deployRoot(),
@@ -118,6 +122,7 @@ class SettingsController {
 			const {
 				dashboardPort, dashboardPassword, nginxDir, sslDir, acmeEmail, dashboardBindAddress,
 				dashboardAuth, dashboardUi, sslAutoRenew, sslAutoRenewDays, deployDir, pm2RestoreAfterReboot,
+				nginxManagedByService, nginxStartWithService,
 			} = req.body;
 
 			const current = loadConfig();
@@ -189,6 +194,12 @@ class SettingsController {
 			if (pm2RestoreAfterReboot !== undefined && typeof pm2RestoreAfterReboot !== 'boolean') {
 				return res.status(400).json({ error: 'pm2RestoreAfterReboot must be true or false' });
 			}
+			if (nginxManagedByService !== undefined && typeof nginxManagedByService !== 'boolean') {
+				return res.status(400).json({ error: 'nginxManagedByService must be true or false' });
+			}
+			if (nginxStartWithService !== undefined && typeof nginxStartWithService !== 'boolean') {
+				return res.status(400).json({ error: 'nginxStartWithService must be true or false' });
+			}
 			if (sslAutoRenew !== undefined && typeof sslAutoRenew !== 'boolean') {
 				return res.status(400).json({ error: 'sslAutoRenew must be true or false' });
 			}
@@ -235,6 +246,8 @@ class SettingsController {
 			if (deployDir !== undefined) updates.deployDir = resetDeployDir ? null : path.resolve(deployDir.trim());
 			if (sslAutoRenew !== undefined) updates.sslAutoRenew = sslAutoRenew;
 			if (pm2RestoreAfterReboot !== undefined) updates.pm2RestoreAfterReboot = pm2RestoreAfterReboot;
+			if (nginxManagedByService !== undefined) updates.nginxManagedByService = nginxManagedByService;
+			if (nginxStartWithService !== undefined) updates.nginxStartWithService = nginxStartWithService;
 			if (sslAutoRenewDays !== undefined) updates.sslAutoRenewDays = normalizeAutoRenewDays(sslAutoRenewDays);
 
 			saveConfig({ ...currentConfig, ...updates });

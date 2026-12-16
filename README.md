@@ -30,8 +30,10 @@ No external ACME binaries required — SSL certificates are issued via [`acme-cl
 
 - **Node.js 18+** (with npm)
 - **Linux** (Debian/Ubuntu/etc.) or **Windows**
-- Windows Server mode needs one Administrator/UAC approval when the service is installed or repaired.
+- Windows Server mode needs one Administrator/UAC approval when the service is installed or repaired. Updating on Windows Server, installing the optional operator helper (`ezz operator install`), and fixing nginx ownership (`ezz nginx owner-fix`) also need an Administrator PowerShell. You are never asked for a password.
 - Optional: nginx, nvm (the bootstrap installer uses nvm only from a pinned release; otherwise it prints the manual commands)
+
+**Windows Server notes:** the background service runs as `NT SERVICE\EasyDevOps`, separate from your account. The operator helper is opt-in (`ezz operator install`; never installed by install, repair or update) and lets the service run allow-listed PM2, npm and git commands for your account, so Hub process actions, Hub deploys and service-owned nginx work. Both "nginx is managed by the service" and "Start nginx with the service" are off by default in Settings → Service; `ezz nginx owner-fix --confirm` moves a Startup-folder or SYSTEM nginx under the service, and `ezz nginx startup-cleanup --confirm` moves old Startup entries to the backup folder.
 
 ## Installation
 
@@ -115,7 +117,7 @@ npx easy-devops
 ### CLI Overview
 
 ```
-  ███████╗███████╗     Easy DevOps  v1.4.10
+  ███████╗███████╗     Easy DevOps  v1.4.11
   ██╔════╝╚════██╗     ─────────────────────
   █████╗      ██╔╝     CLI & Web Dashboard
   ██╔══╝     ██╔╝      Nginx · SSL · Domains · Node.js
@@ -446,7 +448,7 @@ easy-devops/
 | SSL — DNS-01 (acme-client) | ✅ | ✅ |
 | Wildcard Certificates | ✅ | ✅ |
 | Node.js (nvm) | ✅ with an already-installed nvm | ✅ with an already-installed nvm-windows |
-| Nginx service control | systemctl | nginx.exe direct |
+| Nginx service control | systemctl | nginx.exe direct; on Windows Server, service-managed nginx through the opt-in operator helper (`nginxManagedByService`) |
 
 ---
 

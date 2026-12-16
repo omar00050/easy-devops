@@ -83,10 +83,10 @@ async function waitUntil(fn, { timeoutMs = 3_000, everyMs = 25 } = {}) {
 // ─── The contract's exact texts ──────────────────────────────────────────────
 
 const UNKNOWN_MESSAGE = 'PM2 runs under the account that started it; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.';
-const UNKNOWN_FIX = 'Run ezz service repair in an Administrator PowerShell, signed in as the user who runs PM2, so the Hub can name that user. Manage the apps on the server meanwhile. The operator helper that lets the Hub control PM2 is planned for 1.4.11.';
+const UNKNOWN_FIX = 'Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as the user. Install the operator helper: ezz operator install from an Administrator PowerShell (optional; see the docs).';
 
 const namedMessage = (user) => `PM2 runs under the user ${user}; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.`;
-const namedFix = (user) => `Manage these apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them. The operator helper that lets the Hub control PM2 is planned for 1.4.11.`;
+const namedFix = (user) => `Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them. Install the operator helper: ezz operator install from an Administrator PowerShell (optional; see the docs).`;
 
 const SERVICE_ACCOUNT = Object.freeze({
   user: 'EasyDevOps',
@@ -183,9 +183,9 @@ function basePm2State(overrides = {}) {
   };
 }
 
-/** The contract's 1.4.9 `pm2` object, in field order. */
-function pm2Object({ state, reason = null, message = null, fix = null, user = null }) {
-  return { state, reason, message, fix, user };
+/** The contract's 1.4.9 `pm2` object, in field order, plus additive 1.4.11 `via`. */
+function pm2Object({ state, reason = null, message = null, fix = null, user = null, via = null }) {
+  return { state, reason, message, fix, user, via };
 }
 
 /**

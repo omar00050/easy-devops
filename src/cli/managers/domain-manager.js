@@ -15,16 +15,107 @@ import inquirer from 'inquirer';
 import ora from 'ora';
 import fs from 'fs/promises';
 import Table from 'cli-table3';
-import { run } from '../../core/shell.js';
 import { loadConfig } from '../../core/config.js';
-import { getDomains, saveDomains, findDomain, createDomain, DOMAIN_DEFAULTS } from '../../core/domains-db.js';
+import { getDomains, saveDomains, findDomain, createDomain, DOMAIN_DEFAULTS, handleHubDomainCommand } from '../../core/domains-db.js';
 import { getDefaultCertPaths } from '../../core/nginx-conf-generator.js';
-import { writeConfWithTest, findBackslashCertPaths } from '../../core/nginx-apply.js';
+import { writeConfWithTest } from '../../core/nginx-apply.js';
+import { normalizeDomainCertPaths } from '../../core/cert-paths.js';
 import { prepareDomainForHttpChallenge, describeIssuance } from '../../core/ssl-issuer.js';
 import { issueCert } from './ssl-manager.js';
-import { isWindows, nginxTestCmd, nginxReloadCmd, combineOutput, isNginxTestOk } from '../../core/platform.js';
-import { renameWithRetryAsync } from '../../core/atomicState.js';
+import { isWindows } from '../../core/platform.js';
 import { page, pause, BACK } from '../ui/page.js';
+
+async function silenceConsole(fn) {
+  const original = console.log;
+  console.log = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.log = original;
+  }
+}
+
+// ─── D.9 apply result messages ──────────────────────────────────────────────
+
+function pendingReasonOf(pending) {
+  if (!pending) return null;
+  if (typeof pending === 'string') return pending;
+  return typeof pending === 'object' ? (pending.reason ?? null) : null;
+}
+
+function pendingLines(pending) {
+  const reason = pendingReasonOf(pending) ?? 'reload_failed';
+  const lines = [
+    `Saved changes not applied yet — nginx has not reloaded them (${reason}). Run: ezz nginx reload`,
+  ];
+  const detail = typeof pending === 'object' ? pending?.detail : null;
+  if (detail) {
+    const first = String(detail).split(/\r?\n/)[0].trim();
+    if (first) lines.push(`  ${first.length > 160 ? `${first.slice(0, 160)}…` : first}`);
+  }
+  return lines;
+}
+
+function classifyApply(result) {
+  if (!result) return 'failed';
+  if (result.code === 'reload_failed') return 'reload_failed';
+  if (pendingReasonOf(result.pendingApply) === 'reload_failed') return 'reload_failed';
+  if (result.ok === false) return 'failed';
+  if (result.applied === false) {
+    if (pendingReasonOf(result.pendingApply) === 'nginx_stopped' || result.nginxRunning === false) {
+      return 'nginx_stopped';
+    }
+    if (result.code === 'service_unreachable'
+      || pendingReasonOf(result.pendingApply) === 'service_unreachable'
+      || result.pendingApply) {
+      return 'reload_failed';
+    }
+    return 'nginx_stopped';
+  }
+  return 'applied';
+}
+
+function reloadFailureText(result) {
+  const raw = typeof result?.error === 'string' ? result.error
+    : (typeof result?.applyError === 'string' ? result.applyError : '');
+  if (/^Saved, but nginx did not take it/.test(raw)) return raw;
+  if (raw) return `Saved, but nginx did not take it — reload failed: ${raw}`;
+  const detail = String(result?.output ?? '').trim() || 'nginx reload failed';
+  return `Saved, but nginx did not take it — reload failed: ${detail}`;
+}
+
+function applyFailureText(result) {
+  const raw = typeof result?.error === 'string' && result.error
+    ? result.error
+    : 'nginx config test failed';
+  if (/^nginx -t failed:/.test(raw)) return raw;
+  if (result?.testFailed || /nginx rejected/i.test(raw)) return `nginx -t failed: ${raw}`;
+  return raw;
+}
+
+async function printApplyResult(result, spinner, { okLabel, failedLabel }) {
+  const kind = classifyApply(result);
+  if (kind === 'applied') {
+    spinner.succeed(okLabel);
+    console.log(chalk.green(' Applied — nginx reloaded'));
+    return true;
+  }
+  if (kind === 'nginx_stopped') {
+    spinner.succeed(okLabel);
+    console.log(chalk.yellow(' Saved; nginx is not running, it will use this when it starts.'));
+    return true;
+  }
+  if (kind === 'reload_failed') {
+    spinner.fail('Reload failed');
+    console.log(chalk.red('\n ' + reloadFailureText(result)));
+    for (const line of pendingLines(result?.pendingApply)) console.log(chalk.yellow(' ' + line));
+    return false;
+  }
+  spinner.fail(failedLabel);
+  console.log(chalk.red('\n ' + applyFailureText(result)));
+  if (result?.restored === true) console.log(chalk.yellow(' (previous config restored)'));
+  return false;
+}
 
 // ─── List Domains ───────────────────────────────────────────────────────
 
@@ -73,19 +164,6 @@ async function listDomainsAction() {
   }
 
   console.log('\n' + table.toString() + '\n');
-
-  // Report-only: existing configs are never rewritten automatically.
-  if (isWindows) {
-    const affected = findBackslashCertPaths(domains);
-    if (affected.length > 0) {
-      console.log(chalk.yellow(' ⚠ These domains still have backslash certificate paths:'));
-      for (const d of affected) console.log(chalk.gray(`   ${d.name}  ${d.certPath}`));
-      console.log(chalk.gray(
-        '   nginx can read \\n and \\t in those paths as escape sequences.\n' +
-        '   Edit and save a domain to regenerate it with forward slashes.\n'
-      ));
-    }
-  }
 }
 
 // ─── Add Domain ───────────────────────────────────────────────────────
@@ -331,8 +409,9 @@ async function addDomainAction() {
     advanced = advDetails;
   }
 
-  // Build domain object
-  const domain = createDomain({
+  // Build domain object (D.10: stored cert paths are normalised to forward
+  // slashes before saving; nginx itself still gets the generated config).
+  const domain = normalizeDomainCertPaths(createDomain({
     name: basic.name,
     port: basic.port,
     backendHost: basic.backendHost,
@@ -344,27 +423,33 @@ async function addDomainAction() {
     performance,
     security,
     advanced,
-  });
+  }));
 
   // Generate conf and test through the shared core apply (same code path the
   // dashboard and the Hub use, including the Windows cert-path retry).
   const spinner = ora('Generating nginx config...').start();
 
   spinner.text = 'Writing and testing config...';
-  const applied = await writeConfWithTest(domain);
-
-  if (!applied.ok) {
+  let applied;
+  try {
+    applied = await writeConfWithTest(domain);
+  } catch (error) {
     spinner.fail('Config test failed');
-    console.log(chalk.red('\n' + applied.error));
+    console.log(chalk.red('\n' + (error?.message ?? String(error))));
     return;
   }
+
+  const saved = await printApplyResult(applied, spinner, {
+    okLabel: 'Domain added successfully',
+    failedLabel: 'Config test failed',
+  });
+  if (!saved) return;
 
   // Save domain
   const domains = getDomains();
   domains.push(domain);
   saveDomains(domains);
 
-  spinner.succeed('Domain added successfully');
   console.log(chalk.gray(` Config: ${domain.configFile}\n`));
 }
 
@@ -409,36 +494,42 @@ async function editDomainAction() {
     { type: 'confirm', name: 'sslEnabled', message: 'SSL enabled?', default: existing.ssl?.enabled || false },
   ]);
 
-  const domain = { ...existing };
-
-  // Update fields
-  domain.backendHost = updates.backendHost;
-  domain.port = updates.port;
-  domain.upstreamType = updates.upstreamType;
-  domain.www = updates.www;
-  domain.behindCloudflare = updates.behindCloudflare === true;
-  domain.ssl.enabled = updates.sslEnabled;
+  const domain = normalizeDomainCertPaths({
+    ...existing,
+    backendHost: updates.backendHost,
+    port: updates.port,
+    upstreamType: updates.upstreamType,
+    www: updates.www,
+    behindCloudflare: updates.behindCloudflare === true,
+    ssl: { ...(existing.ssl ?? {}), enabled: updates.sslEnabled },
+    updatedAt: new Date().toISOString(),
+  });
 
   // Regenerate config through the shared core apply. On failure the previous
   // config content is restored exactly, so a bad edit cannot leave a broken file.
   const spinner = ora('Regenerating config...').start();
 
   spinner.text = 'Writing and testing config...';
-  const applied = await writeConfWithTest(domain);
-
-  if (!applied.ok) {
+  let applied;
+  try {
+    applied = await writeConfWithTest(domain);
+  } catch (error) {
     spinner.fail('Config test failed');
-    console.log(chalk.red('\n' + applied.error));
+    console.log(chalk.red('\n' + (error?.message ?? String(error))));
     return;
   }
+
+  const saved = await printApplyResult(applied, spinner, {
+    okLabel: 'Domain updated successfully',
+    failedLabel: 'Config test failed',
+  });
+  if (!saved) return;
 
   // Save
   const allDomains = getDomains();
   const idx = allDomains.findIndex(d => d.name === selectedName);
   allDomains[idx] = domain;
   saveDomains(allDomains);
-
-  spinner.succeed('Domain updated successfully\n');
 }
 
 // ─── Delete Domain ─────────────────────────────────────────────────────
@@ -474,48 +565,32 @@ async function deleteDomainAction() {
   const domain = findDomain(selectedName);
   if (!domain) return;
 
-  // Delete config file
-  if (domain.configFile) {
-    const { default: fs } = await import('fs/promises');
-    try {
-      await fs.unlink(domain.configFile);
-    } catch (err) {
-      if (err.code !== 'ENOENT') {
-        console.log(chalk.yellow(`Warning: Could not delete ${domain.configFile}`));
-      }
-    }
+  // Delete through the shared apply pipeline: backup, remove, nginx -t,
+  // reload (pending marker if nginx is stopped or the reload fails). No raw
+  // unlink and no separate reload.
+  let result;
+  try {
+    result = await silenceConsole(() => handleHubDomainCommand({ action: 'delete', name: selectedName }));
+  } catch (error) {
+    console.log(chalk.red(`\n Failed to delete the domain: ${error?.message ?? String(error)}\n`));
+    return;
   }
-
-  // Remove from storage
-  const remaining = domains.filter(d => d.name !== selectedName);
-  saveDomains(remaining);
-
-  console.log(chalk.green(`\n Domain "${selectedName}" deleted.\n`));
-}
-
-// ─── Reload Nginx ──────────────────────────────────────────────────────
-
-async function reloadNginxAfterChange() {
-  const { nginxDir } = loadConfig();
-  const spinner = ora('Reloading nginx...').start();
-
-  const testCmd = isWindows ? nginxTestCmd(nginxDir) : 'nginx -t';
-  const testResult = await run(testCmd, { cwd: nginxDir });
-  if (!isNginxTestOk(testResult)) {
-    spinner.fail('Config test failed');
-    console.log(chalk.red('\n' + combineOutput(testResult)));
-    return false;
+  if (!result?.ok) {
+    console.log(chalk.red(`\n ${result?.error ?? 'Failed to delete the domain.'}\n`));
+    return;
   }
-
-  const reloadResult = await run(nginxReloadCmd(nginxDir), { cwd: nginxDir });
-  if (!reloadResult.success) {
-    spinner.fail('Reload failed');
-    console.log(chalk.red('\n' + combineOutput(reloadResult)));
-    return false;
+  const kind = classifyApply(result);
+  if (kind === 'reload_failed') {
+    console.log(chalk.red('\n ' + reloadFailureText(result)));
+    for (const line of pendingLines(result?.pendingApply)) console.log(chalk.yellow(' ' + line));
+    return;
   }
-
-  spinner.succeed('Nginx reloaded');
-  return true;
+  if (kind === 'nginx_stopped') {
+    console.log(chalk.green(`\n Domain "${selectedName}" deleted.`));
+    console.log(chalk.yellow(' Saved; nginx is not running, it will use this when it starts.\n'));
+    return;
+  }
+  console.log(chalk.green(`\n Domain "${selectedName}" deleted. Applied — nginx reloaded\n`));
 }
 
 // ─── Toggle Domain (Enable/Disable) ───────────────────────────────────────────
@@ -556,58 +631,40 @@ async function toggleDomainAction() {
     return;
   }
 
-  const { nginxDir } = loadConfig();
-  const confPath = domain.configFile;
-
-  if (!confPath) {
+  if (!domain.configFile) {
     console.log(chalk.red('\n No config file path stored for this domain.\n'));
     return;
   }
 
-  const basePath = confPath.replace(/\.disabled$/, '');
-  const enabledPath = basePath;
-  const disabledPath = `${basePath}.disabled`;
   const spinner = ora(`${action.charAt(0).toUpperCase() + action.slice(1)}ing domain...`).start();
-
+  let result;
   try {
-    if (isEnabled) {
-      await renameWithRetryAsync(enabledPath, disabledPath);
-    } else {
-      await renameWithRetryAsync(disabledPath, enabledPath);
-      // Test config before reload
-      const testCmd = isWindows ? nginxTestCmd(nginxDir) : 'nginx -t';
-  const testResult = await run(testCmd, { cwd: nginxDir });
-      if (!isNginxTestOk(testResult)) {
-        await renameWithRetryAsync(enabledPath, disabledPath).catch(() => {});
-        spinner.fail('Config test failed — rolled back');
-        console.log(chalk.red('\n' + combineOutput(testResult)));
-        return;
-      }
-    }
-
-    // Update DB
-    const allDomains = getDomains();
-    const idx = allDomains.findIndex(d => d.name === selectedName);
-    allDomains[idx] = {
-      ...domain,
-      enabled: !isEnabled,
-      configFile: isEnabled ? disabledPath : enabledPath,
-      updatedAt: new Date().toISOString(),
-    };
-    saveDomains(allDomains);
-
-    // Reload nginx
-    const reloadResult = await run(nginxReloadCmd(nginxDir), { cwd: nginxDir });
-    if (!reloadResult.success) {
-      spinner.warn(`Domain ${action}d but nginx reload failed`);
-      console.log(chalk.yellow('\n' + combineOutput(reloadResult)));
-    } else {
-      spinner.succeed(`Domain "${selectedName}" ${action}d`);
-    }
-  } catch (err) {
+    result = await silenceConsole(() => handleHubDomainCommand({ action: 'toggle', name: selectedName }));
+  } catch (error) {
     spinner.fail(`Failed to ${action} domain`);
-    console.log(chalk.red(err.message));
+    console.log(chalk.red(error.message ?? String(error)));
+    return;
   }
+
+  if (!result?.ok) {
+    spinner.fail(`Failed to ${action} domain`);
+    console.log(chalk.red('\n ' + (result?.error ?? `Could not ${action} the domain.`)));
+    return;
+  }
+
+  const kind = classifyApply(result);
+  if (kind === 'reload_failed') {
+    spinner.fail('Reload failed');
+    console.log(chalk.red('\n ' + reloadFailureText(result)));
+    for (const line of pendingLines(result?.pendingApply)) console.log(chalk.yellow(' ' + line));
+    return;
+  }
+  spinner.succeed(`Domain "${selectedName}" ${action}d`);
+  if (kind === 'nginx_stopped') {
+    console.log(chalk.yellow(' Saved; nginx is not running, it will use this when it starts.'));
+    return;
+  }
+  console.log(chalk.green(' Applied — nginx reloaded'));
 }
 
 // ─── Main Menu (T026, T029-T033) ──────────────────────────────────────────────

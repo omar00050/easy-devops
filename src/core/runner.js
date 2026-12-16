@@ -32,8 +32,10 @@ import {
   isServerMode,
   currentAccount,
   getDataDir,
+  neutralCwd,
 } from './platform.js';
 import { dbGet } from './db.js';
+import { helperAvailable, helperExecCommand, getServiceHelper } from './helper/exec.js';
 
 /** PM2 can be slow to answer while the daemon is starting up. */
 const PM2_TIMEOUT_MS = 60_000;
@@ -97,6 +99,19 @@ export function pm2Access({ deps = {} } = {}) {
   const account = valueOrCall(deps.account, currentAccount());
   if (account?.serviceAccount !== true) return { ok: true };
 
+  // 1.4.11: when the operator helper is installed, authenticated, version
+  // matched and its service channel is fresh, the service reaches the
+  // operator's PM2 through it. Otherwise the 1.4.10 refusal stands.
+  let helperOk = false;
+  try {
+    if (typeof deps.helperAvailable === 'function') helperOk = Boolean(deps.helperAvailable({ deps }));
+    else if (deps.helperAvailable !== undefined) helperOk = Boolean(deps.helperAvailable);
+    else helperOk = Boolean(helperAvailable({ deps }));
+  } catch {
+    helperOk = false;
+  }
+  if (helperOk) return { ok: true, via: 'helper' };
+
   const operator = readOperatorRecord(deps);
   const user = typeof operator?.user === 'string' && operator.user.trim() ? operator.user.trim() : null;
 
@@ -104,10 +119,65 @@ export function pm2Access({ deps = {} } = {}) {
     ? `PM2 runs under the user ${user}; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.`
     : 'PM2 runs under the account that started it; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.';
   const fix = user
-    ? `Manage these apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them.`
-    : 'Run ezz service repair in an Administrator PowerShell, signed in as the user who runs PM2, so the Hub can name that user. Manage the apps on the server meanwhile.';
+    ? `Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them.`
+    : 'Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as the user.';
 
   return { ok: false, reason: 'service_account', user, message, fix };
+}
+
+/** True when this call is routed through the operator helper. */
+function viaHelper(access) {
+  return Boolean(access && access.ok === true && access.via === 'helper');
+}
+
+/** Runs one allow-listed command through the helper (injectable in tests). */
+async function helperRun(deps, cmd, argv, { env, timeoutMs } = {}) {
+  const exec = deps.helperExec ?? helperExecCommand;
+  try {
+    return await exec({
+      cmd,
+      argv,
+      ...(env && Object.keys(env).length > 0 ? { env } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+      deps,
+    });
+  } catch (error) {
+    return {
+      success: false,
+      stdout: '',
+      stderr: error?.message ?? String(error),
+      exitCode: null,
+      command: `${cmd} ${argv.join(' ')}`,
+      truncated: { stdout: 0, stderr: 0 },
+    };
+  }
+}
+
+async function helperInfo(deps = {}) {
+  try {
+    if (typeof deps.helperInfo === 'function') return await deps.helperInfo({ deps });
+    if (deps.helperInfo && typeof deps.helperInfo === 'object') return deps.helperInfo;
+    const controller = getServiceHelper({ deps });
+    if (typeof controller?.info === 'function') {
+      const fresh = await controller.info({ fresh: deps.infoFresh === true });
+      if (fresh) return fresh;
+    }
+    if (typeof controller?.state === 'function') return controller.state()?.info ?? null;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function helperInfoSync(deps = {}) {
+  try {
+    if (deps.helperInfo && typeof deps.helperInfo === 'object') return deps.helperInfo;
+    const controller = getServiceHelper({ deps });
+    if (typeof controller?.state === 'function') return controller.state()?.info ?? null;
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -155,10 +225,15 @@ export async function pm2State({ deps = {} } = {}) {
   const isRunning = deps.isRunning ?? isDaemonRunning;
 
   let running = false;
-  try {
-    running = Boolean(isRunning({ deps }));
-  } catch {
-    running = false;
+  if (viaHelper(access)) {
+    const info = await helperInfo(deps);
+    running = info?.pm2?.daemonRunning === true;
+  } else {
+    try {
+      running = Boolean(isRunning({ deps }));
+    } catch {
+      running = false;
+    }
   }
 
   if (running) {
@@ -228,8 +303,52 @@ export async function detect({ run = defaultRun, probeVersion = true, deps = {} 
     return unavailableResult(access, { installed: false, version: null, path: null, error: access.message });
   }
 
+  if (viaHelper(access)) {
+    const operator = readOperatorRecord(deps);
+    const info = await helperInfo(deps);
+    const recordedPath = typeof operator?.pm2Path === 'string' && operator.pm2Path.trim()
+      ? operator.pm2Path.trim()
+      : null;
+    if (!probeVersion) {
+      if (info?.pm2) {
+        return {
+          installed: info.pm2.installed === true,
+          version: null,
+          path: recordedPath ?? info.pm2.path ?? null,
+          error: null,
+        };
+      }
+      const versionResult = await helperRun(deps, 'pm2', ['--version'], { timeoutMs: 30_000 });
+      if (!versionResult.success) return { installed: false, version: null, path: null, error: null };
+      return { installed: true, version: null, path: recordedPath ?? info?.pm2?.path ?? 'pm2', error: null };
+    }
+
+    const ver = await helperRun(deps, 'pm2', ['--version'], { timeoutMs: 30_000 });
+    if (!ver.success) {
+      if (/not found|not installed/i.test(ver.stderr ?? '')) {
+        return { installed: false, version: null, path: null, error: null };
+      }
+      if (info?.pm2 && info.pm2.installed !== true) {
+        return { installed: false, version: null, path: null, error: null };
+      }
+      return {
+        installed: info?.pm2?.installed === true,
+        version: null,
+        path: recordedPath ?? info?.pm2?.path ?? null,
+        error: ver.stderr || 'Could not read the PM2 version',
+      };
+    }
+    const version = (String(ver.stdout ?? '').match(/\d+\.\d+\.\d+/g) ?? []).pop() ?? null;
+    return {
+      installed: true,
+      version,
+      path: recordedPath ?? info?.pm2?.path ?? 'pm2',
+      error: version ? null : (ver.stderr || 'Could not read the PM2 version'),
+    };
+  }
+
   const which = isWindows ? 'where.exe pm2' : 'command -v pm2';
-  const located = await run(which, { timeout: 15_000 });
+  const located = await run(which, { timeout: 15_000, cwd: neutralCwd() });
 
   if (!located.success || !located.stdout.trim()) {
     return { installed: false, version: null, path: null, error: null };
@@ -242,7 +361,7 @@ export async function detect({ run = defaultRun, probeVersion = true, deps = {} 
     return { installed: true, version: null, path: exePath, error: null };
   }
 
-  const ver = await run(`${quoteExe(exePath)} --version`, { timeout: 30_000 });
+  const ver = await run(`${quoteExe(exePath)} --version`, { timeout: 30_000, cwd: neutralCwd() });
   // PM2 prints the daemonisation notice before the version, so take the last
   // line that looks like a version rather than the whole output.
   const version = (ver.stdout.match(/\d+\.\d+\.\d+/g) ?? []).pop() ?? null;
@@ -288,7 +407,12 @@ export async function install({ run = defaultRun, deps = {} } = {}) {
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
 
-  const r = await run('npm install -g pm2', { timeout: INSTALL_TIMEOUT_MS });
+  if (viaHelper(access)) {
+    const r = await helperRun(deps, 'npm', ['install', '-g', 'pm2'], { timeoutMs: INSTALL_TIMEOUT_MS });
+    return { ok: r.success, output: combine(r) };
+  }
+
+  const r = await run('npm install -g pm2', { timeout: INSTALL_TIMEOUT_MS, cwd: neutralCwd() });
   return { ok: r.success, output: combine(r) };
 }
 
@@ -311,7 +435,9 @@ export async function list({ run = defaultRun, pm2Path = 'pm2', deps = {} } = {}
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, apps: [], error: access.message });
 
-  const r = await run(`${quoteExe(pm2Path)} jlist`, { timeout: PM2_TIMEOUT_MS, output: 'full' });
+  const r = viaHelper(access)
+    ? await helperRun(deps, 'pm2', ['jlist'], { timeoutMs: PM2_TIMEOUT_MS })
+    : await run(`${quoteExe(pm2Path)} jlist`, { timeout: PM2_TIMEOUT_MS, output: 'full', cwd: neutralCwd() });
 
   const dropped = (r?.truncated?.stdout ?? 0) + (r?.truncated?.stderr ?? 0);
   if (dropped > 0) {
@@ -392,6 +518,23 @@ export async function statusAll(name, { run = defaultRun, pm2Path = 'pm2', isRun
     return unavailableResult(access, { ok: false, apps: [], daemonRunning: false, error: access.message });
   }
 
+  if (viaHelper(access)) {
+    const info = await helperInfo(deps);
+    if (info?.pm2?.daemonRunning !== true) {
+      return { ok: false, apps: [], daemonRunning: false, error: 'PM2 is not running.' };
+    }
+    const listed = await list({ run, pm2Path, deps });
+    if (!listed.ok) {
+      return { ok: false, apps: [], daemonRunning: true, error: listed.error };
+    }
+    return {
+      ok: true,
+      apps: listed.apps.filter((a) => a.name === name),
+      daemonRunning: true,
+      error: null,
+    };
+  }
+
   if (!isRunning({ deps })) {
     return { ok: false, apps: [], daemonRunning: false, error: 'PM2 is not running.' };
   }
@@ -457,7 +600,9 @@ export function normalizeApp(app) {
  * @param {string} opts.script     Absolute path to the script
  * @param {string} opts.name       PM2 app name
  * @param {string[]} [opts.args]   Arguments passed to the script
- * @param {string} [opts.cwd]      Working directory
+ * @param {string} [opts.cwd]      Kept for API compatibility; it no longer sets
+ *                                 the PM2 spawn cwd (1.4.11 C.1: always neutral;
+ *                                 the app cwd belongs in the PM2 config).
  * @param {Function} [opts.run]
  * @param {string} [opts.pm2Path]
  * @param {Object} [opts.deps]
@@ -467,10 +612,18 @@ export async function start({ script, name, args = [], cwd, run = defaultRun, pm
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
 
+  if (viaHelper(access)) {
+    const argv = ['start', script, '--name', name];
+    if (args.length > 0) argv.push('--', ...args);
+    const r = await helperRun(deps, 'pm2', argv, { timeoutMs: PM2_TIMEOUT_MS });
+    return { ok: r.success, output: combine(r) };
+  }
+
   const parts = [`${quoteExe(pm2Path)} start "${script}"`, `--name "${name}"`];
   if (args.length > 0) parts.push('--', ...args);
 
-  const r = await run(parts.join(' '), { timeout: PM2_TIMEOUT_MS, ...(cwd ? { cwd } : {}) });
+  void cwd;
+  const r = await run(parts.join(' '), { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   return { ok: r.success, output: combine(r) };
 }
 
@@ -490,7 +643,12 @@ export async function startConfig(file, { run = defaultRun, pm2Path = 'pm2', dep
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
 
-  const r = await run(`${quoteExe(pm2Path)} start "${file}"`, { timeout: PM2_TIMEOUT_MS });
+  if (viaHelper(access)) {
+    const r = await helperRun(deps, 'pm2', ['start', file], { timeoutMs: PM2_TIMEOUT_MS });
+    return { ok: r.success, output: combine(r) };
+  }
+
+  const r = await run(`${quoteExe(pm2Path)} start "${file}"`, { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   return { ok: r.success, output: combine(r) };
 }
 
@@ -528,7 +686,12 @@ export async function reloadConfig(file, { run = defaultRun, pm2Path = 'pm2', de
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
 
-  const r = await run(`${quoteExe(pm2Path)} reload "${file}" --update-env`, { timeout: PM2_TIMEOUT_MS });
+  if (viaHelper(access)) {
+    const r = await helperRun(deps, 'pm2', ['reload', file, '--update-env'], { timeoutMs: PM2_TIMEOUT_MS });
+    return { ok: r.success, output: combine(r) };
+  }
+
+  const r = await run(`${quoteExe(pm2Path)} reload "${file}" --update-env`, { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   return { ok: r.success, output: combine(r) };
 }
 
@@ -551,9 +714,12 @@ export async function logs(name, { lines = 200, run = defaultRun, pm2Path = 'pm2
   if (!access.ok) return unavailableResult(access, { ok: false, lines: [], output: access.message });
 
   const n = Math.max(1, Math.min(5000, Number(lines) || 200));
-  const r = await run(`${quoteExe(pm2Path)} logs "${name}" --lines ${n} --nostream`, {
-    timeout: PM2_TIMEOUT_MS,
-  });
+  const r = viaHelper(access)
+    ? await helperRun(deps, 'pm2', ['logs', name, '--lines', String(n), '--nostream'], { timeoutMs: PM2_TIMEOUT_MS })
+    : await run(`${quoteExe(pm2Path)} logs "${name}" --lines ${n} --nostream`, {
+      timeout: PM2_TIMEOUT_MS,
+      cwd: neutralCwd(),
+    });
   const text = combine(r);
   return { ok: r.success, lines: text ? text.split(/\r?\n/) : [], output: text };
 }
@@ -568,7 +734,12 @@ export async function save({ run = defaultRun, pm2Path = 'pm2', deps = {} } = {}
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
 
-  const r = await run(`${quoteExe(pm2Path)} save`, { timeout: PM2_TIMEOUT_MS });
+  if (viaHelper(access)) {
+    const r = await helperRun(deps, 'pm2', ['save'], { timeoutMs: PM2_TIMEOUT_MS });
+    return { ok: r.success, output: combine(r) };
+  }
+
+  const r = await run(`${quoteExe(pm2Path)} save`, { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   return { ok: r.success, output: combine(r) };
 }
 
@@ -586,7 +757,12 @@ export async function resurrect({ run = defaultRun, pm2Path = 'pm2', deps = {} }
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
 
-  const r = await run(`${quoteExe(pm2Path)} resurrect`, { timeout: PM2_TIMEOUT_MS });
+  if (viaHelper(access)) {
+    const r = await helperRun(deps, 'pm2', ['resurrect'], { timeoutMs: PM2_TIMEOUT_MS });
+    return { ok: Boolean(r?.success), output: combine(r) };
+  }
+
+  const r = await run(`${quoteExe(pm2Path)} resurrect`, { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   return { ok: Boolean(r?.success), output: combine(r) };
 }
 
@@ -715,14 +891,34 @@ export async function bootRestore({ deps = {} } = {}) {
     if (!enabled) return skipped('turned off in Settings (Restore PM2 apps after a server reboot)');
 
     // Under EZ_TEST a suite must inject `run`; otherwise this would probe and
-    // possibly start the real PM2 on the machine running the tests.
-    if (process.env.EZ_TEST === '1' && typeof deps.run !== 'function') {
+    // possibly start the real PM2 on the machine running the tests. The
+    // helper path is already faked by its injected channel, so it is exempt.
+    if (process.env.EZ_TEST === '1' && typeof deps.run !== 'function' && !viaHelper(access)) {
       return skipped('test mode');
     }
 
     const run = deps.run ?? defaultRun;
     const pm2Path = deps.pm2Path ?? 'pm2';
     const windows = valueOrCall(deps.isWindows, isWindows);
+
+    if (viaHelper(access)) {
+      const info = await helperInfo(deps);
+      if (!info?.pm2 || info.pm2.installed !== true) return skipped('pm2 not installed');
+      if (info.pm2.daemonRunning === true) return skipped('already running');
+      if (info.pm2.dumpExists !== true) return skipped('no dump');
+      const operator = readOperatorRecord(deps);
+      const helperPm2Path = typeof operator?.pm2Path === 'string' && operator.pm2Path.trim()
+        ? operator.pm2Path.trim()
+        : (info.pm2.path ?? pm2Path);
+      const helperResult = await resurrect({ run, pm2Path: helperPm2Path, deps });
+      if (helperResult.ok) return { action: 'resurrected', reason: 'pm2 resurrect succeeded' };
+      const helperDetail = String(helperResult.output || 'pm2 resurrect failed')
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .pop() ?? 'pm2 resurrect failed';
+      return skipped(`resurrect failed: ${helperDetail}`);
+    }
 
     const detected = await detect({ run, pm2Path, probeVersion: false, deps });
     if (!detected.installed) return skipped('pm2 not installed');
@@ -796,6 +992,13 @@ export async function startup({ run = defaultRun, pm2Path = 'pm2', deps = {}, ar
     return unavailableResult(access, { ok: false, sudoCommand: null, output: access.message });
   }
 
+  if (viaHelper(access)) {
+    const argv = ['startup', ...(Array.isArray(args) ? args.map(String) : [])];
+    const r = await helperRun(deps, 'pm2', argv, { timeoutMs: PM2_TIMEOUT_MS });
+    const output = combine(r);
+    return { ok: r.success, sudoCommand: parseSudoCommand(output), output };
+  }
+
   // Extra arguments are appended for the root Linux install, where
   // `pm2 startup systemd -u root --hp /root` names the target explicitly.
   // With no args the command is unchanged.
@@ -805,7 +1008,7 @@ export async function startup({ run = defaultRun, pm2Path = 'pm2', deps = {}, ar
       return /^[A-Za-z0-9_./:@=-]+$/.test(text) ? text : JSON.stringify(text);
     }).join(' ')}`
     : '';
-  const r = await run(`${pm2StartupCmd(pm2Path)}${extra}`, { timeout: PM2_TIMEOUT_MS });
+  const r = await run(`${pm2StartupCmd(pm2Path)}${extra}`, { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   const output = combine(r);
   return { ok: r.success, sudoCommand: parseSudoCommand(output), output };
 }
@@ -821,7 +1024,13 @@ export async function unstartup({ run = defaultRun, pm2Path = 'pm2', deps = {} }
     return unavailableResult(access, { ok: false, sudoCommand: null, output: access.message });
   }
 
-  const r = await run(pm2UnstartupCmd(pm2Path), { timeout: PM2_TIMEOUT_MS });
+  if (viaHelper(access)) {
+    const r = await helperRun(deps, 'pm2', ['unstartup'], { timeoutMs: PM2_TIMEOUT_MS });
+    const output = combine(r);
+    return { ok: r.success, sudoCommand: parseSudoCommand(output), output };
+  }
+
+  const r = await run(pm2UnstartupCmd(pm2Path), { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   const output = combine(r);
   return { ok: r.success, sudoCommand: parseSudoCommand(output), output };
 }
@@ -892,6 +1101,10 @@ export function pm2HomeDir() {
 export function isDaemonRunning({ deps = {} } = {}) {
   const access = pm2Access({ deps });
   if (!access.ok) return false;
+  if (viaHelper(access)) {
+    const info = helperInfoSync(deps);
+    return info?.pm2?.daemonRunning === true;
+  }
 
   try {
     const pidFile = path.join(pm2HomeDir(), 'pm2.pid');
@@ -954,7 +1167,12 @@ async function simple(verb, name, run, pm2Path, deps = {}) {
   const access = pm2Access({ deps });
   if (!access.ok) return unavailableResult(access, { ok: false, output: access.message });
 
-  const r = await run(`${quoteExe(pm2Path)} ${verb} "${name}"`, { timeout: PM2_TIMEOUT_MS });
+  if (viaHelper(access)) {
+    const r = await helperRun(deps, 'pm2', [verb, name], { timeoutMs: PM2_TIMEOUT_MS });
+    return { ok: r.success, output: combine(r) };
+  }
+
+  const r = await run(`${quoteExe(pm2Path)} ${verb} "${name}"`, { timeout: PM2_TIMEOUT_MS, cwd: neutralCwd() });
   return { ok: r.success, output: combine(r) };
 }
 

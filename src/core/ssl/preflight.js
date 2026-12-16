@@ -25,6 +25,7 @@ import {
   hasChallengeLocation,
   confStatus,
   MANAGED_HEADER_PREFIX,
+  buildChallengeLocation,
 } from '../nginx-conf-generator.js';
 import { loadConfig } from '../config.js';
 import { findDomain } from '../domains-db.js';
@@ -425,6 +426,36 @@ function readinessFix(name) {
   return `Check the spelling of ${name}, then add an A record pointing at this server (and an AAAA record only if this server has a working IPv6 address).`;
 }
 
+/** Cloudflare origin error pages shown where the origin answered or was proxied. */
+function cloudflareOriginFailure(status, candidate) {
+  const code = Number(status);
+  if (code === 520) {
+    return {
+      message: `Cloudflare could not get a response from this server for ${candidate} (HTTP 520): the origin closed the connection before answering`,
+      fix: `The catch-all returns 444 for an unknown name; this version's catch-all answers /.well-known/acme-challenge/. Check nginx is running and its catch-all config is current (ezz nginx reject-unknown on), then retry.`,
+    };
+  }
+  if (code === 521) {
+    return {
+      message: `Cloudflare reports this server refused the connection for ${candidate} (HTTP 521)`,
+      fix: `Make sure nginx is running and listening on port 80, then retry.`,
+    };
+  }
+  if (code === 522) {
+    return {
+      message: `Cloudflare reports a connection timeout to this server for ${candidate} (HTTP 522)`,
+      fix: `Check this server is reachable on port 80 from the internet and not blocked by a firewall, then retry.`,
+    };
+  }
+  if (code === 525) {
+    return {
+      message: `Cloudflare could not complete a TLS handshake with this server for ${candidate} (HTTP 525)`,
+      fix: `The catch-all rejects TLS for unknown names (ssl_reject_handshake). Use the HTTP-01 challenge on port 80 — turn off Cloudflare 'Always Use HTTPS' while issuing — or add the domain's config first.`,
+    };
+  }
+  return null;
+}
+
 async function lookupName(name, { resolve4, resolve6, resolveAny }) {
   const settle = (fn) => Promise.resolve()
     .then(() => fn(name))
@@ -790,6 +821,14 @@ export async function runPreflight(domainName, options = {}) {
         publicResults.push(result(
           label, 'ok',
           `${candidate} reaches this server through the HTTPS redirect`,
+        ));
+        continue;
+      }
+
+      const cloudflareFailure = cloudflareOriginFailure(res?.status, candidate);
+      if (cloudflareFailure) {
+        publicResults.push(result(
+          label, 'fail', cloudflareFailure.message, cloudflareFailure.fix,
         ));
         continue;
       }

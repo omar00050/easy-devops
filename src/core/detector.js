@@ -29,7 +29,7 @@ import chalk from 'chalk';
 import { dbGet, dbSet } from './db.js';
 import { run } from './shell.js';
 import { loadConfig } from './config.js';
-import { powerShellCall } from './platform.js';
+import { powerShellCall, neutralCwd } from './platform.js';
 
 // ─── runDetection ─────────────────────────────────────────────────────────────
 
@@ -45,7 +45,7 @@ export async function runDetection() {
   const nodejsInfo = { version: process.version };
 
   // npm
-  const npmResult = await run('npm --version');
+  const npmResult = await run('npm --version', { cwd: neutralCwd() });
   const npmInfo = npmResult.success
     ? { installed: true, version: npmResult.stdout.trim() }
     : { installed: false, version: null };

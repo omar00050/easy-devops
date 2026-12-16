@@ -23,11 +23,12 @@ import chalk from 'chalk';
 import inquirer from 'inquirer';
 import ora from 'ora';
 import fs from 'node:fs';
+import path from 'node:path';
 import { dbGet, dbSet } from '../../core/db.js';
 import { loadConfig } from '../../core/config.js';
 import { getDashboardStatus, startDashboard, stopDashboard } from '../../core/dashboardProcess.js';
 import { page, pause } from '../ui/page.js';
-import { isWindows, isServerMode } from '../../core/platform.js';
+import { getDataDir, isWindows, isServerMode } from '../../core/platform.js';
 import { serviceXmlPath } from '../../core/service/windowsService.js';
 import { requireElevation } from '../elevation.js';
 
@@ -178,8 +179,8 @@ function serverServiceLooksRegistered() {
  * @param {boolean} [opts.heading] Print the "Update Easy DevOps" heading
  * @returns {Promise<number>} Process exit code
  */
-export async function updateCommand({ yes = false, heading = true } = {}) {
-  const code = await runUpdate({ yes, heading });
+export async function updateCommand({ yes = false, heading = true, deps = {} } = {}) {
+  const code = await runUpdate({ yes, heading, deps });
 
   // A long operation's outcome is read, not scrolled past. No-op without a
   // TTY, so `ezz update` in a script is unaffected. A dismissed confirmation
@@ -189,7 +190,7 @@ export async function updateCommand({ yes = false, heading = true } = {}) {
   return code;
 }
 
-async function runUpdate({ yes = false, heading = true } = {}) {
+async function runUpdate({ yes = false, heading = true, deps = {} } = {}) {
   const updater = await import('../../core/updater.js');
 
   if (heading) {
@@ -200,7 +201,9 @@ async function runUpdate({ yes = false, heading = true } = {}) {
   }
 
   const spinner = ora('Checking the registry...').start();
-  const check = await updater.checkForUpdate();
+  const check = deps.checkForUpdate
+    ? await deps.checkForUpdate()
+    : await updater.checkForUpdate({ deps: deps.checkDeps ?? {} });
   spinner.stop();
 
   console.log(`  Installed : ${chalk.cyan('v' + check.current)}`);
@@ -224,7 +227,7 @@ async function runUpdate({ yes = false, heading = true } = {}) {
   // answer is `git pull`, and asking "update to v1.3.0?" first would be
   // offering something that cannot happen.
   const { detectInstallSource, describeUnmanaged } = await import('../../core/installSource.js');
-  const source = detectInstallSource();
+  const source = (deps.detectInstallSource ?? detectInstallSource)();
 
   if (!source.npmUpdatable) {
     for (const line of describeUnmanaged(source, 'update')) console.log('  ' + chalk.gray(line));
@@ -250,8 +253,9 @@ async function runUpdate({ yes = false, heading = true } = {}) {
   // A missing marker does not mean "no service": a 1.4.7 install could leave
   // the service registered in ProgramData without it, and that runtime copy
   // needs the same elevation.
-  if (isWindows && (isServerMode() || serverServiceLooksRegistered())) {
-    const gate = await requireElevation({ args: ['update', ...(yes ? ['--yes'] : [])], what: 'Updating Easy DevOps' });
+  if (isWindows && ((deps.isServerMode ?? isServerMode)()
+      || (deps.serverServiceLooksRegistered ?? serverServiceLooksRegistered)())) {
+    const gate = await (deps.requireElevation ?? requireElevation)({ args: ['update', ...(yes ? ['--yes'] : [])], what: 'Updating Easy DevOps' });
     if (!gate.proceed) return gate.code;
   }
 
@@ -274,59 +278,188 @@ async function runUpdate({ yes = false, heading = true } = {}) {
     }
   }
 
+  const logLine = (line) => console.log('  ' + chalk.gray(line));
+  const printResult = async (result) => {
+    console.log();
+
+    if (result.ok) {
+      console.log('  ' + chalk.green(`Updated v${result.from} -> v${result.to}.`));
+      if (result.notInstalledLine) {
+        // A Windows Server with no registered service: nothing was stopped,
+        // prepared or verified, so the summary must not claim otherwise. The
+        // command that installs the service is the whole next step.
+        console.log('  ' + chalk.yellow(result.notInstalledLine));
+      } else if (result.serviceInstalled) {
+        console.log('  ' + chalk.gray(
+          result.versionConfirmed
+            ? `The service is running v${result.runningVersion} (reported by the daemon itself).`
+            : `The service restarted, reporting v${result.runningVersion ?? 'an unknown version'}.`,
+        ));
+        if (result.refreshedCopy) {
+          console.log('  ' + chalk.gray('The ProgramData runtime copy was refreshed, so the service runs the new code.'));
+        }
+      }
+      await warnStaleDaemon(result.to);
+      console.log();
+      return 0;
+    }
+
+    console.log('  ' + chalk.red(`The update failed (${result.step}).`));
+    console.log();
+    for (const line of String(result.reason ?? '').split('\n')) console.log('  ' + line);
+    console.log();
+
+    if (result.untouched) {
+      console.log('  ' + chalk.green('Nothing was changed.'));
+    } else if (result.rolledBack) {
+      console.log('  ' + chalk.green(`Rolled back to v${result.from}.`)
+        + (result.restored ? chalk.gray(' The service is running again.') : ''));
+      if (!result.restored) {
+        console.log('  ' + chalk.yellow('The service did not come back: ') + chalk.white('ezz service start'));
+      }
+    } else if (result.restarted) {
+      console.log('  ' + chalk.gray('The service was started again on the version it had.'));
+    }
+
+    console.log();
+    return 1;
+  };
+
+  const dataDir = deps.dataDir ?? getDataDir();
+  const printBackground = () => {
+    console.log();
+    console.log('  ' + chalk.green(`Update continues in the background (v${check.current} -> v${check.latest}).`));
+    console.log('  ' + chalk.gray(
+      `Progress: ${path.join(dataDir, 'logs', 'update.log')}; the next ezz shows the result.`,
+    ));
+    console.log();
+  };
+
+  if ((isWindows || deps.forceDetached) && !deps.inProcess) {
+    let dashState = null;
+    if (!deps.skipDashboard) {
+      try {
+        const status = await (deps.getDashboardStatus ?? getDashboardStatus)();
+        if (status?.running && status.pid) {
+          await (deps.stopDashboard ?? stopDashboard)(status.pid);
+          dashState = { pid: status.pid, port: status.port || loadConfig().dashboardPort };
+        }
+      } catch { dashState = null; }
+    }
+    const restartDashboardIfNeeded = async () => {
+      if (!dashState) return null;
+      try {
+        const port = dashState.port || loadConfig().dashboardPort;
+        const sp = ora(`Starting the dashboard on port ${port}...`).start();
+        const back = await (deps.startDashboard ?? startDashboard)(port);
+        if (back?.success) sp.succeed(`Dashboard running on port ${port}`);
+        else sp.fail('Could not start the dashboard - use the Dashboard menu');
+        return back;
+      } catch { return { success: false }; }
+    };
+
+    // Windows: the caller performs the pre-npm prep, writes the handoff
+    // record, spawns the shared detached worker and exits once it claims.
+    const prepared = await (deps.prepareUpdate ?? updater.prepareUpdate)({
+      version: check.latest,
+      dataDir,
+      log: logLine,
+      deps: deps.updaterDeps ?? deps,
+    });
+    if (!prepared?.ok) {
+      await restartDashboardIfNeeded();
+      return await printResult(prepared.failure);
+    }
+
+    const worker = await import('../../core/updateWorker.js');
+    const status = await import('../../core/updateStatus.js');
+    const runId = deps.runId
+      ?? `cli-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const plan = prepared.plan;
+    const spawned = worker.spawnDetachedUpdateWorker({
+      runId,
+      dataDir,
+      from: plan.from,
+      to: check.latest,
+      mode: 'cli',
+      callerPid: process.pid,
+      dashboard: dashState ? { pid: dashState.pid, port: dashState.port } : null,
+      dashboardPort: dashState?.port,
+      restartDashboard: Boolean(dashState),
+      deps: deps.workerDeps ?? deps,
+      serviceSteps: plan.serviceSteps,
+      serverNotRegistered: plan.serverNotRegistered,
+      mechanism: plan.mechanism,
+      installedMode: plan.installed?.mode ?? null,
+      sourceRoot: plan.source?.root,
+      sourceKind: plan.source?.kind,
+      runtimeNodeExe: plan.transaction?.runtimeNodeExe ?? plan.recorded?.nodeExe ?? null,
+      transaction: plan.transaction,
+    });
+    let claimed = false;
+    if (spawned?.spawned) {
+      claimed = await worker.awaitWorkerClaim({
+        runId,
+        dataDir,
+        timeoutMs: deps.claimTimeoutMs ?? 5000,
+        pollMs: deps.claimPollMs ?? 50,
+        deps: deps.workerDeps ?? deps,
+      });
+    }
+    if (claimed) {
+      printBackground();
+      return 0;
+    }
+
+    // Fallback: block a late worker claim, clear the handoff record, and run
+    // the 1.4.10 in-process flow in this process.
+    let lateClaim = null;
+    try { lateClaim = status.claimStartingRun(`shared:${runId}`, { dataDir }); } catch { lateClaim = null; }
+    if (!lateClaim) {
+      let latest = null;
+      try { latest = status.readStatus(dataDir); } catch { latest = null; }
+      if (latest?.id === runId && latest.workerPid && latest.workerPid !== process.pid
+          && !['done', 'failed', 'interrupted'].includes(latest.phase)) {
+        printBackground();
+        return 0;
+      }
+    }
+    try {
+      const current = status.readStatus(dataDir);
+      if (current?.id === runId && current.phase === 'handoff') {
+        status.clearStatus(runId, { dataDir });
+      }
+    } catch { /* the in-process update still runs */ }
+
+    let result;
+    try {
+      result = await (deps.performUpdate ?? updater.performUpdate)({
+        version: check.latest,
+        dataDir,
+        log: logLine,
+        deps: deps.updaterDeps ?? deps,
+      });
+    } finally {
+      if (lateClaim) {
+        try { status.releaseRunClaim(lateClaim); } catch { /* already gone */ }
+      }
+    }
+    await restartDashboardIfNeeded();
+    return await printResult(result);
+  }
+
   // A detached dashboard runs the jobs while no service does, and it is
   // running the code npm is about to replace. Stopped and started again around
   // the update, with the recovery key that covers a crash in between.
   console.log();
   const result = await withDashboardStopped(() =>
-    updater.performUpdate({
+    (deps.performUpdate ?? updater.performUpdate)({
       version: check.latest,
-      log: (line) => console.log('  ' + chalk.gray(line)),
+      log: logLine,
+      deps: deps.updaterDeps ?? deps,
     })
   );
-  console.log();
-
-  if (result.ok) {
-    console.log('  ' + chalk.green(`Updated v${result.from} -> v${result.to}.`));
-    if (result.notInstalledLine) {
-      // A Windows Server with no registered service: nothing was stopped,
-      // prepared or verified, so the summary must not claim otherwise. The
-      // command that installs the service is the whole next step.
-      console.log('  ' + chalk.yellow(result.notInstalledLine));
-    } else if (result.serviceInstalled) {
-      console.log('  ' + chalk.gray(
-        result.versionConfirmed
-          ? `The service is running v${result.runningVersion} (reported by the daemon itself).`
-          : `The service restarted, reporting v${result.runningVersion ?? 'an unknown version'}.`,
-      ));
-      if (result.refreshedCopy) {
-        console.log('  ' + chalk.gray('The ProgramData runtime copy was refreshed, so the service runs the new code.'));
-      }
-    }
-    await warnStaleDaemon(result.to);
-    console.log();
-    return 0;
-  }
-
-  console.log('  ' + chalk.red(`The update failed (${result.step}).`));
-  console.log();
-  for (const line of String(result.reason ?? '').split('\n')) console.log('  ' + line);
-  console.log();
-
-  if (result.untouched) {
-    console.log('  ' + chalk.green('Nothing was changed.'));
-  } else if (result.rolledBack) {
-    console.log('  ' + chalk.green(`Rolled back to v${result.from}.`)
-      + (result.restored ? chalk.gray(' The service is running again.') : ''));
-    if (!result.restored) {
-      console.log('  ' + chalk.yellow('The service did not come back: ') + chalk.white('ezz service start'));
-    }
-  } else if (result.restarted) {
-    console.log('  ' + chalk.gray('The service was started again on the version it had.'));
-  }
-
-  console.log();
-  return 1;
+  return await printResult(result);
 }
 
 // ─── Menu ─────────────────────────────────────────────────────────────────────

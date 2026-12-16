@@ -63,6 +63,9 @@ import * as defaultRunner from '../runner.js';
 import { createDeployEvent } from '../events.js';
 import { sendNotification as defaultSendNotification } from '../notifier.js';
 import { publish } from '../jobs/bus.js';
+import { neutralCwd } from '../platform.js';
+import { helperExecCommand } from '../helper/exec.js';
+import { parseSimpleCommand } from '../helper/protocol.js';
 
 import { getApp, deleteApp, pm2Name, AUTH_TYPES, validateRef, setAppDir } from './apps.js';
 import { sshCommand } from './deployKey.js';
@@ -204,6 +207,7 @@ function resolveDeps(deps = {}) {
     deleteDomain: deps.deleteDomain ?? deleteLinkedDomain,
     recheck: typeof deps.recheck === 'function' ? deps.recheck : null,
     now: deps.now ?? (() => Date.now()),
+    helperExec: deps.helperExec ?? helperExecCommand,
   };
 }
 
@@ -300,9 +304,14 @@ function pm2Preflight(d, deps) {
       error: `${message} ${fix}`,
     };
   }
+  const helperMode = access && access.ok === true && access.via === 'helper';
 
   let installed = true;
-  if (typeof deps.pm2Installed === 'function') {
+  if (helperMode) {
+    // The helper locates PM2 with the operator's PATH; the service account's
+    // PATH is not the answer in helper mode.
+    installed = true;
+  } else if (typeof deps.pm2Installed === 'function') {
     try {
       installed = Boolean(deps.pm2Installed());
     } catch {
@@ -1332,17 +1341,64 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     log.step(title);
   };
 
+  const deployAccess = (() => {
+    try {
+      return typeof d.runner.pm2Access === 'function' ? d.runner.pm2Access() : { ok: true };
+    } catch {
+      return { ok: true };
+    }
+  })();
+  const helperMode = Boolean(deployAccess && deployAccess.ok === true && deployAccess.via === 'helper');
+
   /** Runs one of the engine's own commands (git) through the shared shell. */
   const git = async (args, env) => {
     log.line(`$ git ${args.map(arg => JSON.stringify(arg)).join(' ')}`);
     const authenticated = Boolean(env?.GIT_CONFIG_VALUE_0);
-    const r = await d.runFile('git', args, { timeout: GIT_TIMEOUT_MS, env, onData: authenticated ? undefined : c => log.output(c) });
+    let r;
+    if (helperMode) {
+      r = await d.helperExec({
+        cmd: 'git',
+        argv: args,
+        ...(env && Object.keys(env).length > 0 ? { env } : {}),
+        timeoutMs: GIT_TIMEOUT_MS,
+      });
+      if (!authenticated && r?.stdout) log.output(r.stdout);
+    } else {
+      // C.1: Easy DevOps' own git invocation runs with the neutral cwd.
+      r = await d.runFile('git', args, {
+        timeout: GIT_TIMEOUT_MS,
+        env,
+        cwd: neutralCwd(),
+        onData: authenticated ? undefined : c => log.output(c),
+      });
+    }
     log.flush();
     if (!r.success) {
       const tail = authenticated ? '' : (r.stderr || r.stdout || '').split('\n').filter(Boolean).slice(-1)[0] ?? '';
       throw new StepError('fetch', tail ? `fetch failed: ${tail}` : `fetch failed (exit ${r.exitCode ?? 'none'})`);
     }
     return r;
+  };
+
+  const HELPER_STEP_ERROR = 'This deploy step cannot run through the operator helper (only simple npm commands: npm ci, npm install, npm run <script>). Change the step to one of those or run the deploy from the account\'s own terminal.';
+  const HELPER_NPM_SUBS = new Set(['ci', 'install', 'i', 'run', 'run-script', 'rebuild']);
+  const isAbsoluteArg = (value) => typeof value === 'string'
+    && (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith('/'));
+  const helperCommandAllowed = (command) => {
+    const parsed = parseSimpleCommand(command);
+    if (!parsed?.ok) return false;
+    if (parsed.cmd === 'npm') return Boolean(parsed.argv && HELPER_NPM_SUBS.has(parsed.argv[0]));
+    // A git step command is allowed as-is only when it names its directory
+    // with an absolute -C argument (the helper always runs in neutralCwd()).
+    if (parsed.cmd === 'git') {
+      return Boolean(parsed.argv && parsed.argv[0] === '-C' && isAbsoluteArg(parsed.argv[1]));
+    }
+    return false;
+  };
+  const assertHelperCommands = (stepId, commands) => {
+    for (const command of commands ?? []) {
+      if (!helperCommandAllowed(command)) throw new StepError(stepId, HELPER_STEP_ERROR);
+    }
   };
 
   /** Runs the user's commands for one step, in the release directory. */
@@ -1352,21 +1408,57 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     for (const command of commands) {
       log.line(`$ ${command}`);
       let tail = '';
-      const r = await d.runCommandLine(command, {
-        cwd: dir,
-        env: commandEnvironment({
-          ...(env ?? {}),
-        }),
-        replaceEnv: true,
-        timeout: STEP_TIMEOUT_MS,
-        onData: (c) => {
-          log.output(c);
-          if (includeOutput) {
-            tail += String(c);
-            if (tail.length > 4000) tail = tail.slice(-4000);
+      let r;
+      if (helperMode) {
+        // The helper always runs with neutralCwd(), so a deploy step may only
+        // run an allow-listed npm command rewritten to npm's --prefix form
+        // (no shell, no other program) or a git command with an absolute -C.
+        // Anything else fails before any spawn.
+        const parsed = parseSimpleCommand(command);
+        if (!parsed?.ok) throw new StepError(step, HELPER_STEP_ERROR);
+        let helperCmd;
+        let argv;
+        if (parsed.cmd === 'npm') {
+          if (!parsed.argv || !HELPER_NPM_SUBS.has(parsed.argv[0])) {
+            throw new StepError(step, HELPER_STEP_ERROR);
           }
-        },
-      });
+          const prefix = dir.replace(/\\/g, '/');
+          const [sub, ...rest] = parsed.argv;
+          helperCmd = 'npm';
+          argv = [sub, `--prefix=${prefix}`, ...rest];
+        } else if (parsed.cmd === 'git' && parsed.argv?.[0] === '-C' && isAbsoluteArg(parsed.argv[1])) {
+          helperCmd = 'git';
+          argv = parsed.argv;
+        } else {
+          throw new StepError(step, HELPER_STEP_ERROR);
+        }
+        r = await d.helperExec({
+          cmd: helperCmd,
+          argv,
+          env: commandEnvironment({ ...(env ?? {}) }),
+          timeoutMs: STEP_TIMEOUT_MS,
+        });
+        const text = `${r?.stdout ?? ''}${r?.stderr ?? ''}`;
+        if (r?.stdout) log.output(r.stdout);
+        if (r?.stderr) log.output(r.stderr);
+        if (includeOutput) tail = text.slice(-4000);
+      } else {
+        r = await d.runCommandLine(command, {
+          cwd: dir,
+          env: commandEnvironment({
+            ...(env ?? {}),
+          }),
+          replaceEnv: true,
+          timeout: STEP_TIMEOUT_MS,
+          onData: (c) => {
+            log.output(c);
+            if (includeOutput) {
+              tail += String(c);
+              if (tail.length > 4000) tail = tail.slice(-4000);
+            }
+          },
+        });
+      }
       log.flush();
       if (!r.success) {
         const why = r.exitCode === null ? (r.stderr || 'it was stopped') : `exit code ${r.exitCode}`;
@@ -1388,7 +1480,9 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     setStep('fetch', `Fetching ${app.repoUrl} @ ${run.ref}`);
     ensureAppDirs(app.id);
 
-    const gitCheck = await d.run('git --version', { timeout: 15000 });
+    const gitCheck = helperMode
+      ? await d.helperExec({ cmd: 'git', argv: ['--version'], timeoutMs: 15000 })
+      : await d.run('git --version', { timeout: 15000, cwd: neutralCwd() });
     if (!gitCheck.success) {
       throw new StepError('fetch', 'git is not installed on this server (or not on PATH for the Easy DevOps service).');
     }
@@ -1443,6 +1537,20 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     // are, and the bar should show them as skipped from the start.
     run.skippedStages = plannedSkippedStages(settings);
     writeRun(run);
+
+    // In helper mode every step command must be an allow-listed npm command
+    // before anything runs: a shell command would otherwise run with a
+    // different working directory (or not at all) halfway through a release.
+    if (helperMode) {
+      assertHelperCommands('pre', settings.pre);
+      for (let i = 0; i < settings.steps.length; i += 1) {
+        const step = settings.steps[i];
+        if (step.enabled === false) continue;
+        const stepId = step.kind === 'custom' ? `step ${i + 1}` : step.kind;
+        assertHelperCommands(stepId, [step.run]);
+      }
+      assertHelperCommands('post', settings.post);
+    }
 
     // ── 3. pre → steps (install/build/migrate/custom) ───────────────────────
     await userCommands('pre', 'Pre-deploy hook', settings.pre, env);

@@ -24,7 +24,9 @@ const MAX_ID_LENGTH = 200;
 const UPDATE_VERSION_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 
 /** Phases that mean "a run has not finished". */
-export const ACTIVE_PHASES = Object.freeze(['starting', 'stopping', 'updating', 'restarting']);
+export const ACTIVE_PHASES = Object.freeze([
+  'starting', 'stopping', 'handoff', 'waiting', 'updating', 'restarting',
+]);
 
 /** Phases that are a final outcome. */
 export const FINAL_PHASES = Object.freeze(['done', 'failed', 'interrupted']);
@@ -75,6 +77,32 @@ function isValidStatus(record) {
   if (record.workerPid !== undefined
       && record.workerPid !== null
       && !isPositiveInteger(record.workerPid)) {
+    return false;
+  }
+  if (record.callerPid !== undefined
+      && record.callerPid !== null
+      && !isPositiveInteger(record.callerPid)) {
+    return false;
+  }
+  if (record.mode !== undefined && record.mode !== null
+      && record.mode !== 'cli' && record.mode !== 'dashboard') {
+    return false;
+  }
+  if (record.dashboardPort !== undefined && record.dashboardPort !== null
+      && (!Number.isInteger(record.dashboardPort)
+        || record.dashboardPort < 1 || record.dashboardPort > 65535)) {
+    return false;
+  }
+  if (record.logPath !== undefined && record.logPath !== null
+      && (typeof record.logPath !== 'string' || record.logPath.length > 4096)) {
+    return false;
+  }
+  if (record.cliReportedAt !== undefined && record.cliReportedAt !== null
+      && (typeof record.cliReportedAt !== 'number' || !Number.isFinite(record.cliReportedAt))) {
+    return false;
+  }
+  if (record.finishedAt !== undefined && record.finishedAt !== null
+      && (typeof record.finishedAt !== 'number' || !Number.isFinite(record.finishedAt))) {
     return false;
   }
   return isValidDashboard(record.dashboard);

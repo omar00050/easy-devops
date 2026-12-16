@@ -57,14 +57,14 @@ function parseArgs(argv) {
     // refused rather than silently ignored.
     'purge', 'yes',
     // 1.4.10 CLI subcommands.
-    'json', 'allow-stop', 'all', 'overwrite', 'disable-distro-default',
+    'json', 'allow-stop', 'all', 'overwrite', 'disable-distro-default', 'confirm',
     // With `service install`: what to do with an earlier Server-mode install's
     // data in C:\ProgramData\easy-devops when the Server-mode marker is gone.
     'adopt-existing-data', 'set-aside-existing-data',
   ]);
   // Options that take a value, so `--days 30` does not leave `30` looking
   // like a positional argument.
-  const valued = new Set(['days', 'in-use', 'replacement', 'lines']);
+  const valued = new Set(['days', 'in-use', 'replacement', 'lines', 'domain']);
   const flags = new Set();
   const unknown = [];
   const positionals = [];
@@ -129,6 +129,10 @@ Commands:
   service <action>  Install and manage the native background service.
                     Actions: install, uninstall, status, start, stop,
                     restart, logs, repair
+  operator <action> Windows Server operator helper (optional): runs PM2, npm
+                    and git for the service and relays nginx control to it.
+                    Actions: status, install, start, stop, restart, logs,
+                    uninstall (install/uninstall need an Administrator PowerShell)
   runtime <action>  The Node runtime the service is pinned to.
                     Actions: status, update
   update            Update Easy DevOps itself, then restart the service.
@@ -141,14 +145,23 @@ Commands:
                     Actions: setup-code (issue a new first-run setup code)
   domains <action>  Manage reverse-proxy domains.
                     Actions: list, add, edit <name>, enable <name>,
-                    disable <name>, delete <name>
+                    disable <name>, delete <name>, rewrite <name> (rewrite the
+                    nginx config from the stored settings; --overwrite keeps a
+                    manual version as a backup first)
   ssl <action>      Manage certificates.
                     Actions: list, issue <domain>, renew <domain>,
-                    renew --all, delete <domain>
+                    renew --all, delete <domain>, unmanaged (certificates
+                    nginx uses that Easy DevOps does not manage),
+                    take-over <file|domain> [--confirm] [--domain <name>]
   nginx <action>    Control nginx and the unknown-domain catch-all.
-                    Actions: status, start, stop, reload, test,
+                    Actions: status, start, stop, restart, reload, test,
                     reject-unknown on|off,
-                    config backups <file>, config restore <file> <id>
+                    config backups <file>, config restore <file> <id>,
+                    conflicts [resolve <name> <file> --confirm],
+                    owner-fix [--confirm] (stop nginx for a moment and start
+                    it under the service),
+                    startup-cleanup [--confirm] (move Startup entries that
+                    start nginx into the backup folder)
   deploy <action>   Manage deployments.
                     Actions: list, create, run <app>, rollback <app>,
                     logs <app>, status <app>
@@ -194,6 +207,9 @@ Options:
                     With "ssl delete --in-use=replace": the certificate that
                     replaces the one being deleted.
   --lines N         With "deploy logs" or "processes logs": number of lines.
+  --confirm         With "nginx owner-fix|startup-cleanup" or "nginx conflicts
+                    resolve" (and "ssl take-over"): confirm the action instead
+                    of being asked. Never implied by --yes.
   --adopt-existing-data
   --set-aside-existing-data
                     With "service install", when C:\ProgramData\easy-devops
@@ -479,8 +495,26 @@ try {
   // that report it through status instead.
   const skipsServiceHealth = command === 'daemon'
     || command === '_post-update'
+    || command === '_operator-helper'
     || command === 'update'
     || (command === 'service' && ['install', 'repair', 'recover'].includes(args[0] ?? ''));
+  // C.2 (1.4.11): one summary of the last CLI update that ran in the
+  // background, once, on the next ordinary ezz invocation. Never for --json,
+  // --dash or the hidden/long-running commands.
+  try {
+    if (!flags.has('json') && !flags.has('dash')
+      && command !== 'daemon' && command !== '_post-update' && command !== '_operator-helper') {
+      const { getDataDir } = await import('../core/platform.js');
+      const fsMod = await import('fs');
+      const pathMod = await import('path');
+      const dataDirNow = getDataDir();
+      if (fsMod.existsSync(pathMod.join(dataDirNow, 'update-status.json'))) {
+        const { reportFinishedUpdate } = await import('../core/updateWorker.js');
+        reportFinishedUpdate({ dataDir: dataDirNow });
+      }
+    }
+  } catch { /* an update summary must never break a command */ }
+
   if (!skipsServiceHealth) await reportServiceHealth();
 
   if (flags.has('dash')) {
@@ -503,7 +537,7 @@ try {
     }
     const { runDashboard } = await import('./dash.js');
     await runDashboard();
-  } else if (['domains', 'ssl', 'nginx', 'deploy', 'processes', 'notifications'].includes(command)) {
+  } else if (['domains', 'ssl', 'nginx', 'deploy', 'processes', 'notifications', 'operator'].includes(command)) {
     const { runCommand } = await import('./commands/index.js');
     process.exit(await runCommand(command, args, {
       flags,
@@ -547,6 +581,12 @@ try {
   } else if (command === '_post-update') {
     const { postUpdateCommand } = await import('./menus/postUpdate.js');
     process.exit(await postUpdateCommand());
+  } else if (command === '_operator-helper') {
+    // Started by the operator helper's scheduled task (Part A, 1.4.11). Not a
+    // user-facing command: it hosts the helper pipe and never reads stdin from
+    // a terminal.
+    const { operatorHelperMain } = await import('../core/helper/run.js');
+    process.exit(await operatorHelperMain());
   } else if (command === 'hub') {
     const { hubCommand } = await import('./menus/hub.js');
     process.exit(await hubCommand(args[0] ?? 'status', args.slice(1), { yes: flags.has('yes') }));

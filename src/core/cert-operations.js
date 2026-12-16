@@ -19,6 +19,7 @@ import { findCertificateForDomain } from './cert-suggest.js';
 import { findDomain } from './domains-db.js';
 import { deleteCertificate } from './cert-usage.js';
 import { addChallengeLocation } from './nginx-apply.js';
+import { takeOverUnmanagedCertificate } from './unmanaged-certs.js';
 import { validateDomainName } from './validators.js';
 
 /** Shape shared by every SSL result so the Hub can render it uniformly. */
@@ -135,6 +136,8 @@ export async function handleHubSslCommand(payload, options = {}) {
     suggestFn = findCertificateForDomain,
     deleteFn = deleteCertificate,
     addChallengeLocationFn = addChallengeLocation,
+    takeOverFn = takeOverUnmanagedCertificate,
+    deps = {},
   } = options ?? {};
   // Only an explicit boolean true lets standalone stop nginx. A truthy string
   // or number must never be enough for a brief outage.
@@ -403,6 +406,96 @@ export async function handleHubSslCommand(payload, options = {}) {
         diff: typeof result.diff === 'string' ? result.diff : '',
         backupId: result.backupId ?? null,
       };
+    }
+
+    // ── Take over an unmanaged certificate (D.6) ──────────────────────────
+    // `confirm: false` (or absent) previews and reports what would change;
+    // confirm: true issues a managed certificate and rewrites the nginx file
+    // through the shared backup/test/reload/restore pipeline.
+    case 'takeOverUnmanaged': {
+      const file = payload?.file;
+      if (typeof file !== 'string' || !file.trim()) {
+        return {
+          ok: false,
+          action: 'takeOverUnmanaged',
+          code: 'invalid_payload',
+          error: 'file is required (the nginx config file that references the unmanaged certificate).',
+        };
+      }
+      if (file.length > 4096) {
+        return {
+          ok: false,
+          action: 'takeOverUnmanaged',
+          code: 'invalid_payload',
+          error: 'file must be 4096 characters or fewer.',
+        };
+      }
+      let domainName = null;
+      if (payload?.domain !== undefined && payload?.domain !== null) {
+        if (typeof payload.domain !== 'string') {
+          return {
+            ok: false,
+            action: 'takeOverUnmanaged',
+            code: 'invalid_payload',
+            error: 'domain must be a string when given.',
+          };
+        }
+        const trimmed = payload.domain.trim();
+        if (trimmed) {
+          const nameError = validateDomainName(trimmed);
+          if (nameError) {
+            return {
+              ok: false,
+              action: 'takeOverUnmanaged',
+              code: 'invalid_payload',
+              error: `Invalid domain name: ${nameError}`,
+            };
+          }
+          domainName = trimmed;
+        }
+      }
+      const confirm = payload?.confirm === true;
+      authorize();
+      const takeoverDeps = { ...(deps ?? {}) };
+      if (takeoverDeps.issue === undefined && issueFn && issueFn !== issueCertificate) {
+        takeoverDeps.issue = issueFn;
+      }
+      let result;
+      try {
+        result = await takeOverFn({
+          file,
+          domain: domainName,
+          confirm,
+          deps: takeoverDeps,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          action: 'takeOverUnmanaged',
+          code: typeof err?.code === 'string' ? err.code : 'issue_failed',
+          error: err?.message ?? 'Could not take over the unmanaged certificate.',
+        };
+      }
+      const out = {
+        action: 'takeOverUnmanaged',
+        ...(result && typeof result === 'object' ? result : { ok: false }),
+      };
+      if (out.ok !== true) {
+        out.ok = false;
+        if (!out.error) {
+          out.error = out.message
+            ?? (out.code === 'needs_confirmation'
+              ? `Confirm taking over the certificate referenced by ${file}.`
+              : 'Could not take over the unmanaged certificate.');
+        }
+        if (out.code === 'needs_confirmation' && !out.fix) {
+          out.fix = 'Send confirm: true to issue a managed certificate and update the nginx config (backup, nginx -t, reload, restore on failure).';
+        }
+        return out;
+      }
+      bumpHubRevision();
+      console.log('[hubAgent] ssl takeOverUnmanaged:', out.domain ?? domainName ?? '(unknown)', 'OK');
+      return out;
     }
 
     default:

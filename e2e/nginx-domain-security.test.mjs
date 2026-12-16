@@ -35,7 +35,7 @@ const confPath = path.join(getConfDDir(nginxDir), basic.name + '.conf');
 // No subprocess can reach a real nginx. Accept only a syntax check in this suite's prefix.
 const spawn = mock.method(childProcess, 'spawn', (_file, args, options) => {
   assert.equal(options.cwd, nginxDir);
-  assert.match(args.at(-1), / -t$/);
+  assert.match(args.at(-1), / -t; if \(\$null -ne \$LASTEXITCODE\) \{ exit \$LASTEXITCODE \} else \{ exit 1 \}$/);
   const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
   queueMicrotask(() => child.emit('close', 0));
   return child;

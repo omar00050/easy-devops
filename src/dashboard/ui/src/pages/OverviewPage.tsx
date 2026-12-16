@@ -48,6 +48,7 @@ import {
 } from '../components/ui/States';
 import { useToast } from '../components/ui/Toast';
 import { FailingRenewalsBanner } from '../components/ssl/FailingRenewalsBanner';
+import { PendingApplyBanner } from '../components/nginx/PendingApplyBanner';
 import { cn } from '../lib/cn';
 import { formatDaysLeft, pluralize, timeAgo } from '../lib/format';
 import { describeService } from '../lib/service';
@@ -277,7 +278,7 @@ export function OverviewPage() {
   const toast = useToast();
   const confirm = useConfirm();
   const { nginxStatus: liveNginx, domainHealth, notifications } = useRealtime();
-  const { service } = useService();
+  const { service, reload: reloadService } = useService();
   const serviceView = describeService(service);
   const resource = useResource<OverviewData>(loadOverview);
   const [reloading, setReloading] = useState(false);
@@ -325,11 +326,15 @@ export function OverviewPage() {
     setReloading(true);
     try {
       const result = await api.nginx.reload();
-      if (result.success) {
-        toast.success('Nginx reloaded', result.output.trim() || 'Configuration reloaded.');
+      if (result.success !== false && result.ok !== false) {
+        toast.success('Nginx reloaded', result.output?.trim() || 'Configuration reloaded.');
         resource.reload();
+        reloadService();
       } else {
-        toast.error('Nginx reload failed', result.output.trim() || 'nginx refused the reload.');
+        toast.error(
+          'Nginx reload failed',
+          result.error || result.output?.trim() || 'nginx refused the reload.'
+        );
       }
     } catch (error) {
       toast.error(
@@ -388,6 +393,13 @@ export function OverviewPage() {
         {data ? (
           <div className="space-y-4">
             <FailingRenewalsBanner items={failingRenewals} certs={certs} />
+            <PendingApplyBanner
+              pending={data.nginx?.pendingApply ?? service?.pendingNginxApply ?? null}
+              onReloaded={() => {
+                resource.reload();
+                reloadService();
+              }}
+            />
             {resource.error && (
               <InlineAlert
                 tone="warning"

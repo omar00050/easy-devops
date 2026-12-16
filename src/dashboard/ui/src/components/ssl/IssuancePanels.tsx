@@ -41,8 +41,19 @@ function normalizeFailure(value: unknown, fallbackTitle: string): FailureView {
         ? value.payload.detail
         : typeof value.payload.output === 'string'
           ? value.payload.output
-          : value.message;
-    return { title: fallbackTitle, summary, detail };
+          : typeof value.payload.message === 'string' && value.payload.message
+            ? value.payload.message
+            : value.message;
+    return {
+      title: fallbackTitle,
+      summary,
+      detail,
+      fix:
+        typeof value.payload.fix === 'string' && value.payload.fix
+          ? value.payload.fix
+          : undefined,
+      step: typeof value.payload.code === 'string' ? value.payload.code : undefined,
+    };
   }
 
   if (value && typeof value === 'object') {
@@ -140,6 +151,19 @@ export function IssuanceSuccessPanel({
   title?: string;
 }) {
   const mode = modeText(result.mode);
+  const reloadFailed =
+    result.code === 'reload_failed' || result.pendingApply?.reason === 'reload_failed';
+  const stopped =
+    result.pendingApply?.reason === 'nginx_stopped' ||
+    (result.applied === false && !reloadFailed);
+  const reloadError =
+    (typeof result.error === 'string' && result.error) ||
+    (reloadFailed ? 'nginx reload failed after the certificate was written.' : null);
+  const showNginxState = reloadFailed || stopped || result.nginxReloaded === false;
+  const notApplied =
+    !reloadFailed &&
+    !stopped &&
+    (result.applied === false || result.nginxReloaded === false);
 
   return (
     <div className="rounded-md border border-ok/30 bg-ok-soft/40 px-3.5 py-3">
@@ -159,6 +183,28 @@ export function IssuanceSuccessPanel({
         <InlineAlert tone="warning" className="mt-2.5">
           This is a staging certificate. Browsers will not trust it; issue again against
           production before relying on it.
+        </InlineAlert>
+      )}
+      {reloadFailed && (
+        <InlineAlert tone="danger" title="Saved, but nginx did not reload" className="mt-2.5">
+          <p className="whitespace-pre-wrap break-words">{reloadError}</p>
+          <p className="mt-1.5 text-2xs text-muted">
+            Saved changes are not applied yet; use Reload nginx once the error is fixed.
+          </p>
+        </InlineAlert>
+      )}
+      {stopped && (
+        <InlineAlert
+          tone="info"
+          title="Saved; nginx is not running, it will use this when it starts"
+          className="mt-2.5"
+        >
+          <p>The certificate is on disk and nginx picks it up the next time it starts.</p>
+        </InlineAlert>
+      )}
+      {showNginxState && notApplied && reloadError && (
+        <InlineAlert tone="danger" title="nginx reload failed" className="mt-2.5">
+          <p className="whitespace-pre-wrap break-words">{reloadError}</p>
         </InlineAlert>
       )}
 

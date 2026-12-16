@@ -1081,6 +1081,62 @@ function dbChangedKeys(before, after) {
   return [...keys].filter((key) => before.get(key) !== after.get(key)).sort();
 }
 
+function canonicalJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalJson);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = canonicalJson(value[key]);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * True when two stored `domains` values differ only by D.10 (1.4.11): a
+ * backslash in ssl.certPath/keyPath (or the flat v1 fields) became a forward
+ * slash. Every other field is deep-equal and no stored path keeps a backslash.
+ */
+function sameDomainsCertPathsNormalised(beforeRaw, afterRaw) {
+  try {
+    const before = JSON.parse(beforeRaw ?? 'null');
+    const after = JSON.parse(afterRaw ?? 'null');
+    if (!Array.isArray(before) || !Array.isArray(after) || before.length !== after.length) return false;
+    const slash = (value) => (typeof value === 'string' ? value.replace(/\\/g, '/') : value);
+    const normalise = (domain) => {
+      if (!domain || typeof domain !== 'object') return domain;
+      const copy = JSON.parse(JSON.stringify(domain));
+      for (const key of ['certPath', 'keyPath']) {
+        if (typeof copy[key] === 'string') copy[key] = slash(copy[key]);
+      }
+      if (copy.ssl && typeof copy.ssl === 'object') {
+        for (const key of ['certPath', 'keyPath']) {
+          if (typeof copy.ssl[key] === 'string') copy.ssl[key] = slash(copy.ssl[key]);
+        }
+      }
+      return copy;
+    };
+    for (let i = 0; i < before.length; i += 1) {
+      if (JSON.stringify(canonicalJson(normalise(before[i]))) !== JSON.stringify(canonicalJson(normalise(after[i])))) {
+        return false;
+      }
+      const afterDomain = after[i];
+      if (afterDomain && typeof afterDomain === 'object') {
+        for (const key of ['certPath', 'keyPath']) {
+          if (typeof afterDomain[key] === 'string' && afterDomain[key].includes('\\')) return false;
+        }
+        if (afterDomain.ssl && typeof afterDomain.ssl === 'object') {
+          for (const key of ['certPath', 'keyPath']) {
+            if (typeof afterDomain.ssl[key] === 'string' && afterDomain.ssl[key].includes('\\')) return false;
+          }
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function serviceStateChanges(beforeRaw, afterRaw, shape) {
   const before = JSON.parse(beforeRaw ?? 'null') ?? {};
   const after = JSON.parse(afterRaw ?? 'null') ?? {};
@@ -1129,17 +1185,33 @@ function assertCommon(label, fixture, before, after, payload) {
     payload.fakePm2.calls.length ? payload.fakePm2.calls.slice(0, 3).join(' | ') : '0 command(s)');
 
   const changedKeys = dbChangedKeys(before.db, after.db);
-  const expectedChange = fixture.shape === 'linux-root' ? [] : ['service-state'];
-  check(`${label}: only service-state may change in the database (no key added, removed or changed)`,
+  const windowsShape = fixture.shape !== 'linux-root';
+  const domainsBefore = before.db.get('domains');
+  const domainsAfter = after.db.get('domains');
+  const domainsTouched = domainsBefore !== domainsAfter || before.db.has('domains') !== after.db.has('domains');
+  // 1.4.11 D.10: Windows stored certificate paths are normalised to forward
+  // slashes on update/repair — the only intended database change besides
+  // service-state. Everything else in the record must stay identical.
+  const domainsNormalisedOnly = windowsShape && domainsTouched
+    && sameDomainsCertPathsNormalised(domainsBefore, domainsAfter);
+  const expectedChange = windowsShape
+    ? (domainsTouched && domainsNormalisedOnly ? ['domains', 'service-state'] : ['service-state'])
+    : [];
+  check(`${label}: only service-state (and D.10 normalised stored cert paths in domains) may change in the database`,
     JSON.stringify(changedKeys) === JSON.stringify(expectedChange),
     changedKeys.length ? changedKeys.join(', ') : 'no key changed');
 
-  const fixedKeys = ['domains', 'config', 'notification_channels', 'domain_notification_config', 'notification_state'];
+  const fixedKeys = ['config', 'notification_channels', 'domain_notification_config', 'notification_state'];
   const fixedChanged = fixedKeys.filter((key) => before.db.get(key) !== after.db.get(key)
     || before.db.has(key) !== after.db.has(key));
-  check(`${label}: domains, config and notification keys in the database are unchanged`,
+  check(`${label}: config and notification keys in the database are unchanged`,
     fixedChanged.length === 0,
     fixedChanged.length ? fixedChanged.join(', ') : `${fixedKeys.length} key(s) identical`);
+
+  check(`${label}: stored domains are unchanged on Linux; on Windows only certPath/keyPath backslashes become forward slashes`,
+    windowsShape ? (!domainsTouched || domainsNormalisedOnly) : !domainsTouched,
+    !domainsTouched ? 'domains identical'
+      : (domainsNormalisedOnly ? 'certPath/keyPath normalised only' : 'unexpected domains change'));
 
   const stateChanges = serviceStateChanges(before.db.get('service-state'), after.db.get('service-state'), fixture.shape);
   const operatorBefore = stateChanges.before?.operator ?? null;

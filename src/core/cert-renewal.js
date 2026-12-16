@@ -37,6 +37,7 @@
  */
 
 import fs from 'fs/promises';
+import fsSync from 'node:fs';
 import path from 'path';
 import { X509Certificate } from 'node:crypto';
 import * as acme from 'acme-client';
@@ -46,6 +47,15 @@ import { dbGet, dbSet } from './db.js';
 import { listAllCerts } from './cert-reader.js';
 import { findDomain, getDomains } from './domains-db.js';
 import { getStatus } from './nginx-service.js';
+import { getConfDDir } from './nginx-conf-generator.js';
+import {
+  listActiveNginxFiles,
+  tokenizeNginxConfig,
+  scanServerBlocks,
+  resolveNginxPath,
+  comparablePath,
+  pathInside,
+} from './unmanaged-certs.js';
 import { bumpHubRevision } from './hubLink.js';
 import { createCertRenewedEvent, createCertRenewFailedEvent } from './events.js';
 import {
@@ -59,6 +69,11 @@ import {
   probeServedCertificate,
 } from './ssl-issuer.js';
 import { createSslProgress, isValidOpId, newOpId } from './ssl/progress.js';
+import {
+  describeNginxAccessDenied,
+  describeNginxAccessDeniedFor,
+  resolveNginxOwnerForDiagnosis,
+} from './nginx-owner.js';
 
 /** Renew this many days before expiry unless the setting says otherwise. */
 export const DEFAULT_AUTO_RENEW_DAYS = 7;
@@ -137,6 +152,70 @@ export function getAutoRenewSettings(config = loadConfig()) {
 /** How long a local handshake result is reused for display. */
 export const SERVED_CERT_CACHE_MS = 10 * 60 * 1000;
 const servedCertCache = new Map();
+const UNUSED_MESSAGE = 'not used: SSL is off for this domain (or no file uses it)';
+
+function servedServerNameMatches(token, name) {
+  const t = String(token ?? '').toLowerCase();
+  const n = String(name ?? '').toLowerCase();
+  if (!t || !n) return false;
+  if (t === n) return true;
+  if (t.startsWith('*.')) {
+    const suffix = t.slice(1);
+    return n.endsWith(suffix) && n.length > suffix.length;
+  }
+  return false;
+}
+
+/**
+ * Explains why the certificate served on 443 is not the file on disk.
+ * Read-only; file reads are injectable through deps.readFile.
+ */
+async function diagnoseServedCertificate({ domainName, nginxDir, storedCertPath, readFile }) {
+  const ownFile = path.resolve(getConfDDir(nginxDir), `${domainName}.conf`);
+  const readText = async (file) => {
+    let raw;
+    try { raw = await readFile(file, 'utf8'); } catch { return null; }
+    return Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw ?? '');
+  };
+
+  const ownText = await readText(ownFile);
+  const ownBlocks = ownText === null ? [] : scanServerBlocks(ownText);
+  const ownMatching443 = ownBlocks.filter((block) => block.port443
+    && block.serverNames.some((token) => servedServerNameMatches(token, domainName)));
+  if (ownMatching443.length === 0) {
+    return { reason: 'no-https-server-block', servingFile: null };
+  }
+
+  const storedNorm = comparablePath(path.resolve(storedCertPath));
+  const ownMatchesStored = ownMatching443.some((block) => block.certificates.some((value) => {
+    const resolved = resolveNginxPath(value, nginxDir);
+    return resolved && comparablePath(resolved) === storedNorm;
+  }));
+
+  let otherMatch = null;
+  let otherDefault = null;
+  const ownKey = comparablePath(ownFile);
+  for (const file of listActiveNginxFiles(nginxDir)) {
+    const resolvedFile = path.resolve(file);
+    if (comparablePath(resolvedFile) === ownKey) continue;
+    const text = await readText(resolvedFile);
+    if (text === null) continue;
+    for (const block of scanServerBlocks(text)) {
+      if (!block.port443) continue;
+      const nameMatches = block.serverNames.some((token) => servedServerNameMatches(token, domainName));
+      if (nameMatches) {
+        if (!otherMatch) otherMatch = resolvedFile;
+      } else if (block.default443) {
+        if (!otherDefault) otherDefault = resolvedFile;
+      }
+    }
+  }
+
+  if (!ownMatchesStored && (otherMatch || otherDefault)) {
+    return { reason: 'other-file-serves', servingFile: otherMatch ?? otherDefault };
+  }
+  return { reason: 'fingerprint-differs', servingFile: ownFile };
+}
 
 export async function describeCertificate(domainName, { sslDir, deps = {} } = {}) {
   const dir = path.join(sslDir ?? loadConfig().sslDir, domainName);
@@ -212,10 +291,31 @@ export async function describeCertificate(domainName, { sslDir, deps = {} } = {}
     const servedFp = rawFp ? String(rawFp).replace(/:/g, '').toLowerCase() : null;
     let notAfter = servedProbe.notAfter ?? null;
     if (notAfter instanceof Date) notAfter = notAfter.toISOString();
+    const fingerprintMatches = Boolean(storedFingerprint && servedFp && storedFingerprint === servedFp);
     served = {
       notAfter,
-      fingerprintMatches: Boolean(storedFingerprint && servedFp && storedFingerprint === servedFp),
+      fingerprintMatches,
+      reason: null,
+      servingFile: null,
     };
+    if (!fingerprintMatches) {
+      try {
+        const config = loadConfig();
+        const nginxDir = deps.nginxDir ?? config.nginxDir;
+        const readFile = deps.readFile ?? fs.readFile;
+        const diagnosis = await diagnoseServedCertificate({
+          domainName,
+          nginxDir,
+          storedCertPath: path.join(dir, 'fullchain.pem'),
+          readFile,
+        });
+        served.reason = diagnosis.reason;
+        served.servingFile = diagnosis.servingFile;
+      } catch {
+        served.reason = 'fingerprint-differs';
+        served.servingFile = null;
+      }
+    }
   }
 
   return { names, www, wildcard, validationMethod, source, served };
@@ -243,6 +343,56 @@ export function isCertInUse(certDomain, domains, sslDir) {
     if (d.name === certDomain) return true;
     return norm(d.ssl?.certPath).startsWith(dir) || norm(d.ssl?.keyPath).startsWith(dir);
   });
+}
+
+/**
+ * Whether a certificate directory is actually used by an enabled domain's SSL
+ * settings or by an active nginx config file. Missing directories mean no
+ * files, so an orphan certificate is not used.
+ *
+ * @returns {{ used: boolean, reason: 'domain'|'file'|null }}
+ */
+export function certUses(certDomain, { domains, sslDir, nginxDir } = {}) {
+  const needsConfig = domains === undefined || sslDir === undefined || nginxDir === undefined;
+  const config = needsConfig ? loadConfig() : null;
+  const list = domains !== undefined ? domains : getDomains();
+  const sslRoot = sslDir !== undefined ? sslDir : config?.sslDir;
+  const nginxRoot = nginxDir !== undefined ? nginxDir : config?.nginxDir;
+  if (!sslRoot) return { used: false, reason: null };
+
+  const certDir = path.resolve(path.join(sslRoot, certDomain));
+  const certDirKey = comparablePath(certDir);
+  const insideCertDir = (value) => {
+    if (typeof value !== 'string' || value.trim() === '') return false;
+    if (pathInside(path.resolve(value), certDir)) return true;
+    const raw = comparablePath(value);
+    return raw === certDirKey || raw.startsWith(`${certDirKey}/`);
+  };
+
+  for (const domain of Array.isArray(list) ? list : []) {
+    if (!domain || domain.enabled === false) continue;
+    if (domain.ssl?.enabled !== true) continue;
+    if (domain.name === certDomain) return { used: true, reason: 'domain' };
+    if (insideCertDir(domain.ssl?.certPath) || insideCertDir(domain.ssl?.keyPath)) {
+      return { used: true, reason: 'domain' };
+    }
+  }
+
+  if (nginxRoot) {
+    for (const file of listActiveNginxFiles(nginxRoot)) {
+      let text;
+      try { text = fsSync.readFileSync(file, 'utf8'); } catch { continue; }
+      for (const token of tokenizeNginxConfig(text)) {
+        if (token.type === 'symbol' || !token.value) continue;
+        const value = token.value;
+        if (insideCertDir(value)
+          || pathInside(path.resolve(nginxRoot, value), certDir)) {
+          return { used: true, reason: 'file' };
+        }
+      }
+    }
+  }
+  return { used: false, reason: null };
 }
 
 // ─── Renewing one certificate ─────────────────────────────────────────────────
@@ -325,6 +475,27 @@ export async function renewCertificate(domainName, options = {}) {
     };
   }
 
+  const domainsForUse = typeof deps.listDomains === 'function' ? deps.listDomains() : getDomains();
+  const uses = typeof deps.certUses === 'function'
+    ? await deps.certUses(domainName, {
+      domains: domainsForUse, sslDir: config.sslDir, nginxDir: config.nginxDir,
+    })
+    : certUses(domainName, {
+      domains: domainsForUse, sslDir: config.sslDir, nginxDir: config.nginxDir,
+    });
+  const hasContext = (Array.isArray(domainsForUse) && domainsForUse.length > 0)
+    || listActiveNginxFiles(config.nginxDir).length > 0;
+  if (!uses?.used && hasContext) {
+    return {
+      ...base,
+      success: false,
+      skipped: 'unused',
+      notUsed: true,
+      message: UNUSED_MESSAGE,
+      error: null,
+    };
+  }
+
   // A config written before the challenge location existed cannot answer the
   // challenge in proxy mode. Regenerating it is a reload, never a stop.
   const record = lookupDomain(domainName);
@@ -374,6 +545,7 @@ export async function renewCertificate(domainName, options = {}) {
   // Proxy mode leaves it running with the old one in memory.
   let nginxReloaded = null;
   let reloadDetail = null;
+  let reloadCause = null;
   let httpsVerified = null;
   let verifyMessage = null;
 
@@ -383,7 +555,25 @@ export async function renewCertificate(domainName, options = {}) {
       try {
         const reloaded = await reload();
         nginxReloaded = Boolean(reloaded?.ok);
-        if (!nginxReloaded) reloadDetail = reloaded?.output ?? null;
+        if (!nginxReloaded) {
+          let raw = reloaded?.output ?? null;
+          if (raw !== null && /Access is denied|OpenEvent\(.*\) failed/i.test(String(raw))) {
+            let owner = deps.nginxOwner ?? reloaded?.owner ?? reloaded?.ownerName ?? null;
+            if (owner === null || owner === undefined) {
+              try { owner = await resolveNginxOwnerForDiagnosis({ deps }); } catch { owner = null; }
+            }
+            let described = null;
+            try {
+              described = await describeNginxAccessDeniedFor(String(raw), { deps, owner });
+            } catch { described = null; }
+            if (!described) described = describeNginxAccessDenied(String(raw), owner);
+            if (described) {
+              raw = described;
+              reloadCause = described;
+            }
+          }
+          reloadDetail = raw;
+        }
       } catch (err) {
         nginxReloaded = false;
         reloadDetail = err.message;
@@ -424,7 +614,8 @@ export async function renewCertificate(domainName, options = {}) {
   if (effectiveSuccess) {
     let reason = null;
     if (result.mode === CHALLENGE_MODES.PROXY && nginxReloaded !== true) {
-      reason = `nginx reload failed${reloadDetail ? `: ${firstLine(reloadDetail)}` : ''}`;
+      reason = reloadCause
+        ?? `nginx reload failed${reloadDetail ? `: ${firstLine(reloadDetail)}` : ''}`;
     } else if (httpsVerified !== true) {
       reason = verifyMessage || 'the server is not serving the new certificate';
     }
@@ -515,10 +706,15 @@ function saveAutoRenewState(state) {
  *   unused — no enabled domain serves it, so it is left alone
  *   off    — auto-renewal is switched off
  */
-export function autoRenewPlan({ certDomain, info, settings, domains, sslDir }) {
+export function autoRenewPlan({ certDomain, info, settings, domains, sslDir, nginxDir }) {
   if (!settings.enabled) return 'off';
   if (info.validationMethod === 'dns') return 'manual';
-  if (!isCertInUse(certDomain, domains, sslDir)) return 'unused';
+  let root = nginxDir;
+  if (root === undefined) {
+    try { root = loadConfig().nginxDir; } catch { root = null; }
+  }
+  const uses = certUses(certDomain, { domains, sslDir, nginxDir: root });
+  if (!uses.used) return 'unused';
   return 'auto';
 }
 
@@ -593,7 +789,17 @@ export async function runAutoRenewal({ now = Date.now(), onEvent = null, deps = 
       continue;
     }
     if (plan === 'unused') {
-      out.results.push({ domain: cert.domain, action: 'skipped', reason: 'no enabled domain uses this certificate' });
+      const previous = state[cert.domain];
+      if (previous?.lastResult === 'failed') {
+        state[cert.domain] = {
+          lastAttemptAt: previous.lastAttemptAt ?? null,
+          lastResult: 'unused',
+          failures: 0,
+          lastError: null,
+        };
+        stateDirty = true;
+      }
+      out.results.push({ domain: cert.domain, action: 'skipped', reason: UNUSED_MESSAGE });
       continue;
     }
 

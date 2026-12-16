@@ -10,6 +10,7 @@
 import { ApiError } from './errors';
 import type {
   Certificate,
+  CertificateServed,
   DeployDomainLink,
   FailingRenewal,
   PreflightCheck,
@@ -116,9 +117,33 @@ export interface StageRowState {
 export type StageStateMap = Record<string, StageRowState>;
 
 /**
- * Applies one frame to a stage map. A later `ok`/`failed`/`skipped` keeps a
- * running frame's position; a repeat of `running` only refreshes the elapsed
- * time and detail ("waiting for validation" is re-sent with its duration).
+ * The canonical order every stage id is placed in (D.7). `LINK_DOMAIN_ISSUE_STAGES`
+ * contains every known stage id (the link-only `domain`/`https` plus the nine
+ * issuance stages), so its order is the one order used to decide "earlier"
+ * and "later".
+ */
+const STAGE_RANK: Record<string, number> = Object.fromEntries(
+  LINK_DOMAIN_ISSUE_STAGES.map((stage, index) => [stage.id, index])
+);
+
+function stageRank(id: string): number {
+  return STAGE_RANK[id] ?? Number.MAX_SAFE_INTEGER;
+}
+
+function isTerminalStage(status: StageRowState['status'] | undefined): boolean {
+  return status === 'ok' || status === 'failed' || status === 'skipped';
+}
+
+/**
+ * Applies one frame to a stage map.
+ *
+ * D.7 ordering invariant: once a later stage reaches a terminal state
+ * (`ok`/`failed`/`skipped`), every earlier stage still marked `running` is
+ * closed to `ok`, and a `running` frame for an earlier stage arriving after a
+ * later stage finished is ignored. A terminal stage is never reopened by a
+ * late `running` frame. A repeat of `running` for the same stage only
+ * refreshes the elapsed time and detail ("waiting for validation" is re-sent
+ * with its duration).
  */
 export function applyStageEvent(
   current: StageStateMap,
@@ -126,9 +151,17 @@ export function applyStageEvent(
   now = Date.now()
 ): StageStateMap {
   const previous = current[event.stage];
-  if (previous?.status === 'failed' && event.status === 'running') {
-    // A stage that failed is not "running again"; keep the failure.
-    return current;
+  if (event.status === 'running') {
+    // A stage that already finished is never "running again".
+    if (isTerminalStage(previous?.status)) return current;
+    const rank = stageRank(event.stage);
+    const laterFinished = Object.entries(current).some(
+      ([stage, state]) =>
+        stage !== event.stage &&
+        stageRank(stage) > rank &&
+        isTerminalStage(state.status)
+    );
+    if (laterFinished) return current;
   }
   const next: StageRowState = {
     status: event.status,
@@ -136,7 +169,17 @@ export function applyStageEvent(
     elapsedMs: event.elapsedMs,
     elapsedAt: now,
   };
-  return { ...current, [event.stage]: next };
+  const updated: StageStateMap = { ...current, [event.stage]: next };
+  if (isTerminalStage(event.status)) {
+    const rank = stageRank(event.stage);
+    for (const [stage, state] of Object.entries(updated)) {
+      if (stage === event.stage) continue;
+      if (state.status === 'running' && stageRank(stage) < rank) {
+        updated[stage] = { ...state, status: 'ok' };
+      }
+    }
+  }
+  return updated;
 }
 
 const KNOWN_STAGE_IDS = new Set([
@@ -435,10 +478,36 @@ export function failingRenewalsUrgent(
 /** True when nginx serves a certificate whose expiry differs from the stored file. */
 export function servedCertificateDiffers(cert: Certificate): boolean {
   const served = cert.served;
-  if (!served || !served.notAfter) return false;
+  if (!served) return false;
+  if (served.fingerprintMatches === false) return true;
+  if (!served.notAfter) return false;
   if (!cert.expiry) return true;
   const stored = Date.parse(cert.expiry);
   const servedAt = Date.parse(served.notAfter);
   if (Number.isFinite(stored) && Number.isFinite(servedAt)) return stored !== servedAt;
   return served.notAfter !== cert.expiry;
+}
+
+/**
+ * D.4: why the served certificate differs from the file on disk. Uses the
+ * server's `served.reason` and `served.servingFile` (1.4.11) so the SSL page
+ * never says only "Different".
+ */
+export function servedMismatchText(served: CertificateServed | null | undefined): string | null {
+  if (!served || served.fingerprintMatches !== false) return null;
+  if (served.reason === 'no-https-server-block') {
+    return "no HTTPS server block for this domain; another file's certificate is served";
+  }
+  if (served.reason === 'other-file-serves') {
+    const file = served.servingFile?.trim();
+    return file
+      ? `another server block serves this name (${file})`
+      : 'another server block serves this name';
+  }
+  if (served.reason === 'fingerprint-differs') {
+    return 'the served certificate differs from the file on disk';
+  }
+  return served.servingFile?.trim()
+    ? `another server block serves this name (${served.servingFile.trim()})`
+    : 'the served certificate differs from the file on disk';
 }

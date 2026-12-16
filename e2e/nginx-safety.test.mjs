@@ -111,6 +111,7 @@ async function main() {
       return snapshot;
     };
     const deps = {
+      nginxRunning: true,
       test: async () => {
         state.testCalls += 1;
         if (typeof state.onTest === 'function') await state.onTest(state);
@@ -252,7 +253,7 @@ async function main() {
       check('a new file whose test fails is removed', threw && !fs.existsSync(file));
     }
 
-    // Reload failure restores, re-tests and reloads again.
+    // D.9: reload failure keeps the tested file and writes the pending marker.
     {
       const filename = 'reloadfail.conf';
       const file = confPathOf(area, filename);
@@ -260,23 +261,22 @@ async function main() {
       fs.writeFileSync(file, previous);
       const fake = makeFakeNginx({
         testOk: true,
-        reloadOk: (state) => state.reloadCalls > 1,
-        reloadOutput: (state) => (state.reloadCalls === 1 ? 'first reload failed XYZ' : 'second reload ok'),
+        reloadOk: false,
+        reloadOutput: 'first reload failed XYZ',
       });
       let thrown = null;
       try { await svc.saveConfig(filename, 'server { listen 8094; }\n', { deps: fake.deps }); } catch (err) { thrown = err; }
-      check('a reload failure throws with both outputs',
+      check('a reload failure throws NginxConfigError with saved-but-not-taken and the output',
         thrown instanceof svc.NginxConfigError
-        && /first reload failed XYZ/.test(thrown.output ?? '')
-        && /second reload ok/.test(thrown.output ?? ''),
+        && thrown.code === 'reload_failed' && thrown.saved === true && thrown.pendingApply === true
+        && /Saved, but nginx did not take it/.test(thrown.output ?? '')
+        && /first reload failed XYZ/.test(thrown.output ?? '') && /first reload failed XYZ/.test(thrown.reloadOutput ?? ''),
         thrown?.output?.slice(0, 120));
-      check('a reload failure restores the previous bytes exactly',
-        sameBytes(fs.readFileSync(file), previous));
-      check('after restoring it tests again and reloads again',
-        fake.state.testCalls >= 2 && fake.state.reloadCalls === 2,
+      check('a reload failure keeps the new tested bytes on disk',
+        fs.readFileSync(file, 'utf8') === 'server { listen 8094; }\n');
+      check('a reload failure does not re-test, reload again or restore',
+        fake.state.testCalls === 1 && fake.state.reloadCalls === 1,
         `test=${fake.state.testCalls} reload=${fake.state.reloadCalls}`);
-      check('the second reload served the restored configuration',
-        sameBytes(fake.state.serving?.[filename] ?? Buffer.alloc(0), previous));
     }
 
     // A failing backup writes nothing.
@@ -564,8 +564,8 @@ async function main() {
       failed.ok === false && /test failure marker/.test(failed.error ?? ''));
     check('the previous file bytes are restored exactly after a failed insert',
       sameBytes(fs.readFileSync(failFile), Buffer.from(failOriginal, 'utf8')));
-    check('the failed attempt was backed up and nginx was reloaded after restoring',
-      backupsMod.listBackups(failFile).length === 1 && failFake.state.reloadCalls === 1);
+    check('the failed attempt was backed up and nginx was not reloaded (a failed test only restores)',
+      backupsMod.listBackups(failFile).length === 1 && failFake.state.reloadCalls === 0);
 
     // Managed file: regenerate mode.
     const managedName = 'managedfix.example';
@@ -598,8 +598,11 @@ async function main() {
     let commands = [];
     const runFake = async (cmd) => {
       commands.push(cmd);
+      if (cmd === plat.nginxIsRunningCmd()) {
+        return { success: true, stdout: plat.isWindows ? 'nginx.exe 1234' : '1234', stderr: '' };
+      }
       if (/reload/i.test(cmd)) return { success: true, stdout: 'reloaded', stderr: '' };
-      return { success: true, stdout: 'nginx: configuration file test syntax is ok', stderr: '' };
+      return { success: true, stdout: 'nginx configuration file test syntax is ok', stderr: '' };
     };
     const prep = (domain) => issuer.prepareDomainForHttpChallenge(domain, runFake);
 

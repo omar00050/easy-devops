@@ -1,5 +1,8 @@
 import type { ServiceStatus } from '../../lib/types';
+import { useService } from '../../app/ServiceProvider';
 import { InlineAlert } from '../ui/States';
+import { NginxOwnerPanel } from '../nginx/NginxOwnerPanel';
+import { OperatorHelperPanel } from './OperatorHelperPanel';
 
 function pm2BootLabel(pm2Boot: string | null | undefined): string {
   if (pm2Boot === 'pm2-startup') return 'pm2 startup';
@@ -14,6 +17,7 @@ function pm2BootLabel(pm2Boot: string | null | undefined): string {
  * how PM2 apps come back at boot.
  */
 export function ServiceOperatorStatus({ service }: { service: ServiceStatus | null }) {
+  const { reload: reloadService } = useService();
   if (!service) return null;
 
   const dirAccess = service.configDirAccess ?? null;
@@ -99,6 +103,12 @@ export function ServiceOperatorStatus({ service }: { service: ServiceStatus | nu
             {failing.length} failing
           </span>
         </span>
+        {service.pm2.via === 'helper' && (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="font-medium text-ink">PM2</span>
+            runs through the operator helper (helper-driven PM2).
+          </span>
+        )}
       </div>
 
       {failing.length > 0 && (
@@ -112,6 +122,13 @@ export function ServiceOperatorStatus({ service }: { service: ServiceStatus | nu
           ))}
         </ul>
       )}
+
+      <OperatorHelperPanel helper={service.operatorHelper} />
+
+      <NginxOwnerPanel
+        initial={service.nginxOwner ?? null}
+        onChanged={reloadService}
+      />
     </div>
   );
 }

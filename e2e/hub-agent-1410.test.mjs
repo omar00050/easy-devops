@@ -294,8 +294,9 @@ async function main() {
       && deployRefusal?.data?.user === 'admin'
       && Object.keys(deployRefusal?.data ?? {}).sort().join(',') === 'fix,message,ok,reason,user',
       JSON.stringify(deployRefusal));
-    check('the refusal fix says the operator helper is planned for 1.4.11',
-      deployRefusal?.data?.fix === `${baseFix} The operator helper that lets the Hub control PM2 is planned for 1.4.11.`,
+    check('the refusal fix names ezz operator install instead of a planned release',
+      deployRefusal?.data?.fix === `${baseFix} Install the operator helper: ezz operator install from an Administrator PowerShell (optional; see the docs).`
+      && !/planned for 1\.4\.11/.test(deployRefusal?.data?.fix ?? ''),
       String(deployRefusal?.data?.fix));
 
     const processTarget = createTarget();

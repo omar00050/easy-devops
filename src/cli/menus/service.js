@@ -65,10 +65,12 @@ export async function serviceCommand(action, options = {}) {
   // `--yes` may arrive as an option (the bootstrap passes it) or, on a build
   // that does not pass options yet, only in argv. Both mean the same thing.
   const yes = opts.yes === true || process.argv.includes('--yes');
+  const json = opts.json === true || process.argv.includes('--json');
+  const deps = opts.deps ?? {};
 
   let code;
   switch (action) {
-    case 'status': code = await showStatus(); break;
+    case 'status': code = await showStatus({ json, deps }); break;
     case 'install': code = await doInstall({ leftoverChoice, yes }); break;
     case 'uninstall': code = await doUninstall({ yes }); break;
     case 'start': code = await doStart(); break;
@@ -434,6 +436,47 @@ export function buildStatusLines(s = {}, {
     lines.push(`  Certificate renewals: ${failing.length} failing — ${summary}`);
   }
 
+  // 1.4.11 Part A: the optional Windows Server operator helper.
+  const helper = s.operatorHelper;
+  if (helper?.supported === true && typeof helper.text === 'string' && helper.text.trim()) {
+    lines.push(`  ${helper.text.trim()}`);
+  }
+
+  // 1.4.11 Part B: which account owns nginx, and startup entries that start it.
+  const owner = s.nginxOwner;
+  if (owner && typeof owner === 'object') {
+    const textLines = typeof owner.text === 'string'
+      ? owner.text.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+      : [];
+    for (const line of textLines) lines.push(`  ${line}`);
+    if (typeof owner.fix === 'string' && owner.fix.trim()
+      && !String(owner.text ?? '').includes(owner.fix.trim())) {
+      lines.push(`    ${owner.fix.trim()}`);
+    }
+    const hasEntryLines = textLines.some((line) => /^Nginx startup entry:/.test(line));
+    if (!hasEntryLines) {
+      const entries = Array.isArray(owner.startupEntries) ? owner.startupEntries : [];
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const label = entry.name ?? entry.file ?? entry.path ?? '(unknown)';
+        lines.push(`  Nginx startup entry: ${entry.kind ?? 'entry'} ${label}`);
+      }
+    }
+  }
+
+  // 1.4.11 Part D.9: saved changes nginx has not taken yet.
+  const pending = s.pendingNginxApply;
+  if (pending && typeof pending === 'object' && pending.pending === true) {
+    const reason = pending.reason ?? 'not applied';
+    lines.push(`  Saved changes not applied yet — nginx has not reloaded them (${reason}). Run: ezz nginx reload`);
+    if (pending.detail) {
+      const detail = String(pending.detail).split(/\r?\n/)[0].trim();
+      if (detail) {
+        lines.push(`    ${detail.length > 160 ? `${detail.slice(0, 160)}…` : detail}`);
+      }
+    }
+  }
+
   // Boot mechanism for PM2 apps: Easy DevOps' daemon on Linux and Windows
   // Personal; Windows Server has no PM2 access from the service account.
   if (!view.windowsServer) {
@@ -495,16 +538,75 @@ export function buildStatusLines(s = {}, {
  * always sees the resulting state rather than only a success line.
  * @returns {Promise<number>}
  */
-export async function showStatus() {
+// 1.4.11 fields: filled in by core/service status() when it provides them;
+// the fallbacks keep `ezz service status` truthful on a build where a probe
+// has not been wired into status() yet.
+async function enrichStatusFields(s) {
+  if (!s || typeof s !== 'object') return s;
+  let next = s;
+  if (next.pendingNginxApply === undefined) {
+    try {
+      const { readPendingApply } = await import('../../core/nginx-pending.js');
+      next = {
+        ...next,
+        pendingNginxApply: readPendingApply({ dataDir: next.dataDir ?? getDataDir() }),
+      };
+    } catch { /* the status lines still print */ }
+  }
+  if (next.nginxOwner === undefined) {
+    try {
+      const mod = await import('../../core/nginx-owner.js');
+      const owner = await mod.detectNginxOwner({});
+      let managed = false;
+      try { managed = Boolean(mod.serviceManagedNginx?.()); } catch { managed = false; }
+      const text = typeof mod.nginxOwnerStatusText === 'function'
+        ? mod.nginxOwnerStatusText(owner)
+        : '';
+      next = {
+        ...next,
+        nginxOwner: {
+          managed,
+          startWithService: false,
+          ...owner,
+          text,
+        },
+      };
+    } catch { /* the owner line is optional information */ }
+  }
+  return next;
+}
+
+export async function showStatus({ json = false, deps = {} } = {}) {
+  const readStatus = typeof deps.status === 'function' ? deps.status : service.status;
+  if (json) {
+    const write = typeof deps.stdout === 'function'
+      ? deps.stdout
+      : (text) => process.stdout.write(String(text));
+    let s;
+    try {
+      s = await enrichStatusFields(await readStatus());
+    } catch (err) {
+      write(`${JSON.stringify({ ok: false, error: err?.message ?? String(err) })}\n`);
+      return 1;
+    }
+    if (s && typeof s === 'object') {
+      write(`${JSON.stringify({ ok: true, ...s })}\n`);
+    } else {
+      write(`${JSON.stringify({ ok: true, status: s ?? null })}\n`);
+    }
+    return 0;
+  }
+
   const spinner = ora('Checking the service…').start();
   let s;
   try {
-    s = await service.status();
+    s = await readStatus();
   } catch (err) {
     spinner.fail(`Could not read the service state: ${err.message}`);
     return 1;
   }
   spinner.stop();
+  s = await enrichStatusFields(s);
 
   console.log();
   console.log('  ' + chalk.bold('Easy DevOps background service'));
@@ -523,19 +625,27 @@ export async function showStatus() {
   let leftover = null;
   if (isWindows && !isServerMode()) {
     try {
-      leftover = (await service.serviceInstallState())?.leftover ?? null;
+      const detectState = deps.serviceInstallState ?? service.serviceInstallState;
+      leftover = (await detectState())?.leftover ?? null;
     } catch {
       leftover = null;
     }
   }
 
   let recordedState = null;
-  try { recordedState = typeof service.recordedState === 'function' ? service.recordedState() : null; } catch { recordedState = null; }
-  let failingRenewals = null;
   try {
-    const renewal = await import('../../core/cert-renewal.js');
-    failingRenewals = renewal.failingRenewals();
-  } catch { failingRenewals = null; }
+    if (deps.recordedState && typeof deps.recordedState === 'object') recordedState = deps.recordedState;
+    else if (typeof service.recordedState === 'function') recordedState = service.recordedState();
+  } catch { recordedState = null; }
+  let failingRenewals = null;
+  if (Array.isArray(deps.failingRenewals)) {
+    failingRenewals = deps.failingRenewals;
+  } else {
+    try {
+      const renewal = await import('../../core/cert-renewal.js');
+      failingRenewals = renewal.failingRenewals();
+    } catch { failingRenewals = null; }
+  }
 
   for (const line of buildStatusLines(s, {
     leftover,

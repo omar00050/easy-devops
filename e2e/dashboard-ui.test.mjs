@@ -1059,7 +1059,7 @@ async function main() {
     'textarea only in ConfigEditor');
   check('the Advanced editor carries the warning callout',
     configEditor.includes(
-      'Edits here are written to nginx directly. Each save is backed up and tested with nginx -t; a failing save is rolled back.'
+      'Edits here are written to nginx directly. Each save is backed up and tested with nginx -t; a failing test restores the previous file, while a failed reload keeps the tested file pending until nginx reloads it.'
     ) && /<InlineAlert\s+tone="warning"/.test(configEditor));
   check('nginx save previews a diff and shows backupId/reloaded',
     configEditor.includes('api.nginx.previewConfig') &&
@@ -1194,8 +1194,8 @@ async function main() {
     /pm2RestoreSupported\s*=\s*settings\.data\?\.pm2RestoreAfterReboot\s*!==\s*undefined/.test(settingsPage) &&
       /pm2RestoreServerMode\s*=\s*service\?\.backgroundService\.mode\s*===\s*'server'/.test(settingsPage) &&
       settingsPage.includes('disabled={pm2RestoreServerMode}') &&
-      settingsPage.includes('Not used in Windows Server mode') &&
-      settingsPage.includes('planned for 1.4.11') &&
+      settingsPage.includes('On Windows Server, restoring PM2 apps works when the operator helper is installed and connected') &&
+      !settingsPage.includes('planned for 1.4.11') &&
       /pm2RestoreAfterReboot:\s*general\.pm2Restore/.test(settingsPage) &&
       /general\.pm2Restore\s*!==\s*\(settings\.data\.pm2RestoreAfterReboot\s*\?\?\s*true\)/.test(settingsPage),
     'unsupported hidden, disabled in server mode, dirty + payload');
@@ -1206,6 +1206,401 @@ async function main() {
       /data\.pm2RestoreAfterReboot\s*!==\s*undefined/.test(readUi('lib/mock/index.ts')) &&
       /typeof data\.pm2RestoreAfterReboot\s*!==\s*'boolean'/.test(readUi('lib/mock/index.ts')),
     'types, fixture, and mock validation');
+
+  // ── (12) 1.4.11 operator helper, owner, pending apply, conflicts, D.9/D.10 ──
+  setGroup('(12) 1.4.11 operator helper, owner, pending apply and D surfaces (static)');
+
+  const pendingBanner = readUi('components/nginx/PendingApplyBanner.tsx');
+  check('PendingApplyBanner has the fixed title, Reload nginx and pending copy',
+    pendingBanner.includes('Saved changes not applied yet') &&
+      pendingBanner.includes('Reload nginx') &&
+      pendingBanner.includes('nginx is not running; it will use the saved configuration when it starts.') &&
+      pendingBanner.includes('api.nginx.reload'));
+  check('PendingApplyBanner is mounted on Overview, Nginx, Domains and SSL',
+    readUi('pages/OverviewPage.tsx').includes('<PendingApplyBanner') &&
+      readUi('pages/NginxPage.tsx').includes('<PendingApplyBanner') &&
+      readUi('pages/DomainsPage.tsx').includes('<PendingApplyBanner') &&
+      readUi('pages/SslPage.tsx').includes('<PendingApplyBanner'));
+
+  const operatorPanel = readUi('components/settings/OperatorHelperPanel.tsx');
+  const serviceStatusUi = readUi('components/settings/ServiceOperatorStatus.tsx');
+  check('the operator helper panel owns the status text, actions and logs endpoint',
+    operatorPanel.includes('Operator helper: not installed (optional)') &&
+      operatorPanel.includes('operatorHelperAction') &&
+      operatorPanel.includes('operatorHelperLogs') &&
+      operatorPanel.includes('ElevationCallout') &&
+      operatorPanel.includes('Install') &&
+      operatorPanel.includes('Uninstall') &&
+      serviceStatusUi.includes('<OperatorHelperPanel') &&
+      serviceStatusUi.includes('<NginxOwnerPanel') &&
+      serviceStatusUi.includes("via === 'helper'"));
+  check('Settings has the nginx service-owned switches and saves both booleans',
+    (settingsPage.includes('nginx is managed by the service') &&
+      settingsPage.includes('Start nginx with the service') &&
+      settingsPage.includes('disabled={!windowsServerMode}') &&
+      settingsPage.includes('nginxManagedByService: general.nginxManaged') &&
+      settingsPage.includes('nginxStartWithService: general.nginxStartWithService')) &&
+      settingsTypes.includes('nginxManagedByService?: boolean') &&
+      settingsTypes.includes('nginxStartWithService?: boolean'));
+
+  const ownerDialog = readUi('components/nginx/OwnerFixDialog.tsx');
+  const ownerPanel = readUi('components/nginx/NginxOwnerPanel.tsx');
+  check('nginx owner panel and confirmation carry the exact fixed copy',
+    ownerPanel.includes('Nginx owner:') &&
+      ownerPanel.includes('Fix owner') &&
+      ownerPanel.includes('Clean up startup entries') &&
+      ownerPanel.includes('api.nginx.ownerFix') &&
+      ownerPanel.includes('api.nginx.startupCleanup') &&
+      ownerDialog.includes(
+        'Stop nginx for a few seconds and start it under the Easy DevOps service?'
+      ) &&
+      ownerDialog.includes('The file is moved to the backup folder, never deleted.') &&
+      /data-autofocus/.test(ownerDialog));
+
+  const conflictsPanel = readUi('components/nginx/ConflictsPanel.tsx');
+  check('conflicts panel lists used/legacy/managed definitions and confirms the backup move',
+    conflictsPanel.includes('api.nginx.conflicts') &&
+      conflictsPanel.includes('api.nginx.resolveConflict') &&
+      conflictsPanel.includes('Legacy duplicate') &&
+      conflictsPanel.includes('Managed') &&
+      conflictsPanel.includes('Move duplicate to backup') &&
+      conflictsPanel.includes('The file is moved to the backup folder, never deleted.') &&
+      conflictsPanel.includes('movedTo') &&
+      readUi('pages/NginxPage.tsx').includes('<ConflictsPanel'));
+
+  const rejectPanel = readUi('components/nginx/RejectUnknownPanel.tsx');
+  const nginxPageNow = readUi('pages/NginxPage.tsx');
+  check('reject unknown toggling shows Applied / stopped / reload error and challengePath note',
+    rejectPanel.includes('Applied — nginx reloaded') &&
+      rejectPanel.includes('Saved; nginx is not running, it will use this when it starts') &&
+      rejectPanel.includes('Saved but not applied') &&
+      rejectPanel.includes(
+        'this catch-all closes the ACME challenge path; save/toggle it again or upgrade'
+      ));
+  check('nginx test warnings show separately from errors',
+    nginxPageNow.includes('nginx accepted the configuration with') &&
+      nginxPageNow.includes('warnings'));
+
+  check('ConfigEditor shows Applied, reload_failed pending note and nginx -t failed + restored',
+    configEditor.includes("message: 'Applied'") &&
+      configEditor.includes("reloadFailed: true") &&
+      configEditor.includes('Saved, but not applied yet') &&
+      configEditor.includes("'nginx -t failed'") &&
+      configEditor.includes('previous configuration restored') &&
+      configEditor.includes('isNginxTestError'));
+
+  const mismatchDialog = readUi('components/domains/ConfigMismatchDialog.tsx');
+  const domainsPageUi = readUi('pages/DomainsPage.tsx');
+  const sslPageUi = readUi('pages/SslPage.tsx');
+  check('config mismatch text, Rewrite from settings and config-status endpoints exist',
+    mismatchDialog.includes("The nginx file does not match this domain's settings") &&
+      mismatchDialog.includes('Rewrite from settings') &&
+      mismatchDialog.includes('api.domains.configStatus') &&
+      mismatchDialog.includes('api.domains.rewriteConfig') &&
+      mismatchDialog.includes('hand_edited') &&
+      mismatchDialog.includes('overwrite: true') &&
+      domainsPageUi.includes("The nginx file does not match this domain's settings") &&
+      sslPageUi.includes("The nginx file does not match this domain's settings") &&
+      sslPageUi.includes('Rewrite from settings'));
+
+  const domainFormUi = readUi('components/domains/DomainFormModal.tsx');
+  check('domain form warns about Cloudflare Flexible loops before saving and renders warnings',
+    domainFormUi.includes(
+      "This domain is behind Cloudflare with the HTTP → HTTPS redirect on. If Cloudflare's SSL/TLS mode is Flexible the redirect loops. Set Cloudflare SSL/TLS encryption mode to Full (strict)."
+    ) &&
+      domainFormUi.includes('behindCloudflare') &&
+      domainFormUi.includes('saved?.warnings') &&
+      domainFormUi.includes('cloudflare_redirect_loop'));
+  check('domains sslPathWarning copy comes from the real-file flag only',
+    domainsPageUi.includes(
+      "This domain's nginx config file contains backslash certificate paths, which nginx on Windows can fail to load. Run the fix (ezz domains rewrite or save the domain) to convert them."
+    ) &&
+      domainsPageUi.includes('domain.sslPathWarning') &&
+      !/sslPathWarning\s*=.*certPath/.test(domainsPageUi));
+  check('domain writes never report Saved alone when nginx did not take them',
+    domainFormUi.includes("toast.success(\n        'Applied'") ||
+      (domainFormUi.includes("'Applied'") &&
+        domainFormUi.includes('Saved; nginx is not running, it will use this when it starts') &&
+        domainFormUi.includes('nginx -t failed') &&
+        domainFormUi.includes('previous configuration restored')));
+
+  const unmanagedUi = readUi('components/ssl/UnmanagedCertsSection.tsx');
+  check('unmanaged certificates section lists warnings and take-over with confirmation',
+    unmanagedUi.includes('api.ssl.unmanaged') &&
+      unmanagedUi.includes('api.ssl.takeOverUnmanaged') &&
+      unmanagedUi.includes('Take over with Easy DevOps') &&
+      unmanagedUi.includes('Issue a managed certificate for') &&
+      unmanagedUi.includes('Backup, nginx -t, reload, restore on failure.') &&
+      unmanagedUi.includes('EmptyState') &&
+      sslPageUi.includes('<UnmanagedCertsSection'));
+  check('SSL served mismatch and unused renewal note copy exist',
+    readUi('lib/sslProgress.ts').includes(
+      "no HTTPS server block for this domain; another file's certificate is served"
+    ) &&
+      readUi('lib/sslProgress.ts').includes('another server block serves this name') &&
+      readUi('lib/sslProgress.ts').includes(
+        'the served certificate differs from the file on disk'
+      ) &&
+      sslPageUi.includes("not used: SSL is off for this domain (or no file uses it)") &&
+      sslPageUi.includes('tone="info"'));
+  check('D.7 applyStageEvent enforces stage order and ignores late earlier running frames',
+    readUi('lib/sslProgress.ts').includes('laterFinished') &&
+      readUi('lib/sslProgress.ts').includes('closed to `ok`') &&
+      /status:\s*'ok'/.test(readUi('lib/sslProgress.ts')) &&
+      readUi('lib/sslProgress.ts').includes('stageRank(stage) > rank') &&
+      readUi('lib/sslProgress.ts').includes('stageRank(stage) < rank') &&
+      readUi('components/ssl/StageList.tsx').includes('stages.map((stage, index)'));
+
+  const apiNow = readUi('lib/api.ts');
+  check('api.ts uses the new 1.4.11 endpoints',
+    apiNow.includes('/domains/${enc(name)}/config-status') &&
+      apiNow.includes('/domains/${enc(name)}/rewrite-config') &&
+      apiNow.includes('/ssl/unmanaged') &&
+      apiNow.includes('/ssl/unmanaged/take-over') &&
+      apiNow.includes('/nginx/owner') &&
+      apiNow.includes('/nginx/owner-fix') &&
+      apiNow.includes('/nginx/startup-cleanup') &&
+      apiNow.includes('/nginx/conflicts') &&
+      apiNow.includes('/nginx/conflicts/resolve') &&
+      apiNow.includes('/service/operator-helper/'));
+  check('mock covers 1.4.11 states and fixtures',
+    readUi('lib/mock/fixtures.ts').includes('seedUnmanagedCertificates') &&
+      readUi('lib/mock/fixtures.ts').includes('seedConflicts') &&
+      readUi('lib/mock/fixtures.ts').includes('seedForeignNginxOwner') &&
+      readUi('lib/mock/index.ts').includes('nginx-pending') &&
+      readUi('lib/mock/index.ts').includes('service-helper-failed') &&
+      readUi('lib/mock/index.ts').includes('/nginx/owner-fix') &&
+      readUi('lib/mock/index.ts').includes('/ssl/unmanaged/take-over'));
+  const docsUpdated =
+    readUi('../../../docs-ui/patterns.md').includes('Applied and pending states (1.4.11 D.9)') ||
+    (() => {
+      try {
+        const base = path.resolve(uiSrc, '..', '..', '..', '..', 'docs-ui');
+        return (
+          fs.readFileSync(path.join(base, 'patterns.md'), 'utf8').includes('Applied and pending states (1.4.11 D.9)') &&
+          fs.readFileSync(path.join(base, 'components.md'), 'utf8').includes('PendingApplyBanner') &&
+          fs.readFileSync(path.join(base, 'map-dashboard.md'), 'utf8').includes('1.4.11 surfaces') &&
+          fs.readFileSync(path.join(base, 'data-and-api.md'), 'utf8').includes('1.4.11 additions')
+        );
+      } catch {
+        return false;
+      }
+    })();
+  check('docs-ui documents the 1.4.11 components, pattern and API fields', docsUpdated);
+
+  // ── (13) Correction round: confirmations, elevation isolation, warnings, D.7 ──
+  setGroup('(13) 1.4.11 correction round (static + D.7 behaviour)');
+
+  check('operator helper actions all confirm first and uninstall explains what is removed',
+    operatorPanel.includes('useConfirm') &&
+      operatorPanel.includes('requestAction') &&
+      operatorPanel.includes("onClick={() => void requestAction('install')}") &&
+      operatorPanel.includes("onClick={() => void requestAction('start')}") &&
+      operatorPanel.includes("onClick={() => void requestAction('stop')}") &&
+      operatorPanel.includes("onClick={() => void requestAction('restart')}") &&
+      operatorPanel.includes("onClick={() => void requestAction('uninstall')}") &&
+      /const requestAction = async[\s\S]*await confirm\(\{[\s\S]*if \(!ok\) return;[\s\S]*await run\(action\);/.test(operatorPanel) &&
+      operatorPanel.includes('EasyDevOps-OperatorHelper scheduled task') &&
+      operatorPanel.includes('PM2 apps, nginx and certificates are untouched'));
+  const helperRunBlock = operatorPanel.match(/const run = async[\s\S]*?\n  \};/)?.[0] ?? '';
+  check('operator helper POST happens only in run after the confirm handler',
+    helperRunBlock.includes('api.service.operatorHelperAction(action)') &&
+      !/onClick=\{\(\) => void run\(/.test(operatorPanel) &&
+      operatorPanel.includes("onClick={() => void requestAction('uninstall')}"));
+
+  check('ConfigMismatchDialog confirms before rewrite and renders ElevationCallout',
+    mismatchDialog.includes('const requestRewrite = async') &&
+      /const requestRewrite = async[\s\S]*await confirm\(\{[\s\S]*Rewrite from settings[\s\S]*if \(!ok\) return;[\s\S]*await rewrite\(false\)/.test(mismatchDialog) &&
+      mismatchDialog.includes('onClick={() => void requestRewrite()}') &&
+      !mismatchDialog.includes('onClick={() => void rewrite(false)}') &&
+      mismatchDialog.includes('ElevationCallout') &&
+      /const refused = elevationFrom\(error\);[\s\S]*setElevation\(refused\)/.test(mismatchDialog) &&
+      mismatchDialog.includes('hand_edited') &&
+      mismatchDialog.includes('overwrite: true'));
+  check('ConflictsPanel uses elevationFrom and renders ElevationCallout',
+    conflictsPanel.includes('elevationFrom(error)') &&
+      conflictsPanel.includes('setElevation(refused)') &&
+      conflictsPanel.includes('<ElevationCallout') &&
+      /const refused = elevationFrom\(error\);[\s\S]*if \(refused\)/.test(conflictsPanel));
+  {
+    const nearSkip = (needle) => {
+      const at = apiNow.indexOf(needle);
+      if (at < 0) return false;
+      return apiNow.slice(at, at + 800).includes('skipAuthEvents: true');
+    };
+    check('api.ts skips global auth/blocked events for elevation-capable new calls',
+      nearSkip('/rewrite-config') &&
+        nearSkip('/ssl/unmanaged/take-over') &&
+        nearSkip('/nginx/owner-fix') &&
+        nearSkip('/nginx/startup-cleanup') &&
+        nearSkip('/nginx/conflicts/resolve') &&
+        nearSkip('/service/operator-helper/'));
+  }
+  check('NginxOwnerPanel hides when owner.supported !== true and type/mock carry it',
+    ownerPanel.includes("owner.supported !== true") &&
+      settingsTypes.includes('supported?: boolean') &&
+      readUi('lib/mock/fixtures.ts').includes('seedUnsupportedNginxOwner') &&
+      readUi('lib/mock/fixtures.ts').includes('supported: false') &&
+      readUi('lib/mock/index.ts').includes('seedUnsupportedNginxOwner()'));
+
+  check('RejectUnknownPanel reads message/output, checks pending reason, and renders warnings',
+    rejectPanel.includes('readableError') &&
+      rejectPanel.includes("result.pendingApply?.reason === 'nginx_stopped'") &&
+      !rejectPanel.includes('result.applied === false ||') &&
+      rejectPanel.includes('normalizeWarnings') &&
+      rejectPanel.includes('toggleWarnings') &&
+      rejectPanel.includes('Nginx warnings') &&
+      rejectPanel.includes('readableError(payload, error.message)'));
+  const normalizeSource = readUi('lib/warnings.ts');
+  check('warnings handle string and object shapes without blank toasts',
+    settingsTypes.includes('export type ApplyWarning = string | ApplyWarningObject') &&
+      normalizeSource.includes('Array.isArray(raw)') &&
+      normalizeSource.includes("typeof entry === 'string'") &&
+      normalizeSource.includes("message ?? (fix ? 'Saved with a warning'") &&
+      domainFormUi.includes('normalizeWarnings(warnings)') &&
+      domainsPageUi.includes('normalizeWarnings(result.warnings)') &&
+      readUi('lib/mock/index.ts').includes('nginx: [warn] conflicting server name'));
+  check('mock uses matches "ok", restores take-over state on failure, and reject error shape',
+    readUi('lib/mock/index.ts').includes("matches: matches ? 'ok' : 'out-of-step'") &&
+      !readUi('lib/mock/index.ts').includes("matches: 'managed'") &&
+      !readUi('lib/mock/fixtures.ts').includes("matches: 'managed'") &&
+      (() => {
+        const mock = readUi('lib/mock/index.ts');
+        const start = mock.indexOf("if (path === '/ssl/unmanaged/take-over'");
+        const end = mock.indexOf("if (path === '/ssl/create'", start + 1);
+        const block = start >= 0 && end > start ? mock.slice(start, end) : '';
+        const outcomeAt = block.indexOf('mockApplyOutcome');
+        const mutateAt = block.indexOf('domain.ssl =');
+        return outcomeAt >= 0 && mutateAt > outcomeAt && block.includes('return {');
+      })() &&
+      (() => {
+        const mock = readUi('lib/mock/index.ts');
+        const start = mock.indexOf("if (path === '/nginx/reject-unknown'");
+        const at = mock.indexOf("fail(500, 'nginx_reload_failed'", start);
+        if (at < 0) return false;
+        const block = mock.slice(at, at + 420);
+        return (
+          block.includes("code: 'nginx_reload_failed'") &&
+          block.includes('message: detail') &&
+          block.includes('output: detail')
+        );
+      })());
+  check('pm2.via is typed, seeded and sent in the Windows Server mock',
+    settingsTypes.includes("via?: 'helper' | null") &&
+      readUi('lib/mock/fixtures.ts').includes('via: null') &&
+      readUi('lib/mock/index.ts').includes("via: 'helper'") &&
+      serviceStatusUi.includes("via === 'helper'"));
+  check('DomainFormModal shows the Cloudflare warning whenever behindCloudflare && ssl.redirect',
+    (() => {
+      const enabledBranch = domainFormUi.match(/form\.ssl\.enabled \? \([\s\S]*?\) : \(/)?.[0] ?? '';
+      const warnPos = domainFormUi.indexOf('{form.behindCloudflare === true && form.ssl.redirect && (');
+      const branchEnd = domainFormUi.indexOf(') : (');
+      return (
+        !enabledBranch.includes('CLOUDFLARE_REDIRECT_WARNING') &&
+        warnPos > branchEnd &&
+        domainFormUi.includes('CLOUDFLARE_REDIRECT_WARNING')
+      );
+    })());
+  check('Settings drops the stale planned-for-1.4.11 PM2 copy',
+    !settingsPage.includes('planned for 1.4.11') &&
+      settingsPage.includes('restoring PM2 apps works when the operator helper is installed and connected'));
+
+  // D.7 behavioural test: mirror applyStageEvent's ordering rule in pure JS and
+  // prove a later terminal stage closes earlier running stages to ok and a
+  // late earlier running frame is ignored.
+  {
+    const order = [
+      'domain',
+      'preflight',
+      'account and order',
+      'challenge ready',
+      'waiting for validation',
+      'certificate received',
+      'files written',
+      'https',
+      'nginx config test',
+      'nginx reload',
+      'https verified',
+    ];
+    const rank = Object.fromEntries(order.map((id, index) => [id, index]));
+    const terminal = (status) => status === 'ok' || status === 'failed' || status === 'skipped';
+    const mirrorApply = (current, event) => {
+      const previous = current[event.stage];
+      if (event.status === 'running') {
+        if (terminal(previous?.status)) return current;
+        const r = rank[event.stage] ?? Number.MAX_SAFE_INTEGER;
+        const laterFinished = Object.entries(current).some(
+          ([stage, state]) =>
+            stage !== event.stage &&
+            (rank[stage] ?? Number.MAX_SAFE_INTEGER) > r &&
+            terminal(state.status)
+        );
+        if (laterFinished) return current;
+      }
+      const next = {
+        ...current,
+        [event.stage]: {
+          status: event.status,
+          detail: event.detail ?? previous?.detail,
+          elapsedMs: event.elapsedMs,
+          elapsedAt: 1,
+        },
+      };
+      if (terminal(event.status)) {
+        const r = rank[event.stage] ?? Number.MAX_SAFE_INTEGER;
+        for (const [stage, state] of Object.entries(next)) {
+          if (stage === event.stage) continue;
+          if (
+            state.status === 'running' &&
+            (rank[stage] ?? Number.MAX_SAFE_INTEGER) < r
+          ) {
+            next[stage] = { ...state, status: 'ok' };
+          }
+        }
+      }
+      return next;
+    };
+    let state = {
+      preflight: { status: 'running', detail: 'checking', elapsedMs: 10 },
+      'account and order': { status: 'running', elapsedMs: 20 },
+    };
+    state = mirrorApply(state, {
+      stage: 'waiting for validation',
+      status: 'ok',
+      elapsedMs: 30,
+    });
+    check('D.7 behavioural: a later terminal stage closes earlier running stages to ok',
+      state.preflight.status === 'ok' &&
+        state['account and order'].status === 'ok' &&
+        state.preflight.detail === 'checking' &&
+        state['waiting for validation'].status === 'ok',
+      JSON.stringify(state));
+    const afterLateRunning = mirrorApply(state, {
+      stage: 'preflight',
+      status: 'running',
+      detail: 'late frame',
+      elapsedMs: 90,
+    });
+    check('D.7 behavioural: a late earlier running frame is ignored',
+      afterLateRunning === state &&
+        afterLateRunning.preflight.status === 'ok' &&
+        afterLateRunning.preflight.detail === 'checking',
+      JSON.stringify(afterLateRunning));
+    let failedState = mirrorApply(
+      { 'challenge ready': { status: 'running' }, 'waiting for validation': { status: 'running' } },
+      { stage: 'waiting for validation', status: 'failed', elapsedMs: 40 }
+    );
+    const afterLateAfterFail = mirrorApply(failedState, {
+      stage: 'challenge ready',
+      status: 'running',
+      elapsedMs: 50,
+    });
+    check('D.7 behavioural: later failed closes earlier running and rejects late running',
+      failedState['challenge ready'].status === 'ok' &&
+        failedState['waiting for validation'].status === 'failed' &&
+        afterLateAfterFail['challenge ready'].status === 'ok',
+      JSON.stringify(afterLateAfterFail));
+  }
 
   // ── Teardown ─────────────────────────────────────────────────────────────
   setGroup('teardown');

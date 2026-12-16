@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Ban, RefreshCw } from 'lucide-react';
 import { api, ApiError } from '../../lib/api';
-import type { RejectUnknownStatus } from '../../lib/types';
+import type { ApiErrorPayload, RejectUnknownResult, RejectUnknownStatus } from '../../lib/types';
+import { normalizeWarnings, type NormalizedWarning } from '../../lib/warnings';
 import { formatDateTime, pluralize } from '../../lib/format';
 import { useConfirm, useResource } from '../../hooks/useResource';
 import { useToast } from '../ui/Toast';
@@ -13,17 +14,43 @@ import { Switch } from '../ui/Field';
 import { ElevationCallout, elevationFrom, type ElevationInfo } from '../ui/ElevationCallout';
 import { ErrorState, InlineAlert, PageSkeleton, Skeleton } from '../ui/States';
 
+const FAILURE_CODE_VALUES = new Set([
+  'elevation_required',
+  'nginx_reload_failed',
+  'reload_failed',
+  'needs_root',
+  'needs_permission',
+  'config_incomplete',
+  'default_server_conflict',
+  'needs_confirmation',
+  'reject_unknown_failed',
+]);
+
+function readableError(
+  payload: ApiErrorPayload | RejectUnknownResult,
+  fallback: string
+): string {
+  const record = payload as Record<string, unknown>;
+  for (const key of ['message', 'output', 'detail', 'details']) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  if (
+    typeof record.error === 'string' &&
+    record.error.trim() &&
+    !FAILURE_CODE_VALUES.has(record.error.trim())
+  ) {
+    return record.error.trim();
+  }
+  return fallback;
+}
+
 function actionMessage(error: unknown): { code: string | null; message: string; fix: string | null } {
   if (error instanceof ApiError) {
     const payload = error.payload;
     return {
       code: error.code ?? (typeof payload.code === 'string' ? payload.code : null),
-      message:
-        typeof payload.message === 'string' && payload.message
-          ? payload.message
-          : typeof payload.error === 'string' && payload.error
-            ? payload.error
-            : error.message,
+      message: readableError(payload, error.message),
       fix: typeof payload.fix === 'string' && payload.fix ? payload.fix : null,
     };
   }
@@ -56,21 +83,95 @@ export function RejectUnknownPanel({ refreshToken = 0 }: { refreshToken?: number
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<unknown>(null);
   const [elevation, setElevation] = useState<ElevationInfo | null>(null);
+  const [toggleResult, setToggleResult] = useState<{
+    tone: 'success' | 'warning' | 'danger' | 'info';
+    title: string;
+    message?: string;
+    fix?: string | null;
+    pending?: boolean;
+  } | null>(null);
+  const [toggleWarnings, setToggleWarnings] = useState<NormalizedWarning[]>([]);
 
   const data = resource.data;
+
+  const applyToggleSuccess = (result: RejectUnknownResult, enabled: boolean) => {
+    setToggleWarnings(normalizeWarnings(result.warnings));
+    const reloadFailed =
+      result.ok === false ||
+      result.code === 'reload_failed' ||
+      result.code === 'nginx_reload_failed' ||
+      (result.saved === true &&
+        result.applied === false &&
+        result.pendingApply?.reason === 'reload_failed');
+    if (reloadFailed) {
+      const message = readableError(
+        result,
+        'nginx reload failed after the catch-all was saved.'
+      );
+      setToggleResult({
+        tone: 'danger',
+        title: 'Saved but not applied — nginx did not reload',
+        message,
+        fix: typeof result.fix === 'string' ? result.fix : null,
+        pending: true,
+      });
+      toast.error('Saved but not applied', message);
+      resource.reload();
+      return;
+    }
+    const stopped = result.pendingApply?.reason === 'nginx_stopped';
+    if (stopped) {
+      setToggleResult({
+        tone: 'info',
+        title: 'Saved; nginx is not running, it will use this when it starts',
+        message:
+          typeof result.message === 'string' && result.message
+            ? result.message
+            : 'The catch-all is saved and nginx will use it when it starts.',
+        pending: true,
+      });
+      toast.info('Saved; nginx is not running, it will use this when it starts');
+      resource.reload();
+      return;
+    }
+    if (result.applied === true || result.reloaded === true) {
+      setToggleResult({
+        tone: 'success',
+        title: 'Applied — nginx reloaded',
+        message: enabled
+          ? 'Unknown domains will be rejected by the catch-all default server.'
+          : 'Reject unknown domains is off and the catch-all was removed.',
+      });
+      toast.success(
+        'Applied — nginx reloaded',
+        enabled
+          ? 'The catch-all default server is written, tested and nginx reloaded.'
+          : 'Reject unknown domains is off.'
+      );
+    } else {
+      const message = enabled
+        ? 'Nothing changed — the catch-all already matches the requested state.'
+        : 'There was nothing to remove; the catch-all was already off. Nothing changed.';
+      setToggleResult({
+        tone: 'info',
+        title: 'Nothing changed',
+        message,
+      });
+      toast.info('Nothing changed', message);
+    }
+    resource.reload();
+  };
 
   const toggle = async (enabled: boolean) => {
     if (!data || busy) return;
     setBusy(true);
     setActionError(null);
     setElevation(null);
+    setToggleResult(null);
+    setToggleWarnings([]);
     try {
-      await api.nginx.setRejectUnknown({ enabled });
-      toast.success(
-        enabled ? 'Unknown domains will be rejected' : 'Reject unknown domains is off',
-        enabled ? 'The catch-all default server is written, tested and nginx reloaded.' : undefined
-      );
-      resource.reload();
+      const result = await api.nginx.setRejectUnknown({ enabled });
+      applyToggleSuccess(result, enabled);
     } catch (error) {
       const refused = elevationFrom(error);
       if (refused) {
@@ -105,21 +206,53 @@ export function RejectUnknownPanel({ refreshToken = 0 }: { refreshToken?: number
         });
         if (ok) {
           try {
-            await api.nginx.setRejectUnknown({
+            const result = await api.nginx.setRejectUnknown({
               enabled,
               confirmDisableDistroDefault: true,
             });
-            toast.success(
-              'Unknown domains will be rejected',
-              'The distribution default site was backed up and disabled.'
-            );
-            resource.reload();
+            applyToggleSuccess(result, enabled);
           } catch (retryError) {
             const retryElevation = elevationFrom(retryError);
             if (retryElevation) setElevation(retryElevation);
-            else setActionError(retryError);
+            else if (
+              retryError instanceof ApiError &&
+              (retryError.code === 'nginx_reload_failed' ||
+                retryError.code === 'reload_failed' ||
+                retryError.payload.pendingApply)
+            ) {
+              const payload = retryError.payload;
+              const message = readableError(payload, retryError.message);
+              setToggleWarnings(normalizeWarnings(payload.warnings));
+              setToggleResult({
+                tone: 'danger',
+                title: 'Saved but not applied — nginx did not reload',
+                message,
+                fix: typeof payload.fix === 'string' ? payload.fix : null,
+                pending: true,
+              });
+              resource.reload();
+            } else {
+              setActionError(retryError);
+            }
           }
         }
+      } else if (
+        error instanceof ApiError &&
+        (error.code === 'nginx_reload_failed' ||
+          error.code === 'reload_failed' ||
+          error.payload.pendingApply)
+      ) {
+        const payload = error.payload;
+        const message = readableError(payload, error.message);
+        setToggleWarnings(normalizeWarnings(payload.warnings));
+        setToggleResult({
+          tone: 'danger',
+          title: 'Saved but not applied — nginx did not reload',
+          message,
+          fix: typeof payload.fix === 'string' ? payload.fix : null,
+          pending: true,
+        });
+        resource.reload();
       } else {
         setActionError(error);
       }
@@ -240,8 +373,46 @@ export function RejectUnknownPanel({ refreshToken = 0 }: { refreshToken?: number
                 )}
               </div>
 
+              {data.challengePath === false && (
+                <InlineAlert tone="warning" title="Catch-all challenge path">
+                  this catch-all closes the ACME challenge path; save/toggle it again or upgrade
+                </InlineAlert>
+              )}
+
               {elevation && (
                 <ElevationCallout info={elevation} onDismiss={() => setElevation(null)} />
+              )}
+
+              {toggleResult && (
+                <InlineAlert tone={toggleResult.tone} title={toggleResult.title}>
+                  {toggleResult.message && (
+                    <p className="whitespace-pre-wrap break-words">{toggleResult.message}</p>
+                  )}
+                  {toggleResult.fix && (
+                    <p className="mt-1 break-words rounded border border-warn/25 bg-warn-soft px-2 py-1 text-2xs text-warn">
+                      <span className="font-medium">Fix:</span> {toggleResult.fix}
+                    </p>
+                  )}
+                  {toggleResult.pending && (
+                    <p className="mt-1.5 text-2xs text-faint">
+                      Saved changes are not applied yet; use Reload nginx once the problem is
+                      fixed.
+                    </p>
+                  )}
+                </InlineAlert>
+              )}
+
+              {toggleWarnings.length > 0 && (
+                <InlineAlert tone="warning" title="Nginx warnings">
+                  <ul className="mt-1 space-y-0.5">
+                    {toggleWarnings.map((warning, index) => (
+                      <li key={`${index}:${warning.message}`} className="break-words">
+                        {warning.message}
+                        {warning.fix ? ` — ${warning.fix}` : ''}
+                      </li>
+                    ))}
+                  </ul>
+                </InlineAlert>
               )}
 
               {failure && (

@@ -228,7 +228,9 @@ export function buildCatchAllConf({
   keyPath,
   logPath,
   ipv6 = true,
+  challengePort = DEFAULT_ACME_CHALLENGE_PORT,
 } = {}) {
+  const challengeLocation = buildChallengeLocation(challengePort);
   const lines = [
     '# Easy DevOps — reject requests for domains that are not configured.',
     '# Generated file: change it through Easy DevOps instead of editing by hand.',
@@ -243,13 +245,17 @@ export function buildCatchAllConf({
     logPathLiteral = literalPath(toNginxPath(String(logPath)));
     lines.push(` access_log ${logPathLiteral} ${CATCHALL_LOG_FORMAT_NAME};`);
   }
+  lines.push(challengeLocation);
+  lines.push(' location / {');
   lines.push(' return 444;');
+  lines.push(' }');
   lines.push('}');
   lines.push('');
   lines.push('server {');
   lines.push(' listen 443 ssl default_server;');
   if (ipv6) lines.push(' listen [::]:443 ssl default_server;');
   lines.push(' server_name _;');
+  lines.push(challengeLocation);
   if (rejectHandshake) {
     lines.push(' ssl_reject_handshake on;');
   } else {
@@ -261,8 +267,10 @@ export function buildCatchAllConf({
     }
     lines.push(` ssl_certificate ${literalPath(toNginxPath(String(certPath)))};`);
     lines.push(` ssl_certificate_key ${literalPath(toNginxPath(String(keyPath)))};`);
-    lines.push(' return 444;');
   }
+  lines.push(' location / {');
+  lines.push(' return 444;');
+  lines.push(' }');
   if (logPathLiteral) lines.push(` access_log ${logPathLiteral} ${CATCHALL_LOG_FORMAT_NAME};`);
   lines.push('}');
   lines.push('');

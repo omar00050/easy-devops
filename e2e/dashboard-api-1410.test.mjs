@@ -380,6 +380,17 @@ async function main() {
       name: 'used.example.com', port: 3001, enabled: true,
       ssl: { enabled: true, certPath: certPath('used.example.com'), keyPath: keyPath('used.example.com') },
     }),
+    // 1.4.11 (D.8): renewal now treats a certificate with no enabled SSL
+    // domain as unused and skips it, so the needs_stop_confirmation tests
+    // below need these certificates to be in use.
+    domainsDb.createDomain({
+      name: 'renew.example.com', port: 3005, enabled: true,
+      ssl: { enabled: true, certPath: certPath('renew.example.com'), keyPath: keyPath('renew.example.com') },
+    }),
+    domainsDb.createDomain({
+      name: 'old.example.com', port: 3006, enabled: true,
+      ssl: { enabled: true, certPath: certPath('old.example.com'), keyPath: keyPath('old.example.com') },
+    }),
     domainsDb.createDomain({ name: 'demo.example.com', port: 3002, enabled: true }),
     domainsDb.createDomain({
       name: 'hand.example.com', port: 3003, enabled: true,
@@ -397,6 +408,14 @@ async function main() {
       lastResult: 'failed',
       lastError: 'ACME validation failed',
       failures: 2,
+    },
+    // Keep the background auto-renewal job from attempting old.example.com
+    // (now in use since 1.4.11 D.8) while this suite runs.
+    'old.example.com': {
+      lastAttemptAt: Date.now(),
+      lastResult: 'renewed',
+      lastError: null,
+      failures: 0,
     },
   });
   db.dbSet('service-state', {

@@ -101,6 +101,13 @@ const DEFAULTS = {
     // Linux and Windows Personal: run `pm2 resurrect` on the first daemon
     // start after a server reboot (never on a later restart). Default on.
     pm2RestoreAfterReboot: true,
+    // Part B (1.4.11, Windows Server only): nginx started, stopped, tested and
+    // reloaded by the service, so a renewal can always reload it. Off by
+    // default: when off, start/stop/reload keep the 1.4.10 path exactly.
+    // `nginxStartWithService` starts nginx at service start (boot) when it is
+    // not running; it only applies while `nginxManagedByService` is on.
+    nginxManagedByService: false,
+    nginxStartWithService: false,
     os: 'linux',
   },
   win32: {
@@ -133,6 +140,13 @@ const DEFAULTS = {
     // Linux and Windows Personal: run `pm2 resurrect` on the first daemon
     // start after a server reboot (never on a later restart). Default on.
     pm2RestoreAfterReboot: true,
+    // Part B (1.4.11, Windows Server only): nginx started, stopped, tested and
+    // reloaded by the service, so a renewal can always reload it. Off by
+    // default: when off, start/stop/reload keep the 1.4.10 path exactly.
+    // `nginxStartWithService` starts nginx at service start (boot) when it is
+    // not running; it only applies while `nginxManagedByService` is on.
+    nginxManagedByService: false,
+    nginxStartWithService: false,
     os: 'win32',
   },
 };

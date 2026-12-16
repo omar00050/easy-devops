@@ -1,10 +1,18 @@
-import fs from 'fs/promises';
 import { dbGet, dbSet } from './db.js';
 import { DOMAIN_DEFAULTS, migrateDomain } from './nginx-conf-generator.js';
-import { writeConfWithTest } from './nginx-apply.js';
+import {
+  writeConfWithTest,
+  removeConfWithApply,
+  nginxRunningNow,
+  describeReloadFailure,
+  markNginxStopped,
+  markReloadFailed,
+  markReloadOk,
+} from './nginx-apply.js';
+import { normalizeDomainCertPaths } from './cert-paths.js';
 import { run } from './shell.js';
 import { loadConfig } from './config.js';
-import { isWindows, nginxTestCmd, nginxReloadCmd, isNginxTestOk } from './platform.js';
+import { runNginxTest, runNginxReload } from './nginx-service.js';
 import { saveDomainNotifConfig } from './domainNotifier.js';
 import { bumpHubRevision, getHubPermissions } from './hubLink.js';
 import { nginxDomainError } from './nginx-fields.js';
@@ -155,9 +163,61 @@ function certificateRetention(result) {
   };
 }
 
-export async function handleHubDomainCommand(payload, { runFn = run, recheck = null } = {}) {
+function writeFailureResult(applyResult, fallbackError) {
+  if (applyResult?.code === 'reload_failed') {
+    return {
+      ok: false,
+      code: 'reload_failed',
+      error: applyResult.error ?? 'Saved, but nginx did not take the change — reload failed.',
+      fix: 'The nginx config was saved but nginx did not reload. Fix the cause shown in the error, reload nginx, then save the domain again.',
+      saved: true,
+      applied: false,
+      reloaded: false,
+      pendingApply: applyResult.pendingApply ?? { reason: 'reload_failed' },
+      warnings: applyResult.warnings ?? [],
+    };
+  }
+  return {
+    ok: false,
+    error: applyResult?.error ?? fallbackError,
+    ...(applyResult?.code ? { code: applyResult.code } : {}),
+    saved: Boolean(applyResult?.saved),
+    applied: false,
+    reloaded: false,
+    warnings: applyResult?.warnings ?? [],
+    ...(applyResult?.restored !== undefined ? { restored: applyResult.restored } : {}),
+  };
+}
+
+function appliedFields(applyResult) {
+  return {
+    applied: applyResult?.applied === true,
+    saved: applyResult?.saved === true,
+    reloaded: applyResult?.reloaded === true,
+    pendingApply: applyResult?.pendingApply ?? null,
+    warnings: applyResult?.warnings ?? [],
+    ...(applyResult?.nginxRunning !== undefined ? { nginxRunning: applyResult.nginxRunning } : {}),
+    ...(applyResult?.message ? { message: applyResult.message } : {}),
+  };
+}
+
+export async function handleHubDomainCommand(payload, options = {}) {
+  const {
+    runFn = run,
+    recheck = null,
+    deps = {},
+    test,
+    reload,
+    nginxRunning,
+    dataDir,
+  } = options ?? {};
   const { action, name, domain, deleteCert } = payload ?? {};
   const { nginxDir } = loadConfig();
+  const applyDeps = { run: runFn, ...deps };
+  if (test !== undefined) applyDeps.test = test;
+  if (reload !== undefined) applyDeps.reload = reload;
+  if (nginxRunning !== undefined) applyDeps.nginxRunning = nginxRunning;
+  if (dataDir !== undefined) applyDeps.dataDir = dataDir;
   const authorize = () => {
     if (typeof recheck === 'function') recheck();
   };
@@ -166,27 +226,28 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
 
     case 'create': {
       if (!domain?.name) return { ok: false, error: 'domain.name is required' };
+      const normalized = normalizeDomainCertPaths(domain);
       // The same checks the dashboard runs. The name becomes a config file
       // name, so it must be a plain hostname before anything is written.
-      const invalid = hubDomainInputError(domain, { creating: true });
+      const invalid = hubDomainInputError(normalized, { creating: true });
       if (invalid) return { ok: false, error: invalid };
       return withCertificateLifecycleLock(async () => {
-        if (findDomain(domain.name)) return { ok: false, error: `Domain ${domain.name} already exists` };
+        if (findDomain(normalized.name)) return { ok: false, error: `Domain ${normalized.name} already exists` };
 
-        const newDomain = createDomain({
-          name: domain.name,
-          port: Number(domain.port) || 3000,
-          backendHost: domain.backendHost ?? DOMAIN_DEFAULTS.backendHost,
-          upstreamType: domain.upstreamType ?? DOMAIN_DEFAULTS.upstreamType,
-          www: domain.www ?? false,
-          wildcard: domain.wildcard ?? false,
-          behindCloudflare: domain.behindCloudflare ?? false,
+        const newDomain = normalizeDomainCertPaths(createDomain({
+          name: normalized.name,
+          port: Number(normalized.port) || 3000,
+          backendHost: normalized.backendHost ?? DOMAIN_DEFAULTS.backendHost,
+          upstreamType: normalized.upstreamType ?? DOMAIN_DEFAULTS.upstreamType,
+          www: normalized.www ?? false,
+          wildcard: normalized.wildcard ?? false,
+          behindCloudflare: normalized.behindCloudflare ?? false,
           enabled: true,
-          ssl: { ...DOMAIN_DEFAULTS.ssl, ...domain.ssl },
-          performance: { ...DOMAIN_DEFAULTS.performance, ...domain.performance },
-          security: { ...DOMAIN_DEFAULTS.security, ...domain.security },
-          advanced: { ...DOMAIN_DEFAULTS.advanced, ...domain.advanced },
-        });
+          ssl: { ...DOMAIN_DEFAULTS.ssl, ...normalized.ssl },
+          performance: { ...DOMAIN_DEFAULTS.performance, ...normalized.performance },
+          security: { ...DOMAIN_DEFAULTS.security, ...normalized.security },
+          advanced: { ...DOMAIN_DEFAULTS.advanced, ...normalized.advanced },
+        }));
 
         // Same refusal as the dashboard: never point nginx at certificate files
         // that are not on disk. The Hub offers Create certificate on this code.
@@ -195,10 +256,8 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
 
         // Shared core apply (same path as the CLI and the dashboard API).
         authorize();
-        const created = await writeConfWithTest(newDomain);
-        if (!created.ok) {
-          return { ok: false, error: created.error ?? 'nginx rejected the new config' };
-        }
+        const created = await writeConfWithTest(newDomain, { deps: applyDeps });
+        if (!created.ok) return writeFailureResult(created, 'nginx rejected the new config');
 
         const domains = getDomains();
         authorize();
@@ -208,15 +267,15 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
         if (domain.notifications && typeof domain.notifications === 'object') {
           try {
             authorize();
-            saveDomainNotifConfig(domain.name, domain.notifications);
+            saveDomainNotifConfig(normalized.name, domain.notifications);
           } catch (error) {
             if (error?.code === 'HUB_PERMISSION_REVOKED') throw error;
           }
         }
 
         bumpHubRevision();
-        console.log('[hubAgent] domain created:', domain.name);
-        return { ok: true, action: 'create', domain: domain.name };
+        console.log('[hubAgent] domain created:', normalized.name);
+        return { ok: true, action: 'create', domain: normalized.name, ...appliedFields(created) };
       });
     }
 
@@ -226,13 +285,14 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
         const existing = targetName ? findDomain(targetName) : null;
         if (!existing) return { ok: false, error: `Domain ${targetName} not found` };
 
+        const normalized = normalizeDomainCertPaths(domain ?? {});
         // Fields the agent owns are never taken from the Hub: the config path is
         // derived from the name, and enabling is hub:manageDomain toggle, which
         // has its own permission.
-        const { configFile: _cf, enabled: _en, createdAt: _ca, ...updates } = domain ?? {};
+        const { configFile: _cf, enabled: _en, createdAt: _ca, ...updates } = normalized;
         const invalid = hubDomainInputError(updates, { creating: false, existing });
         if (invalid) return { ok: false, error: invalid };
-        const updatedDomain = {
+        const updatedDomain = normalizeDomainCertPaths({
           ...existing,
           ...updates,
           name: existing.name, // name is immutable
@@ -241,19 +301,19 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
           security: { ...existing.security, ...updates.security },
           advanced: { ...existing.advanced, ...updates.advanced },
           updatedAt: new Date().toISOString(),
-        };
+        });
 
         // Same refusal as the dashboard: never point nginx at certificate files
         // that are not on disk. The Hub offers Create certificate on this code.
         const missingUpdated = await missingCertFiles(updatedDomain);
         if (missingUpdated) return certMissingResult(missingUpdated);
 
-        // Shared core apply — restores the previous config exactly if it fails,
-        // so the .bak dance is no longer needed here.
+        // Shared core apply — restores the previous config exactly if the test
+        // fails; a failed reload keeps the tested file and is tracked pending.
         authorize();
-        const updatedResult = await writeConfWithTest(updatedDomain);
+        const updatedResult = await writeConfWithTest(updatedDomain, { deps: applyDeps });
         if (!updatedResult.ok) {
-          return { ok: false, error: updatedResult.error ?? 'nginx rejected the updated config' };
+          return writeFailureResult(updatedResult, 'nginx rejected the updated config');
         }
 
         const domains = getDomains();
@@ -273,7 +333,7 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
 
         bumpHubRevision();
         console.log('[hubAgent] domain updated:', existing.name);
-        return { ok: true, action: 'update', domain: existing.name };
+        return { ok: true, action: 'update', domain: existing.name, ...appliedFields(updatedResult) };
       });
     }
 
@@ -282,10 +342,21 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
         const domain = findDomain(name);
         if (!domain) return { ok: false, error: `Domain ${name} not found` };
 
+        let applyResult = null;
         if (domain.configFile) {
           authorize();
-          try { await fs.unlink(domain.configFile); } catch (err) {
-            if (err.code !== 'ENOENT') return { ok: false, error: `Could not remove config: ${err.message}` };
+          applyResult = await removeConfWithApply(domain.configFile, { deps: applyDeps });
+          if (!applyResult.ok && applyResult.code !== 'reload_failed') {
+            return {
+              ok: false,
+              error: applyResult.error ?? `Could not remove config: ${domain.configFile}`,
+              restored: applyResult.restored === true,
+              saved: false,
+              applied: false,
+              reloaded: false,
+              pendingApply: applyResult.pendingApply ?? null,
+              warnings: applyResult.warnings ?? [],
+            };
           }
         }
 
@@ -301,21 +372,24 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
             await deleteCertificateUnderLock(name, lifecycle),
           );
         }
+        const applyFields = applyResult
+          ? appliedFields(applyResult)
+          : { applied: false, saved: true, reloaded: false, pendingApply: null, warnings: [] };
         return {
           ok: true,
           action: 'delete',
           domain: name,
           certDeleted: certificate?.certDeleted ?? false,
           ...(certificate?.certRetained ? certificate : {}),
+          ...applyFields,
+          ...(applyResult?.code === 'reload_failed'
+            ? { code: 'reload_failed', error: applyResult.error, fix: 'The domain was removed but nginx did not reload. Fix the cause shown in the error, then reload nginx.' }
+            : {}),
         };
       });
       if (!result.ok) return result;
 
       console.log('[hubAgent] domain deleted:', name);
-
-      // Reload nginx so the deleted domain stops being served
-      authorize();
-      await runFn(isWindows ? nginxReloadCmd(nginxDir) : 'sudo -n /usr/bin/systemctl reload nginx', { cwd: nginxDir });
       bumpHubRevision();
       return result;
     }
@@ -331,6 +405,7 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
       const basePath = confPath.replace(/\.disabled$/, '');
       const enabledPath = basePath;
       const disabledPath = `${basePath}.disabled`;
+      let tested = null;
 
       if (isEnabled) {
         authorize();
@@ -347,10 +422,18 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
         try { await renameWithRetryAsync(disabledPath, enabledPath); } catch (err) {
           return { ok: false, error: `Could not enable: ${err.message}` };
         }
-        const testResult = await runFn(isWindows ? nginxTestCmd(nginxDir) : 'nginx -t', { cwd: nginxDir });
-        if (!isNginxTestOk(testResult)) {
+        tested = await runNginxTest(nginxDir, applyDeps);
+        if (!tested.ok) {
           await renameWithRetryAsync(enabledPath, disabledPath).catch(() => {});
-          return { ok: false, error: 'nginx rejected the config after enabling' };
+          return {
+            ok: false,
+            error: `nginx -t failed: ${tested.output || `nginx rejected the config after enabling ${name}`}`,
+            saved: false,
+            applied: false,
+            reloaded: false,
+            warnings: tested?.warnings ?? [],
+            testFailed: true,
+          };
         }
         const domains = getDomains();
         const idx = domains.findIndex((d) => d.name === name);
@@ -360,19 +443,97 @@ export async function handleHubDomainCommand(payload, { runFn = run, recheck = n
       }
 
       authorize();
-      await runFn(isWindows ? nginxReloadCmd(nginxDir) : 'sudo -n /usr/bin/systemctl reload nginx', { cwd: nginxDir });
+      const warnings = tested?.warnings ?? [];
+      const running = await nginxRunningNow(applyDeps);
+      let outcome;
+      if (!running) {
+        markNginxStopped({ files: [enabledPath], dataDir: applyDeps?.dataDir });
+        outcome = {
+          applied: false,
+          saved: true,
+          reloaded: false,
+          nginxRunning: false,
+          pendingApply: { reason: 'nginx_stopped' },
+          warnings,
+          message: 'Saved; nginx is not running, it will use this when it starts',
+        };
+      } else {
+        const reloaded = await runNginxReload(nginxDir, applyDeps);
+        if (!reloaded.ok) {
+          const reloadOutput = String(reloaded.output ?? '');
+          const reloadError = describeReloadFailure(reloadOutput);
+          markReloadFailed({ detail: reloadOutput, files: [enabledPath], dataDir: applyDeps?.dataDir });
+          outcome = {
+            applied: false,
+            saved: true,
+            reloaded: false,
+            nginxRunning: true,
+            code: 'reload_failed',
+            error: reloadError,
+            applyError: reloadError,
+            output: reloadOutput,
+            pendingApply: { reason: 'reload_failed' },
+            warnings,
+          };
+        } else {
+          markReloadOk({ dataDir: applyDeps?.dataDir });
+          outcome = {
+            applied: true,
+            saved: true,
+            reloaded: true,
+            nginxRunning: true,
+            pendingApply: null,
+            warnings,
+          };
+        }
+      }
+
       bumpHubRevision();
       console.log('[hubAgent] domain toggled:', name, '→', !isEnabled);
-      return { ok: true, action: 'toggle', domain: name, enabled: !isEnabled };
+      return { ok: true, action: 'toggle', domain: name, enabled: !isEnabled, ...outcome };
     }
 
     case 'reload': {
-      const testResult = await runFn(isWindows ? nginxTestCmd(nginxDir) : 'nginx -t', { cwd: nginxDir });
-      if (!isNginxTestOk(testResult)) return { ok: false, error: 'nginx config test failed' };
+      const tested = await runNginxTest(nginxDir, applyDeps);
+      if (!tested.ok) {
+        return {
+          ok: false,
+          error: `nginx -t failed: ${tested.output || 'nginx config test failed'}`,
+          warnings: tested?.warnings ?? [],
+        };
+      }
       authorize();
-      await runFn(isWindows ? nginxReloadCmd(nginxDir) : 'sudo -n /usr/bin/systemctl reload nginx', { cwd: nginxDir });
+      if (!(await nginxRunningNow(applyDeps))) {
+        return {
+          ok: false,
+          code: 'nginx_stopped',
+          error: 'nginx is not running; start nginx to apply the configuration.',
+          warnings: tested?.warnings ?? [],
+        };
+      }
+      const reloaded = await runNginxReload(nginxDir, applyDeps);
+      if (!reloaded.ok) {
+        const reloadOutput = String(reloaded.output ?? '');
+        return {
+          ok: false,
+          code: 'reload_failed',
+          error: describeReloadFailure(reloadOutput),
+          output: reloadOutput,
+          warnings: tested?.warnings ?? [],
+        };
+      }
+      markReloadOk({ dataDir: applyDeps?.dataDir });
       console.log('[hubAgent] nginx reloaded for domain:', name);
-      return { ok: true, action: 'reload', domain: name };
+      return {
+        ok: true,
+        action: 'reload',
+        domain: name,
+        applied: true,
+        saved: true,
+        reloaded: true,
+        pendingApply: null,
+        warnings: tested?.warnings ?? [],
+      };
     }
 
     default:

@@ -19,6 +19,27 @@ import { run as runShell } from './shell.js';
 
 export const isWindows = process.platform === 'win32';
 
+/**
+ * A neutral working directory for Easy DevOps' own tool invocations.
+ *
+ * Every spawn of pm2, npm and git that Easy DevOps starts itself passes this
+ * as its cwd instead of inheriting process.cwd(): the Windows service runs
+ * from its runtime copy (the package folder) and the PM2 daemon keeps the cwd
+ * of the first command that started it, which is what made `npm install -g`
+ * fail with EBUSY on update (Part C.1, 1.4.11). Home first, the OS temp folder
+ * as the fallback.
+ *
+ * @returns {string}
+ */
+export function neutralCwd() {
+  for (const candidate of [os.homedir(), os.tmpdir()]) {
+    try {
+      if (candidate && fs.statSync(candidate).isDirectory()) return candidate;
+    } catch { /* try the next candidate */ }
+  }
+  return os.tmpdir();
+}
+
 /** Env var that redirects every persistent artifact to a chosen directory. */
 export const DATA_DIR_ENV = 'EASY_DEVOPS_DATA_DIR';
 
@@ -677,10 +698,18 @@ export function getNginxExe(nginxDir) {
  * @param {string} nginxDir
  * @returns {string}
  */
+/**
+ * Appended to Windows nginx commands so PowerShell exits with nginx's own
+ * exit code. When the executable is missing `$LASTEXITCODE` is unset (not 0),
+ * so that case must still exit non-zero — `exit $LASTEXITCODE` alone exited 0
+ * and made a missing nginx look like a passing `nginx -t`.
+ */
+const PS_EXIT_WITH_CODE = '; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }';
+
 export function nginxTestCmd(nginxDir) {
   if (isWindows) {
     const confPath = `${nginxDir}\\conf\\nginx.conf`;
-    return `& ${powerShellLiteral(`${nginxDir}\\nginx.exe`)} -c ${powerShellLiteral(confPath)} -t`;
+    return `& ${powerShellLiteral(`${nginxDir}\\nginx.exe`)} -c ${powerShellLiteral(confPath)} -t${PS_EXIT_WITH_CODE}`;
   }
   return 'nginx -t';
 }
@@ -692,7 +721,7 @@ export function nginxTestCmd(nginxDir) {
  */
 export function nginxReloadCmd(nginxDir) {
   if (isWindows) {
-    return `& ${powerShellLiteral(`${nginxDir}\\nginx.exe`)} -s reload`;
+    return `& ${powerShellLiteral(`${nginxDir}\\nginx.exe`)} -s reload${PS_EXIT_WITH_CODE}`;
   }
   return 'nginx -s reload';
 }
@@ -740,7 +769,7 @@ export function nginxServiceStopCmd(nginxDir) {
  * @returns {string}
  */
 export function nginxServiceReloadCmd(nginxDir) {
-  if (isWindows) return `${getNginxExe(nginxDir)} -s reload`;
+  if (isWindows) return `${getNginxExe(nginxDir)} -s reload${PS_EXIT_WITH_CODE}`;
   return 'sudo -n /usr/bin/systemctl reload nginx';
 }
 
@@ -888,9 +917,10 @@ export function isCertPathErrorFor(output, confPath) {
  * @returns {boolean}
  */
 export function isNginxTestOk(result) {
+  if (!result) return false;
   if (result.success) return true;
   const output = (result.stdout || '') + (result.stderr || '');
-  return output.includes('syntax is ok');
+  return output.includes('syntax is ok') && !output.includes('[emerg]');
 }
 
 // ─── PM2 / BACKGROUND SERVICE ─────────────────────────────────────────────────

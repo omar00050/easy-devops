@@ -39,7 +39,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { run } from './shell.js';
-import { getDataDir, isWindows, programDataDir, quoteExe } from './platform.js';
+import { getDataDir, isWindows, programDataDir, quoteExe, neutralCwd } from './platform.js';
 import { loadConfig } from './config.js';
 import { inspect as inspectLock, lockPath } from './daemon/lock.js';
 import { claimDir, CLAIM_TTL_MS } from './notifications/claim.js';
@@ -753,7 +753,7 @@ export async function apply({
     }
 
     if (item.action === 'pm2-flush') {
-      const flushed = await exec(`${item.pm2Path ?? 'pm2'} flush`, { timeout: 60_000 });
+      const flushed = await exec(`${item.pm2Path ?? 'pm2'} flush`, { timeout: 60_000, cwd: neutralCwd() });
       flushed.success
         ? removed.push(item)
         : failed.push({ ...item, reason: (flushed.stderr || flushed.stdout || 'pm2 flush failed').trim().slice(0, 200) });

@@ -13,25 +13,15 @@
 import chalk from 'chalk';
 import inquirer from 'inquirer';
 import ora from 'ora';
-import { run, runLive, runInteractive, runInteractiveFile } from '../../core/shell.js';
+import { run, runInteractive, runInteractiveFile } from '../../core/shell.js';
 import { loadConfig } from '../../core/config.js';
-import { ensureNginxInclude } from '../../core/nginx-conf-generator.js';
-import { isWindows, isNginxTestOk, powerShellCall, powerShellLiteral } from '../../core/platform.js';
+import * as nginxService from '../../core/nginx-service.js';
+import { isWindows, nginxLogPath, powerShellLiteral } from '../../core/platform.js';
 import { completeLogLines, readBoundedTailSync } from '../../core/service/logTail.js';
 import { page, pause, BACK } from '../ui/page.js';
 import path from 'path';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-import { access } from 'fs/promises';
-
-async function pathExists(p) {
-  try {
-    await access(p);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 function readLogTail(file, lines) {
   try {
@@ -41,150 +31,105 @@ function readLogTail(file, lines) {
   }
 }
 
+function normalizeActionResult(result, fallback) {
+  const success = result?.success === true || result?.ok === true;
+  const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
+  const output = result?.output ?? '';
+  let error = typeof result?.error === 'string' && result.error ? result.error : '';
+  if (!error && !success) error = result?.message ?? output ?? fallback;
+  if (result?.fix && typeof result.fix === 'string' && !String(error).includes(result.fix)) {
+    error = error ? `${error}\n${result.fix}` : result.fix;
+  }
+  return {
+    success,
+    message: result?.message ?? (success ? fallback : (error || fallback)),
+    output,
+    error: error || (success ? '' : fallback),
+    warnings,
+  };
+}
+
+function printWarnings(warnings) {
+  if (!Array.isArray(warnings) || warnings.length === 0) return;
+  console.log(chalk.yellow(`\n nginx accepted the configuration with ${warnings.length} warning${warnings.length === 1 ? '' : 's'}:`));
+  for (const warning of warnings) console.log(chalk.yellow(`   ${warning}`));
+}
+
 // ─── getNginxStatus ───────────────────────────────────────────────────────────
 
 async function getNginxStatus(nginxDir) {
-  const nginxExe = isWindows ? `${nginxDir}\\nginx.exe` : 'nginx';
-  const logPath = isWindows
-    ? `${nginxDir}\\logs\\error.log`
-    : '/var/log/nginx/error.log';
-
-  let running = false;
-  let version = null;
-
-  if (isWindows) {
-    const taskResult = await run('tasklist /FI "IMAGENAME eq nginx.exe" /NH');
-    running = taskResult.success && taskResult.stdout.toLowerCase().includes('nginx.exe');
-
-    const versionResult = await run(powerShellCall(nginxExe, ['-v']));
-    const versionMatch = (versionResult.stderr + versionResult.stdout).match(/nginx\/(\S+)/);
-    if (versionMatch) version = versionMatch[1];
-  } else {
-    const pgrepResult = await run('pgrep -x nginx');
-    running = pgrepResult.exitCode === 0;
-
-    const versionResult = await run('nginx -v');
-    const versionMatch = (versionResult.stderr + versionResult.stdout).match(/nginx\/(\S+)/);
-    if (versionMatch) version = versionMatch[1];
+  const logPath = nginxLogPath(nginxDir, 'error');
+  let status = { running: false, version: null, pid: null };
+  try {
+    status = await nginxService.getStatus();
+  } catch {
+    status = { running: false, version: null, pid: null };
   }
-
-  return { running, version, nginxDir, nginxExe, logPath };
+  let version = status?.version ?? null;
+  if (typeof version === 'string') version = version.replace(/^nginx\//i, '');
+  return { running: Boolean(status?.running), version, pid: status?.pid ?? null, nginxDir, logPath };
 }
 
 // ─── testConfig ───────────────────────────────────────────────────────────────
 
-async function testConfig(nginxExe, nginxDir) {
-  await ensureNginxInclude(nginxDir);
-  const cmd = isWindows ? powerShellCall(nginxExe, ['-t']) : 'nginx -t';
-  const result = await run(cmd, { cwd: nginxDir });
-
-  // On Linux: conf.d is directly under nginxDir (/etc/nginx/conf.d)
-  // On Windows: conf.d is under the conf sub-directory (C:\nginx\conf\conf.d)
-  const confDPath = isWindows
-    ? path.join(nginxDir, 'conf', 'conf.d')
-    : path.join(nginxDir, 'conf.d');
-  const wellKnownPath = path.join(nginxDir, 'html', '.well-known');
-  const acmePath = path.join(wellKnownPath, 'acme-challenge');
-
-  const hasConfD = await pathExists(confDPath);
-  const hasWellKnown = await pathExists(wellKnownPath);
-
-  if (!hasConfD) {
-    console.warn(chalk.yellow(`Warning: conf.d directory not found in ${nginxDir} — creating it now...`));
-    if (isWindows) {
-      await import('fs/promises').then(fs => fs.mkdir(confDPath, { recursive: true }));
-    } else {
-      const mkResult = await runInteractiveFile('sudo', ['mkdir', '-p', '--', confDPath]);
-      if (!mkResult.success) {
-        console.warn(chalk.red(`  Failed to create ${confDPath} — run manually: sudo mkdir -p ${confDPath}`));
-      }
-    }
+async function testConfig() {
+  let result;
+  try {
+    result = await nginxService.test();
+  } catch (error) {
+    result = { ok: false, success: false, error: error?.message ?? String(error) };
   }
-
-  if (!hasWellKnown) {
-    console.warn(chalk.yellow(`Warning: .well-known/acme-challenge directory not found — creating it now...`));
-    if (isWindows) {
-      await import('fs/promises').then(fs => fs.mkdir(acmePath, { recursive: true }));
-    } else {
-      const mkResult = await runInteractiveFile('sudo', ['mkdir', '-p', '--', acmePath]);
-      if (!mkResult.success) {
-        console.warn(chalk.red(`  Failed to create ${acmePath} — run manually: sudo mkdir -p ${acmePath}`));
-      }
-    }
-  }
-
+  const success = result?.success === true || result?.ok === true;
+  const normalized = normalizeActionResult(result, 'Config test failed');
   return {
-    success: isNginxTestOk(result),
-    output: ((result.stdout || '') + '\n' + (result.stderr || '')).trim(),
+    success,
+    output: normalized.output || (success ? '' : normalized.error),
+    warnings: normalized.warnings,
   };
 }
 
 // ─── reloadNginx ──────────────────────────────────────────────────────────────
 
-async function reloadNginx(nginxExe, nginxDir) {
-  const spinner = ora('Testing config…').start();
-  const configTest = await testConfig(nginxExe, nginxDir);
-
-  if (!configTest.success) {
-    spinner.fail('Config test failed');
-    console.log(chalk.red('\n' + configTest.output));
-    return { success: false, message: 'Config test failed', output: configTest.output };
-  }
-
-  spinner.text = 'Reloading nginx…';
+async function reloadNginx() {
+  const spinner = ora('Reloading nginx…').start();
   let result;
-  if (isWindows) {
-    result = await run(powerShellCall(nginxExe, ['-s', 'reload']), { cwd: nginxDir });
-  } else {
-    result = await runInteractive('sudo /usr/bin/systemctl reload nginx');
+  try {
+    result = await nginxService.reload();
+  } catch (error) {
+    result = { ok: false, success: false, error: error?.message ?? String(error) };
   }
+  const normalized = normalizeActionResult(result, 'Reload failed');
 
-  if (result.success) {
+  if (normalized.success) {
     spinner.succeed('nginx reloaded successfully');
+    printWarnings(normalized.warnings);
   } else {
     spinner.fail('Reload failed');
+    console.log(chalk.red('\n' + (normalized.error || normalized.output || 'Reload failed')));
   }
-
-  return {
-    success: result.success,
-    message: result.success ? 'nginx reloaded successfully' : 'Reload failed',
-    output: ((result.stdout || '') + '\n' + (result.stderr || '')).trim(),
-  };
+  return normalized;
 }
 
 // ─── restartNginx ─────────────────────────────────────────────────────────────
 
-async function restartNginx(nginxExe, nginxDir) {
-  const spinner = ora('Testing config…').start();
-  const configTest = await testConfig(nginxExe, nginxDir);
-
-  if (!configTest.success) {
-    spinner.fail('Config test failed');
-    console.log(chalk.red('\n' + configTest.output));
-    return { success: false, message: 'Config test failed', output: configTest.output };
-  }
-
-  spinner.text = 'Restarting nginx…';
+async function restartNginx() {
+  const spinner = ora('Restarting nginx…').start();
   let result;
-  if (isWindows) {
-    await run('taskkill /f /IM nginx.exe', { cwd: nginxDir });
-    await new Promise(resolve => setTimeout(resolve, 2000));
-    result = await run(powerShellCall(nginxExe), { cwd: nginxDir });
-  } else {
-    result = await runInteractive('sudo /usr/bin/systemctl restart nginx');
+  try {
+    result = await nginxService.restart();
+  } catch (error) {
+    result = { ok: false, success: false, error: error?.message ?? String(error) };
   }
+  const normalized = normalizeActionResult(result, 'Restart failed');
 
-  if (result.success) {
+  if (normalized.success) {
     spinner.succeed('nginx restarted successfully');
+    printWarnings(normalized.warnings);
   } else {
     spinner.fail('Restart failed');
+    console.log(chalk.red('\n' + (normalized.error || normalized.output || 'Restart failed')));
   }
-
-  return {
-    success: result.success,
-    message: result.success ? 'nginx restarted successfully' : 'Restart failed',
-    output: ((result.stdout || '') + '\n' + (result.stderr || '')).trim(),
-  };
+  return normalized;
 }
 
 // ─── viewErrorLog ─────────────────────────────────────────────────────────────
@@ -200,86 +145,44 @@ async function viewErrorLog(logPath) {
 
 // ─── startNginx ───────────────────────────────────────────────────────────────
 
-async function startNginx(nginxExe, nginxDir) {
-  // Step 1: config check before attempting to start
-  const spinner = ora('Checking config…').start();
-  const configTest = await testConfig(nginxExe, nginxDir);
-  if (!configTest.success) {
-    spinner.fail('Config test failed — fix the errors below before starting');
-    console.log(chalk.red('\n' + configTest.output));
-    return { success: false };
+async function startNginx() {
+  const spinner = ora('Starting nginx…').start();
+  let result;
+  try {
+    result = await nginxService.start();
+  } catch (error) {
+    result = { ok: false, success: false, error: error?.message ?? String(error) };
   }
-
-  // Step 2: launch nginx
-  spinner.text = 'Starting nginx…';
-
-  if (isWindows) {
-    // nginx.exe runs in the foreground on Windows and never exits, so we must
-    // use Start-Process to launch it as a detached background process.
-    const startCmd = `Start-Process -FilePath ${powerShellLiteral(nginxExe)} -WorkingDirectory ${powerShellLiteral(nginxDir)} -WindowStyle Hidden`;
-    await run(startCmd, { timeout: 10000 });
-  } else {
-    const result = await runInteractive('sudo /usr/bin/systemctl start nginx');
-    if (!result.success) {
-      spinner.fail('Start failed');
-      return { success: false };
-    }
-  }
-
-  // Step 3: wait briefly then verify nginx is actually running
-  await new Promise(r => setTimeout(r, 1500));
-
-  let running = false;
-  if (isWindows) {
-    const check = await run('tasklist /FI "IMAGENAME eq nginx.exe" /NH');
-    running = check.success && check.stdout.toLowerCase().includes('nginx.exe');
-  } else {
-    const check = await run('pgrep -x nginx');
-    running = check.exitCode === 0;
-  }
-
-  if (running) {
+  const normalized = normalizeActionResult(result, 'nginx did not start');
+  if (normalized.success) {
     spinner.succeed('nginx started successfully');
-    return { success: true };
-  }
-
-  // Step 4: nginx didn't come up — read the error log to surface the reason
-  spinner.fail('nginx did not start');
-  const logPath = isWindows
-    ? `${nginxDir}\\logs\\error.log`
-    : '/var/log/nginx/error.log';
-  const logOutput = readLogTail(logPath, 20);
-
-  console.log(chalk.yellow('\n  Recent error log:'));
-  if (logOutput) {
-    console.log(chalk.red(logOutput));
+    printWarnings(normalized.warnings);
   } else {
-    console.log(chalk.gray('  (error log not found or empty)'));
+    spinner.fail('Start failed');
+    console.log(chalk.red('\n' + (normalized.error || normalized.output || 'nginx did not start')));
   }
-
-  return { success: false };
+  return normalized;
 }
 
 // ─── stopNginx ────────────────────────────────────────────────────────────────
 
-async function stopNginx(nginxDir) {
+async function stopNginx() {
   const spinner = ora('Stopping nginx…').start();
   let result;
-  if (isWindows) {
-    result = await run('taskkill /f /IM nginx.exe', { cwd: nginxDir });
-  } else {
-    result = await runInteractive('sudo /usr/bin/systemctl stop nginx');
+  try {
+    result = await nginxService.stop();
+  } catch (error) {
+    result = { ok: false, success: false, error: error?.message ?? String(error) };
   }
-
-  if (result.success) {
+  const normalized = normalizeActionResult(result, 'Stop failed');
+  if (normalized.success) {
     spinner.succeed('nginx stopped');
+    printWarnings(normalized.warnings);
   } else {
     spinner.fail('Stop failed');
-    if (result.stderr || result.stdout) {
-      console.log(chalk.red('\n' + (result.stderr || result.stdout)));
-    }
+    console.log(chalk.red('\n' + (normalized.error || normalized.output || 'Stop failed')));
   }
-  return { success: result.success, output: ((result.stdout || '') + '\n' + (result.stderr || '')).trim() };
+  return normalized;
 }
 
 // ─── installNginx ─────────────────────────────────────────────────────────────
@@ -482,7 +385,8 @@ export async function showNginxManager() {
           (result.success ? chalk.green('✓ OK') : chalk.red('✗ Failed')) +
           '\n',
         );
-        console.log(chalk.gray(result.output) + '\n');
+        if (result.output) console.log(chalk.gray(result.output) + '\n');
+        printWarnings(result.warnings);
         break;
       }
       case 'View error log':

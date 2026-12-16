@@ -29,8 +29,20 @@
 
 import { createRequire } from 'module';
 
-import { getDataDir } from '../platform.js';
+import {
+  getDataDir,
+  isWindows,
+  isServerMode,
+  nginxServiceStartCmd,
+  nginxIsRunningCmd,
+  isNginxRunning,
+  combineOutput,
+} from '../platform.js';
+import { run as shellRun } from '../shell.js';
 import { dbGet, dbSet } from '../db.js';
+import { getServiceHelper } from '../helper/exec.js';
+import { OPERATOR_NGINX_COMMANDS } from '../helper/protocol.js';
+import { startNginxWithService } from '../nginx-owner.js';
 import { startJobs } from '../jobs/index.js';
 import { startIpcServer } from './ipc.js';
 import { inspect } from './lock.js';
@@ -87,15 +99,124 @@ function firstAsciiLine(value) {
   return String(value).split(/\r?\n/)[0].replace(/[^\x20-\x7e]/g, '?');
 }
 
+const NOT_ENABLED_OUTPUT = 'nginx is not managed by the service (setting nginxManagedByService is off).';
+
+/** The default operator nginx handler: OWNER-B's service handler when present. */
+async function defaultHandleOperatorNginxRequest({ cmd, dataDir }) {
+  try {
+    const mod = await import('../nginx-owner.js');
+    if (mod && typeof mod.handleServiceNginxRequest === 'function') {
+      return await mod.handleServiceNginxRequest({ cmd, dataDir });
+    }
+  } catch { /* module absent or failed to load: refuse as not enabled */ }
+  return {
+    ok: false,
+    code: 'not_enabled',
+    output: NOT_ENABLED_OUTPUT,
+    message: NOT_ENABLED_OUTPUT,
+    fix: 'Turn on Settings > Service > "nginx is managed by the service".',
+  };
+}
+
+/**
+ * Starts the persistent service helper channel on Windows Server: connects
+ * (and reconnects) as the service role and answers operator nginx requests
+ * from the helper. A missing helper is never fatal: the channel simply stays
+ * unconnected and the daemon carries on.
+ *
+ * @param {{ dataDir: string, log?: Function, deps?: Object }} opts
+ * @returns {{ ok: boolean, stop: () => void }}
+ */
+export function startHelperChannel({ dataDir, log = () => {}, deps = {} } = {}) {
+  try {
+    const get = deps.getServiceHelper
+      ?? ((opts) => getServiceHelper({
+        deps: {
+          ...(deps.helperDeps ?? {}),
+          ...(opts?.dataDir ? { dataDir: opts.dataDir } : {}),
+        },
+      }));
+    const controller = get({ dataDir, deps: deps.helperDeps ?? {} });
+    if (!controller || typeof controller.onMessage !== 'function') {
+      return { ok: false, stop() {} };
+    }
+    const handler = deps.handleOperatorNginxRequest ?? defaultHandleOperatorNginxRequest;
+    const reply = (msg) => {
+      try {
+        if (typeof controller.send === 'function') return controller.send(msg);
+        return controller.connection?.send?.(msg);
+      } catch {
+        return false;
+      }
+    };
+    const unsubscribe = controller.onMessage((msg) => {
+      if (!msg || typeof msg !== 'object' || msg.type !== 'operator-request') return;
+      const reqId = msg.reqId;
+      const finish = (result) => {
+        const ok = result?.ok === true;
+        const output = typeof result?.output === 'string' ? result.output : '';
+        const code = result?.code ?? (ok ? 'ok' : 'command_failed');
+        reply({
+          type: 'operator-response',
+          reqId,
+          ok,
+          output,
+          code,
+          ...(typeof result?.message === 'string' ? { message: result.message } : {}),
+          ...(typeof result?.fix === 'string' ? { fix: result.fix } : {}),
+        });
+      };
+      if (typeof reqId !== 'string' && typeof reqId !== 'number') {
+        finish({ ok: false, code: 'command_not_allowed', output: 'The operator request needs a reqId.' });
+        return;
+      }
+      if (!OPERATOR_NGINX_COMMANDS.includes(msg.cmd)) {
+        finish({ ok: false, code: 'command_not_allowed', output: 'The operator helper only runs nginx-start, nginx-stop, nginx-restart, nginx-reload and nginx-test.' });
+        return;
+      }
+      Promise.resolve()
+        .then(() => handler({ cmd: msg.cmd, dataDir, reqId }))
+        .then((result) => finish(result && typeof result === 'object' ? result : { ok: false, code: 'command_failed', output: 'The service returned no answer.' }))
+        .catch((error) => finish({ ok: false, code: 'command_failed', output: error?.message ?? String(error) }));
+    });
+    return {
+      ok: true,
+      stop() {
+        try { if (typeof unsubscribe === 'function') unsubscribe(); } catch { /* already gone */ }
+      },
+    };
+  } catch (error) {
+    try { log(`  operator helper : unavailable (${firstAsciiLine(error?.message ?? error)})`); } catch { /* logging cannot fail start */ }
+    return { ok: false, stop() {} };
+  }
+}
+
 /** The db key recording which package version last regenerated the configs. */
 export const CONFIG_UPGRADE_KEY = 'nginx-config-upgrade';
 
+function catchAllUpgradeLine(result) {
+  if (typeof result === 'string') return firstAsciiLine(result);
+  if (!result || typeof result !== 'object') return 'skipped - already current';
+  if (result.ok === false || result.status === 'failed') {
+    return `failed - ${firstAsciiLine(result.error ?? result.reason ?? 'unknown error')}`;
+  }
+  if (result.status === 'skipped' || (result.regenerated === false && result.status !== 'done')) {
+    return `skipped - ${firstAsciiLine(result.reason ?? 'already current')}`;
+  }
+  if (result.regenerated === true || result.status === 'done') return 'done - regenerated';
+  return 'skipped - already current';
+}
+
 /**
- * Regenerates managed domain configs once per package version. Returns one
- * ASCII line for the log (the daemon path forbids non-ASCII output).
+ * Regenerates managed domain configs and upgrades an old catch-all once per
+ * package version. Returns one ASCII line for the log (the daemon path forbids
+ * non-ASCII output).
  */
 export async function runConfigUpgrade(deps = {}) {
-  if (process.env.EZ_TEST === '1' && typeof deps.regenerateManagedConfs !== 'function') {
+  const hasRegenerator = typeof deps.regenerateManagedConfs === 'function';
+  const hasCatchAllHook = typeof deps.upgradeCatchAll === 'function';
+  const hasCatchAllDeps = Boolean(deps.catchAllDeps || deps.test || deps.reload || deps.version);
+  if (process.env.EZ_TEST === '1' && !hasRegenerator && !hasCatchAllHook && !hasCatchAllDeps) {
     return 'skipped - test mode';
   }
   let previous = null;
@@ -115,6 +236,35 @@ export async function runConfigUpgrade(deps = {}) {
       // Not recorded, so the next daemon start tries again.
       const reason = firstAsciiLine(result?.error ?? 'unknown error');
       return `failed - ${reason}; previous files restored: ${result?.restored === true ? 'yes' : 'n/a'}`;
+    }
+
+    // D.11: regenerate an existing 1.4.10 catch-all once per version so the
+    // ACME challenge location is present. Never fails daemon start.
+    let catchAllFailed = null;
+    if (hasCatchAllHook || process.env.EZ_TEST !== '1' || hasCatchAllDeps) {
+      try {
+        const upgrade = deps.upgradeCatchAll
+          ?? (await import('../nginx-catchall.js')).upgradeCatchAllConfig;
+        const catchDeps = deps.catchAllDeps ?? deps;
+        const catchResult = await upgrade({ deps: catchDeps });
+        const line = catchAllUpgradeLine(catchResult);
+        try {
+          if (typeof deps.log === 'function') deps.log(`[nginx] catch-all upgrade: ${line}`);
+        } catch { /* logging never fails start */ }
+        if (line.startsWith('failed')) catchAllFailed = line.slice('failed - '.length);
+      } catch (error) {
+        const line = firstAsciiLine(error?.message ?? error);
+        try {
+          if (typeof deps.log === 'function') deps.log(`[nginx] catch-all upgrade: failed - ${line}`);
+        } catch { /* logging never fails start */ }
+        catchAllFailed = line;
+      }
+    } else if (typeof deps.log === 'function') {
+      try { deps.log('[nginx] catch-all upgrade: skipped - test mode'); } catch { /* ignore */ }
+    }
+
+    if (catchAllFailed) {
+      return `failed - catch-all upgrade: ${catchAllFailed}`;
     }
     try { dbSet(CONFIG_UPGRADE_KEY, { version, at: new Date().toISOString() }); } catch { /* retried next start */ }
     return `done - regenerated ${result.regenerated?.length ?? 0}, hand-edited left alone ${skipped}`;
@@ -242,12 +392,98 @@ export async function startDaemon({
   const restored = await runBootRestore(deps);
   log(`[pm2] boot restore: ${restored.action} - ${restored.reason}`);
 
+  // 1.4.11: on Windows Server the service keeps one authenticated helper
+  // channel so operator nginx requests can reach it. Absent helper = no log
+  // noise and no failure; the daemon continues exactly as before.
+  let helperChannel = null;
+  const helperWindows = deps.helperIsWindows ?? deps.isWindows ?? isWindows;
+  const helperServer = deps.helperIsServerMode ?? deps.isServerMode ?? isServerMode();
+  if (typeof helperWindows === 'function' ? helperWindows() : helperWindows) {
+    if (typeof helperServer === 'function' ? helperServer() : helperServer) {
+      helperChannel = startHelperChannel({ dataDir, log, deps: deps.helperChannel ?? { ...deps, helperDeps: deps.helperDeps } });
+    }
+  }
+
   // 1.4.10 G.4: once per package version, bring managed domain configs up to
   // date (the ACME challenge location on port 443). Hand-edited files are
   // skipped; a failed nginx -t restores every file byte for byte and reloads
   // nothing. Bounded and never fatal, like the boot restore.
-  const upgraded = await runConfigUpgrade(deps);
+  const upgraded = await runConfigUpgrade({ ...deps, log: deps.log ?? log });
   log(`[nginx] config upgrade: ${upgraded}`);
+
+  // 1.4.11 Part B: when nginx is managed by the service and starts with it,
+  // bring nginx up at daemon start if it is not running. Failure is a warning.
+  try {
+    const loadForNginx = typeof deps.loadConfig === 'function' ? deps.loadConfig : loadConfig;
+    const nginxStartDeps = {
+      ...(deps.nginxDeps ?? {}),
+      ...(deps.isWindows !== undefined ? { isWindows: deps.isWindows } : {}),
+      ...(deps.isServerMode !== undefined ? { isServerMode: deps.isServerMode } : {}),
+    };
+    let shouldStartNginx = false;
+    if (typeof deps.startNginxWithService === 'function') {
+      shouldStartNginx = Boolean(await deps.startNginxWithService());
+    } else if (typeof deps.startNginxWithService === 'boolean') {
+      shouldStartNginx = deps.startNginxWithService;
+    } else {
+      shouldStartNginx = startNginxWithService(loadForNginx(), nginxStartDeps);
+    }
+    if (shouldStartNginx) {
+      const isRunningProbe = async () => {
+        if (deps.nginxRunning !== undefined) {
+          try {
+            const value = typeof deps.nginxRunning === 'function'
+              ? await deps.nginxRunning(deps)
+              : deps.nginxRunning;
+            return value === undefined || value === null ? true : Boolean(value);
+          } catch {
+            return true;
+          }
+        }
+        if (typeof deps.run === 'function') {
+          try {
+            const check = await deps.run(nginxIsRunningCmd());
+            return Boolean(isNginxRunning(check));
+          } catch {
+            return true;
+          }
+        }
+        if (process.env.EZ_TEST === '1') return false;
+        try {
+          const check = await shellRun(nginxIsRunningCmd());
+          return Boolean(isNginxRunning(check));
+        } catch {
+          return true;
+        }
+      };
+      const alreadyRunning = await isRunningProbe();
+      if (!alreadyRunning) {
+        const configForNginx = loadForNginx() ?? {};
+        const nginxDir = configForNginx.nginxDir ?? deps.nginxDir ?? null;
+        const runner = typeof deps.run === 'function' ? deps.run : shellRun;
+        try {
+          if (process.env.EZ_TEST === '1' && typeof deps.run !== 'function') {
+            log('[nginx] warning: nginx start skipped in test mode');
+          } else {
+            const started = await runner(nginxServiceStartCmd(nginxDir), { cwd: nginxDir, timeout: 15000 });
+            const ok = Boolean(started) && started.success !== false && started.ok !== false;
+            if (ok) {
+              log('[nginx] nginx started by the service (nginxStartWithService)');
+            } else {
+              const why = firstAsciiLine(
+                started?.stderr || started?.stdout || combineOutput(started ?? {}) || 'start failed',
+              );
+              log(`[nginx] warning: nginx did not start (${why})`);
+            }
+          }
+        } catch (error) {
+          log(`[nginx] warning: nginx did not start (${firstAsciiLine(error?.message ?? error)})`);
+        }
+      }
+    }
+  } catch (error) {
+    log(`[nginx] warning: nginx start check failed (${firstAsciiLine(error?.message ?? error)})`);
+  }
 
   let ipc = null;
   try {
@@ -357,6 +593,7 @@ export async function startDaemon({
         log('Stopping...');
         clearInterval(driftTimer);
         stopWatch.stop();
+        try { helperChannel?.stop?.(); } catch { /* best effort */ }
         try { unsubscribeState?.(); } catch { /* best effort */ }
         removeDaemonState({ dataDir, pid: process.pid });
         if (ipc) {

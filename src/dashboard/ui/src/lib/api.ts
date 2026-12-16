@@ -42,9 +42,12 @@ import type {
   DeploymentsResponse,
   DnsChallengePending,
   Domain,
+  DomainConfigStatus,
   DomainDeleteResult,
   DomainInput,
   DomainNotifications,
+  DomainSaveResult,
+  DomainToggleResult,
   FailingRenewalsResponse,
   HubConnectResponse,
   HubPermissionsResponse,
@@ -54,8 +57,14 @@ import type {
   NginxCommandResult,
   NginxConfig,
   NginxConfigPreview,
+  NginxConflictsResponse,
   NginxLogs,
+  NginxOwner,
+  NginxOwnerFixResult,
   NginxStatus,
+  ConflictResolveResult,
+  OperatorHelperActionResponse,
+  OperatorHelperLogs,
   NotificationChannel,
   PermissionsSetupResult,
   PermissionsSetupStatus,
@@ -67,6 +76,7 @@ import type {
   RejectUnknownResult,
   RejectUnknownStatus,
   RenewAllResult,
+  RenewResult,
   ServiceActionResponse,
   ServiceStatus,
   Settings,
@@ -74,6 +84,8 @@ import type {
   SettingsUpdateResult,
   SslCreateInput,
   SslSuggestion,
+  TakeOverUnmanagedResult,
+  UnmanagedCertificatesResponse,
   ApiErrorPayload,
   UpdateCheck,
   UpdateStartResponse,
@@ -218,9 +230,10 @@ export const api = {
 
   domains: {
     list: (signal?: AbortSignal) => request<Domain[]>('/domains', { signal }),
-    create: (input: DomainInput) => request<Domain>('/domains', { method: 'POST', body: input }),
+    create: (input: DomainInput) =>
+      request<DomainSaveResult>('/domains', { method: 'POST', body: input }),
     update: (name: string, input: DomainInput, options?: { overwrite?: boolean }) =>
-      request<Domain>(`/domains/${enc(name)}`, {
+      request<DomainSaveResult>(`/domains/${enc(name)}`, {
         method: 'PUT',
         // `overwrite: true` is only sent after the operator confirms replacing a
         // hand-edited config; an ordinary save never carries it.
@@ -232,9 +245,23 @@ export const api = {
         query: { deleteCert },
       }),
     toggle: (name: string) =>
-      request<{ enabled: boolean }>(`/domains/${enc(name)}/toggle`, { method: 'PUT' }),
+      request<DomainToggleResult>(`/domains/${enc(name)}/toggle`, { method: 'PUT' }),
     reload: (name: string) =>
       request<{ message: string }>(`/domains/${enc(name)}/reload`, { method: 'POST' }),
+    configStatus: (name: string, signal?: AbortSignal) =>
+      request<DomainConfigStatus>(`/domains/${enc(name)}/config-status`, { signal }),
+    rewriteConfig: (name: string, overwrite: boolean) =>
+      request<DomainSaveResult & { ok?: boolean; domain?: string; fix?: string }>(
+        `/domains/${enc(name)}/rewrite-config`,
+        {
+          method: 'POST',
+          // Only an explicit confirm click sends overwrite; it keeps the manual
+          // file as a backup first. Elevation refusals belong to the dialog's
+          // ElevationCallout, not the global "Request blocked" banner.
+          skipAuthEvents: true,
+          body: overwrite === true ? { overwrite: true } : { overwrite: false },
+        }
+      ),
     notifications: (name: string, signal?: AbortSignal) =>
       request<DomainNotifications>(`/domains/${enc(name)}/notifications`, { signal }),
     saveNotifications: (name: string, input: DomainNotifications) =>
@@ -250,6 +277,22 @@ export const api = {
     list: (signal?: AbortSignal) => request<Certificate[]>('/ssl', { signal }),
     failingRenewals: (signal?: AbortSignal) =>
       request<FailingRenewalsResponse>('/ssl/failing-renewals', { signal }),
+    unmanaged: (signal?: AbortSignal) =>
+      request<UnmanagedCertificatesResponse>('/ssl/unmanaged', { signal }),
+    takeOverUnmanaged: (
+      input: { file: string; domain?: string; confirm?: boolean }
+    ) =>
+      request<TakeOverUnmanagedResult>('/ssl/unmanaged/take-over', {
+        method: 'POST',
+        // Elevation is shown in the section's ElevationCallout, not the
+        // global origin-guard banner.
+        skipAuthEvents: true,
+        // The explicit confirmation click is the only sender of confirm: true.
+        body:
+          input.confirm === true
+            ? { ...input, confirm: true }
+            : { file: input.file, ...(input.domain ? { domain: input.domain } : {}) },
+      }),
     create: (input: SslCreateInput) =>
       request<IssuanceSuccess | DnsChallengePending>('/ssl/create', {
         method: 'POST',
@@ -261,7 +304,7 @@ export const api = {
     cancelDns: (domain: string) =>
       request<{ cancelled: true }>('/ssl/create-cancel', { method: 'POST', body: { domain } }),
     renew: (domain: string, opId?: string, allowStop?: boolean) =>
-      request<IssuanceSuccess>(`/ssl/renew/${enc(domain)}`, {
+      request<RenewResult>(`/ssl/renew/${enc(domain)}`, {
         method: 'POST',
         body: {
           ...(opId ? { opId } : {}),
@@ -300,6 +343,27 @@ export const api = {
 
   nginx: {
     status: (signal?: AbortSignal) => request<NginxStatus>('/nginx/status', { signal }),
+    owner: (signal?: AbortSignal) => request<NginxOwner>('/nginx/owner', { signal }),
+    ownerFix: () =>
+      request<NginxOwnerFixResult>('/nginx/owner-fix', {
+        method: 'POST',
+        body: { confirm: true },
+        skipAuthEvents: true,
+      }),
+    startupCleanup: (entries?: unknown[]) =>
+      request<NginxOwnerFixResult>('/nginx/startup-cleanup', {
+        method: 'POST',
+        body: entries ? { confirm: true, entries } : { confirm: true },
+        skipAuthEvents: true,
+      }),
+    conflicts: (signal?: AbortSignal) =>
+      request<NginxConflictsResponse>('/nginx/conflicts', { signal }),
+    resolveConflict: (name: string, file: string) =>
+      request<ConflictResolveResult>('/nginx/conflicts/resolve', {
+        method: 'POST',
+        body: { name, file, confirm: true },
+        skipAuthEvents: true,
+      }),
     reload: () => request<NginxCommandResult>('/nginx/reload', { method: 'POST' }),
     restart: () => request<NginxCommandResult>('/nginx/restart', { method: 'POST' }),
     start: () => request<NginxCommandResult>('/nginx/start', { method: 'POST' }),
@@ -440,6 +504,18 @@ export const api = {
     start: () => request<ServiceActionResponse>('/service/start', { method: 'POST' }),
     stop: () => request<ServiceActionResponse>('/service/stop', { method: 'POST' }),
     restart: () => request<ServiceActionResponse>('/service/restart', { method: 'POST' }),
+    operatorHelperAction: (
+      action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall'
+    ) =>
+      request<OperatorHelperActionResponse>(`/service/operator-helper/${action}`, {
+        method: 'POST',
+        skipAuthEvents: true,
+      }),
+    operatorHelperLogs: (lines = 200, signal?: AbortSignal) =>
+      request<OperatorHelperLogs>('/service/operator-helper/logs', {
+        signal,
+        query: { lines },
+      }),
   },
 
   settings: {

@@ -13,6 +13,7 @@
 import chalk from 'chalk';
 import inquirer from 'inquirer';
 import { run, runLive } from '../../core/shell.js';
+import { neutralCwd } from '../../core/platform.js';
 import { page, pause, BACK } from '../ui/page.js';
 
 const isWindows = process.platform === 'win32';
@@ -22,7 +23,7 @@ const isWindows = process.platform === 'win32';
 async function getCurrentVersions() {
   const [nodeRes, npmRes] = await Promise.all([
     run('node -v'),
-    run('npm -v'),
+    run('npm -v', { cwd: neutralCwd() }),
   ]);
   return {
     node: nodeRes.success ? nodeRes.stdout : 'unknown',
@@ -120,7 +121,7 @@ async function switchVersion() {
 
 async function listGlobalPackages() {
   console.log(chalk.cyan('\n  Global npm packages:\n'));
-  const result = await run('npm list -g --depth=0');
+  const result = await run('npm list -g --depth=0', { cwd: neutralCwd() });
   if (result.stdout) {
     console.log(result.stdout);
   } else {
@@ -143,7 +144,7 @@ async function installGlobalPackage() {
   const name = packageName.trim();
   console.log(chalk.cyan(`\n  Installing ${name} globally…\n`));
 
-  const exitCode = await runLive(`npm install -g ${name}`, { timeout: 120000 });
+  const exitCode = await runLive(`npm install -g ${name}`, { timeout: 120000, cwd: neutralCwd() });
 
   if (exitCode === 0) {
     console.log(chalk.green(`\n  ✓ ${name} installed successfully`));
@@ -156,7 +157,7 @@ async function installGlobalPackage() {
 // ─── uninstallGlobalPackage ───────────────────────────────────────────────────
 
 async function uninstallGlobalPackage() {
-  const result = await run('npm list -g --depth=0 --parseable');
+  const result = await run('npm list -g --depth=0 --parseable', { cwd: neutralCwd() });
 
   const packages = (result.stdout || '')
     .split('\n')
@@ -183,7 +184,7 @@ async function uninstallGlobalPackage() {
 
   console.log(chalk.cyan(`\n  Uninstalling ${selected}…\n`));
 
-  const exitCode = await runLive(`npm uninstall -g ${selected}`, { timeout: 60000 });
+  const exitCode = await runLive(`npm uninstall -g ${selected}`, { timeout: 60000, cwd: neutralCwd() });
 
   if (exitCode === 0) {
     console.log(chalk.green(`\n  ✓ ${selected} uninstalled successfully`));
@@ -198,7 +199,7 @@ async function uninstallGlobalPackage() {
 async function updateNpm() {
   console.log(chalk.cyan('\n  Updating npm to latest…\n'));
 
-  const exitCode = await runLive('npm install -g npm@latest', { timeout: 120000 });
+  const exitCode = await runLive('npm install -g npm@latest', { timeout: 120000, cwd: neutralCwd() });
 
   if (exitCode === 0) {
     console.log(chalk.green('\n  ✓ npm updated successfully'));

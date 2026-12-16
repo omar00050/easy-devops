@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  FileDiff,
   Globe2,
   Loader2,
   Pencil,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { cn } from '../lib/cn';
+import { normalizeWarnings, warningText } from '../lib/warnings';
 import type { Domain, DomainHealthEntry } from '../lib/types';
 import { formatDaysLeft } from '../lib/format';
 import {
@@ -24,6 +26,7 @@ import {
 } from '../hooks/useResource';
 import { useLocalChange } from '../hooks/useLocalChange';
 import { useRealtime } from '../app/RealtimeProvider';
+import { useService } from '../app/ServiceProvider';
 import { PageHeader } from '../components/layout/PageHeader';
 import { Card } from '../components/ui/Card';
 import { Badge, StatusDot } from '../components/ui/Badge';
@@ -40,6 +43,13 @@ import {
 } from '../components/ui/States';
 import { useToast } from '../components/ui/Toast';
 import { DomainFormModal, type DomainEditor } from '../components/domains/DomainFormModal';
+import { ConfigMismatchDialog } from '../components/domains/ConfigMismatchDialog';
+import { PendingApplyBanner } from '../components/nginx/PendingApplyBanner';
+
+const SSL_PATH_WARNING =
+  "This domain's nginx config file contains backslash certificate paths, which nginx on Windows can fail to load. Run the fix (ezz domains rewrite or save the domain) to convert them.";
+
+const CONFIG_MISMATCH_TEXT = "The nginx file does not match this domain's settings";
 
 type Filter = 'all' | 'enabled' | 'disabled';
 
@@ -82,6 +92,7 @@ export function DomainsPage() {
   const toast = useToast();
   const confirm = useConfirm();
   const { domainHealth } = useRealtime();
+  const { service, reload: reloadService } = useService();
   const resource = useResource<Domain[]>((signal) => api.domains.list(signal));
   const [params, setParams] = useSearchParams();
 
@@ -95,6 +106,7 @@ export function DomainsPage() {
   const [deleteCert, setDeleteCert] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [elevation, setElevation] = useState<ElevationInfo | null>(null);
+  const [mismatchDomain, setMismatchDomain] = useState<string | null>(null);
 
   useRefreshOnVisible(resource.reload);
   useLocalChange('domains', resource.reload);
@@ -182,20 +194,67 @@ export function DomainsPage() {
             )
           : current
       );
-      toast.success(
-        result.enabled ? 'Domain enabled' : 'Domain disabled',
-        result.enabled
-          ? `${domain.name} is being served again.`
-          : `${domain.name} is no longer served by nginx.`
-      );
+      const reloadFailed =
+        result.code === 'reload_failed' ||
+        (result.saved === true &&
+          result.applied === false &&
+          result.pendingApply?.reason === 'reload_failed');
+      const stopped =
+        result.pendingApply?.reason === 'nginx_stopped' ||
+        (typeof result.message === 'string' && result.message.includes('nginx is not running'));
+      if (reloadFailed) {
+        toast.error(
+          result.enabled ? 'Domain enabled, but nginx did not reload' : 'Domain disabled, but nginx did not reload',
+          result.error || 'Saved, but not applied yet — use Reload nginx once the error is fixed.'
+        );
+      } else if (stopped) {
+        toast.info('Saved; nginx is not running, it will use this when it starts');
+      } else {
+        toast.success(
+          'Applied',
+          result.enabled
+            ? `${domain.name} is being served again and nginx reloaded.`
+            : `${domain.name} is no longer served by nginx and nginx reloaded.`
+        );
+      }
+      for (const warning of normalizeWarnings(result.warnings)) {
+        toast.warning(
+          warning.code === 'cloudflare_redirect_loop'
+            ? 'Cloudflare redirect loop risk'
+            : 'Saved with a warning',
+          warningText(warning)
+        );
+      }
+      resource.reload();
+      reloadService();
     } catch (error) {
       const refused = elevationFrom(error);
       if (refused) setElevation(refused);
-      else
+      else if (
+        error instanceof ApiError &&
+        (error.code === 'nginx_test_failed' ||
+          error.payload.code === 'nginx_test_failed' ||
+          error.payload.error === 'nginx -t failed' ||
+          error.status === 422)
+      ) {
+        const restored =
+          typeof error.payload.restored === 'boolean' ? error.payload.restored : true;
+        toast.error(
+          'nginx -t failed',
+          restored ? 'previous configuration restored' : 'The previous configuration may not be restored.'
+        );
+      } else if (
+        error instanceof ApiError &&
+        (error.code === 'reload_failed' || error.payload.pendingApply)
+      ) {
+        toast.error('Saved, but nginx did not reload', error.message);
+      } else {
         toast.error(
           `Could not ${enabling ? 'enable' : 'disable'} the domain`,
           error instanceof ApiError ? error.message : undefined
         );
+      }
+      resource.reload();
     } finally {
       setPending(null);
     }
@@ -237,23 +296,69 @@ export function DomainsPage() {
         deleteTarget.name,
         deleteTarget.ssl.enabled && deleteCert
       );
-      toast.success(
-        'Domain deleted',
-        result.certDeleted
-          ? `${deleteTarget.name}, its nginx config and its certificate files were removed.`
-          : result.certMessage
-            ?? `${deleteTarget.name} and its nginx config were removed. The certificate files were kept.`
-      );
+      const certDetail = result.certDeleted
+        ? `${deleteTarget.name}, its nginx config and its certificate files were removed.`
+        : result.certMessage
+          ?? `${deleteTarget.name} and its nginx config were removed. The certificate files were kept.`;
+      const reloadFailed =
+        result.code === 'reload_failed' ||
+        (result.saved === true &&
+          result.applied === false &&
+          result.pendingApply?.reason === 'reload_failed');
+      const stopped =
+        result.pendingApply?.reason === 'nginx_stopped' ||
+        (typeof result.message === 'string' && result.message.includes('nginx is not running'));
+      if (reloadFailed) {
+        toast.error(
+          'Domain deleted, but nginx did not reload',
+          result.error || 'Saved, but not applied yet — use Reload nginx once the error is fixed.'
+        );
+      } else if (stopped) {
+        toast.info('Saved; nginx is not running, it will use this when it starts', certDetail);
+      } else {
+        toast.success('Applied', certDetail);
+      }
+      for (const warning of normalizeWarnings(result.warnings)) {
+        toast.warning(
+          warning.code === 'cloudflare_redirect_loop'
+            ? 'Cloudflare redirect loop risk'
+            : 'Saved with a warning',
+          warningText(warning)
+        );
+      }
       setDeleteTarget(null);
       resource.reload();
+      reloadService();
     } catch (error) {
       const refused = elevationFrom(error);
       if (refused) setElevation(refused);
-      else
+      else if (
+        error instanceof ApiError &&
+        (error.code === 'nginx_test_failed' ||
+          error.payload.code === 'nginx_test_failed' ||
+          error.payload.error === 'nginx -t failed' ||
+          error.status === 422)
+      ) {
+        const restored =
+          typeof error.payload.restored === 'boolean' ? error.payload.restored : true;
+        toast.error(
+          'nginx -t failed',
+          restored
+            ? 'previous configuration restored'
+            : 'The previous configuration may not be restored.'
+        );
+      } else if (
+        error instanceof ApiError &&
+        (error.code === 'reload_failed' || error.payload.pendingApply)
+      ) {
+        toast.error('Saved, but nginx did not reload', error.message);
+      } else {
         toast.error(
           'Could not delete the domain',
           error instanceof ApiError ? error.message : undefined
         );
+      }
+      resource.reload();
     } finally {
       setDeleting(false);
     }
@@ -327,28 +432,44 @@ export function DomainsPage() {
         {!data ? (
           <ErrorState error={resource.error} onRetry={resource.reload} />
         ) : data.length === 0 ? (
-          <Card>
-            <EmptyState
-              icon={<Globe2 className="size-5" aria-hidden="true" />}
-              title="No domains yet"
-              description="Add a domain and Easy DevOps writes its nginx config, tests it, and reloads nginx."
-              action={
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={<Plus className="size-3.5" aria-hidden="true" />}
-                  onClick={openCreate}
-                >
-                  Add your first domain
-                </Button>
-              }
+          <div className="space-y-3">
+            <PendingApplyBanner
+              pending={service?.pendingNginxApply ?? null}
+              onReloaded={() => {
+                resource.reload();
+                reloadService();
+              }}
             />
-          </Card>
+            <Card>
+              <EmptyState
+                icon={<Globe2 className="size-5" aria-hidden="true" />}
+                title="No domains yet"
+                description="Add a domain and Easy DevOps writes its nginx config, tests it, and reloads nginx."
+                action={
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<Plus className="size-3.5" aria-hidden="true" />}
+                    onClick={openCreate}
+                  >
+                    Add your first domain
+                  </Button>
+                }
+              />
+            </Card>
+          </div>
         ) : (
           <div className="space-y-3">
             {elevation && (
               <ElevationCallout info={elevation} onDismiss={() => setElevation(null)} />
             )}
+            <PendingApplyBanner
+              pending={service?.pendingNginxApply ?? null}
+              onReloaded={() => {
+                resource.reload();
+                reloadService();
+              }}
+            />
             {resource.error && (
               <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
                 Showing the last known list. {resource.error.message}{' '}
@@ -463,21 +584,36 @@ export function DomainsPage() {
                               {domain.www && <Badge tone="neutral">www</Badge>}
                               {!domain.enabled && <Badge tone="neutral">disabled</Badge>}
                               {domain.sslPathWarning && (
-                                <span
-                                  className="inline-flex"
-                                  title="Certificate paths contain backslashes, which nginx on Windows can fail to load. Open and save this domain to regenerate them with forward slashes."
-                                >
+                                <span className="inline-flex" title={SSL_PATH_WARNING}>
                                   <Badge tone="warn">
                                     <ShieldAlert className="size-3" aria-hidden="true" />
                                     Backslash cert paths
                                   </Badge>
                                 </span>
                               )}
+                              {domain.configStatus?.matchesSettings === false && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMismatchDomain(domain.name)}
+                                  className="inline-flex rounded-pill focus-visible:outline-none"
+                                  title="Open the nginx config diff and rewrite it from settings."
+                                >
+                                  <Badge tone="warn">
+                                    <FileDiff className="size-3" aria-hidden="true" />
+                                    {CONFIG_MISMATCH_TEXT}
+                                  </Badge>
+                                </button>
+                              )}
                             </div>
                             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-muted">
                               <span className="max-w-full truncate font-mono">
                                 {targetLabel(domain)}
                               </span>
+                              {domain.sslPathWarning && (
+                                <span className="max-w-full break-words text-warn">
+                                  {SSL_PATH_WARNING}
+                                </span>
+                              )}
                               {domain.ssl.enabled && domain.ssl.redirect && (
                                 <>
                                   <span className="text-faint" aria-hidden="true">
@@ -559,9 +695,19 @@ export function DomainsPage() {
           onSaved={() => {
             closeEditor();
             resource.reload();
+            reloadService();
           }}
         />
       )}
+
+      <ConfigMismatchDialog
+        domain={mismatchDomain}
+        onClose={() => setMismatchDomain(null)}
+        onRewritten={() => {
+          resource.reload();
+          reloadService();
+        }}
+      />
 
       <Modal
         open={deleteTarget !== null}

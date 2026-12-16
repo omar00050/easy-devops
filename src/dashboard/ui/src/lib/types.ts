@@ -78,6 +78,8 @@ export interface Domain {
   upstreamType: UpstreamType;
   www: boolean;
   wildcard: boolean;
+  /** Trust CF-Connecting-IP from Cloudflare ranges (1.4.11 D.5). */
+  behindCloudflare?: boolean;
   enabled: boolean;
   configFile: string | null;
   createdAt: string;
@@ -91,15 +93,78 @@ export interface Domain {
   daysLeft: number | null;
   notifications: DomainNotifications;
   sslPathWarning?: boolean;
+  configStatus?: DomainConfigStatus | null;
 }
 
 /** Body accepted by POST /api/domains and PUT /api/domains/:name. */
 export type DomainInput = Omit<
   Domain,
-  'configFile' | 'createdAt' | 'updatedAt' | 'certExpiry' | 'daysLeft' | 'sslPathWarning'
+  | 'configFile'
+  | 'createdAt'
+  | 'updatedAt'
+  | 'certExpiry'
+  | 'daysLeft'
+  | 'sslPathWarning'
+  | 'configStatus'
 >;
 
-export interface DomainDeleteResult {
+/** D.9 applied/pending fields carried by every nginx-writing answer (1.4.11). */
+export interface ApplyWarningObject {
+  code?: string;
+  message?: string;
+  fix?: string;
+}
+
+/** Domain answers mix nginx warning strings with structured warning objects. */
+export type ApplyWarning = string | ApplyWarningObject;
+
+export type PendingApplyReason =
+  | 'reload_failed'
+  | 'nginx_stopped'
+  | 'service_unreachable'
+  | string;
+
+export interface PendingApply {
+  pending: boolean;
+  reason?: PendingApplyReason | null;
+  detail?: string | null;
+  files?: string[];
+  at?: string | null;
+}
+
+export interface ApplyFields {
+  applied?: boolean;
+  saved?: boolean;
+  reloaded?: boolean;
+  pendingApply?: PendingApply | null;
+  nginxRunning?: boolean;
+  warnings?: ApplyWarning[];
+  code?: string;
+  error?: string | null;
+  message?: string;
+  backupId?: string | null;
+  output?: string | null;
+  restored?: boolean;
+  restoreFailures?: unknown[];
+}
+
+export interface DomainConfigStatus {
+  file?: string | null;
+  exists?: boolean;
+  status?: string;
+  matches?: string;
+  matchesSettings?: boolean;
+  diff?: string;
+  reason?: string;
+}
+
+export type DomainSaveResult = Domain & ApplyFields;
+
+export interface DomainToggleResult extends ApplyFields {
+  enabled: boolean;
+}
+
+export interface DomainDeleteResult extends ApplyFields {
   deleted: string;
   certDeleted: boolean;
   certRetained?: boolean;
@@ -135,9 +200,47 @@ export interface CertificateRenewal {
   lastAttemptAt: number | null;
 }
 
+export type ServedMismatchReason =
+  | 'no-https-server-block'
+  | 'other-file-serves'
+  | 'fingerprint-differs'
+  | string;
+
 export interface CertificateServed {
   notAfter: string | null;
   fingerprintMatches: boolean;
+  /** Why the served certificate differs from the file on disk (1.4.11 D.4). */
+  reason?: ServedMismatchReason | null;
+  servingFile?: string | null;
+}
+
+/** D.6: a certificate referenced by nginx outside the SSL directory (1.4.11). */
+export interface UnmanagedCertificate {
+  certFile: string;
+  keyFile: string | null;
+  names: string[];
+  notAfter: string | null;
+  daysLeft: number | null;
+  expired: boolean;
+  nearExpiry: boolean;
+  /** nginx config files that reference this certificate. */
+  usedBy: string[];
+  error?: string | null;
+}
+
+export interface UnmanagedCertificatesResponse {
+  certificates: UnmanagedCertificate[];
+}
+
+export interface TakeOverUnmanagedResult extends ApplyFields {
+  ok?: boolean;
+  domain?: string;
+  certFile?: string;
+  managedCertPath?: string;
+  keyPath?: string;
+  backupId?: string | null;
+  reloaded?: boolean;
+  fix?: string;
 }
 
 export interface FailingRenewal {
@@ -171,6 +274,18 @@ export interface Certificate {
   renewal?: CertificateRenewal | null;
   /** The certificate nginx actually serves for the domain (1.4.10). */
   served?: CertificateServed | null;
+  /** D.4: settings-vs-file status for the domain using this certificate. */
+  configStatus?: { matches?: string; matchesSettings: boolean } | null;
+}
+
+/** D.8: renewing an unused certificate is a neutral note, not a failure. */
+export interface RenewSkippedResult {
+  ok: true;
+  skipped: 'unused';
+  notUsed: true;
+  domain?: string;
+  message: string;
+  opId?: string;
 }
 
 /** One nginx config line that points into a certificate's directory. */
@@ -270,7 +385,16 @@ export interface IssuanceSuccess {
   staging?: boolean;
   summary?: string;
   preflight?: PreflightPayload | null;
+  nginxReloaded?: boolean | null;
+  applied?: boolean;
+  pendingApply?: PendingApply | null;
+  code?: string;
+  error?: string;
+  message?: string;
 }
+
+/** POST /api/ssl/renew may answer with a neutral skipped result (D.8). */
+export type RenewResult = IssuanceSuccess | RenewSkippedResult;
 
 export interface DnsChallengePending {
   status: 'waiting_dns';
@@ -295,6 +419,14 @@ export interface RenewAllResult {
   configRegenerated?: boolean;
   nginxReloaded?: boolean | null;
   summary?: string;
+  /** D.8 / D.9 additive fields on renew-all entries (1.4.11). */
+  ok?: boolean;
+  skipped?: 'unused';
+  notUsed?: boolean;
+  message?: string;
+  applied?: boolean;
+  pendingApply?: PendingApply | null;
+  code?: string;
   error?: string | IssuanceFailure;
   detail?: string;
   preflight?: PreflightPayload | null;
@@ -356,14 +488,100 @@ export interface NginxStatus {
   version: string | null;
   pid: number | null;
   error?: string;
+  /** 1.4.11 additions from GET /api/nginx/status. */
+  owner?: NginxOwner | null;
+  pendingApply?: PendingApply | null;
+}
+
+export interface NginxStartupEntry {
+  kind?: string;
+  file?: string;
+  name?: string;
+  user?: string;
+  path?: string;
+  detail?: string;
+  [key: string]: unknown;
+}
+
+export interface NginxOwner {
+  /** False on Linux / Windows Personal: the service does not own nginx there. */
+  supported?: boolean;
+  managed?: boolean;
+  startWithService?: boolean;
+  running: boolean;
+  pids?: number[];
+  /** service | system | user | none, or null when unknown. */
+  owner?: string | null;
+  ownerName?: string | null;
+  isService?: boolean;
+  startupEntries?: NginxStartupEntry[];
+  fix?: string | null;
+  text?: string;
+  [key: string]: unknown;
+}
+
+/** POST /api/nginx/owner-fix — also used for startup cleanup results. */
+export interface NginxOwnerFixResult {
+  ok?: boolean;
+  enabled?: boolean;
+  saved?: boolean;
+  applied?: boolean;
+  reloaded?: boolean;
+  pendingApply?: PendingApply | null;
+  owner?: NginxOwner | null;
+  moved?: string[];
+  fix?: string | null;
+  message?: string;
+  restored?: boolean;
+  error?: string | null;
+  code?: string;
+}
+
+export interface ServerNameConflictDefinition {
+  file: string;
+  line: number;
+  managed: boolean;
+  legacy: boolean;
+  /** True for the first definition nginx loads for this name/port. */
+  used: boolean;
+}
+
+export interface ServerNameConflict {
+  name: string;
+  port: number;
+  definitions: ServerNameConflictDefinition[];
+  usedFile?: string | null;
+  duplicates?: ServerNameConflictDefinition[];
+}
+
+export interface NginxConflictsResponse {
+  conflicts: ServerNameConflict[];
+}
+
+export interface ConflictResolveResult extends ApplyFields {
+  ok?: boolean;
+  movedTo?: string;
+  reloaded?: boolean;
+  restored?: boolean;
+  fix?: string;
 }
 
 export interface NginxCommandResult {
-  success: boolean;
-  output: string;
-  /** Present on config save / restore answers (1.4.10). */
+  success?: boolean;
+  output?: string | null;
   backupId?: string | null;
   reloaded?: boolean;
+  ok?: boolean;
+  applied?: boolean;
+  saved?: boolean;
+  pendingApply?: PendingApply | null | boolean;
+  code?: string;
+  error?: string | null;
+  message?: string;
+  fix?: string | null;
+  restored?: boolean;
+  details?: string | null;
+  warnings?: string[];
 }
 
 export interface NginxConfig {
@@ -415,6 +633,8 @@ export interface RejectUnknownStatus {
   mode: 'reject_handshake' | 'self_signed' | null;
   conflicts: RejectUnknownConflict[];
   nginxVersion: string | null;
+  /** D.11: true when the catch-all answers the ACME challenge path. */
+  challengePath?: boolean;
   unknownHostsSeen?: UnknownHostsSeen;
   hosts?: UnknownHostEntry[];
   source?: string;
@@ -431,6 +651,17 @@ export interface RejectUnknownResult {
   removed?: boolean;
   distroDefault?: unknown;
   note?: string;
+  /** D.9 applied / pending fields (1.4.11). */
+  saved?: boolean;
+  applied?: boolean;
+  reloaded?: boolean;
+  pendingApply?: PendingApply | null;
+  message?: string;
+  warnings?: string[];
+  restored?: boolean;
+  code?: string;
+  error?: string;
+  fix?: string;
   [key: string]: unknown;
 }
 
@@ -441,6 +672,8 @@ export interface Pm2Info {
   installed: boolean | null;
   version: string | null;
   path: string | null;
+  /** 1.4.11: 'helper' when PM2 runs through the operator helper (where reported). */
+  via?: 'helper' | null;
 }
 
 /** The states `pm2State()` reports in the agent's `service:state` (1.4.9). */
@@ -655,6 +888,39 @@ export interface OperatorConfigAccess {
   reason?: string;
 }
 
+/** 1.4.11 Part A: the Windows Server operator helper state. */
+export interface ServiceOperatorHelper {
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  state: string;
+  version: string | null;
+  expectedVersion: string | null;
+  serviceConnected: boolean;
+  lastError: string | null;
+  fix: string | null;
+  text: string;
+}
+
+export interface OperatorHelperActionResponse {
+  ok?: boolean;
+  action?: string;
+  status?: ServiceOperatorHelper | null;
+  text?: string;
+  code?: string;
+  error?: string;
+  message?: string;
+  command?: string;
+  shell?: string;
+  fix?: string;
+}
+
+export interface OperatorHelperLogs {
+  lines: string[];
+  text: string;
+  note?: string;
+}
+
 export interface ServiceStatus {
   pm2: Pm2Info;
   dev: boolean;
@@ -668,6 +934,10 @@ export interface ServiceStatus {
   operatorConfigAccess?: OperatorConfigAccess | null;
   failingRenewals?: FailingRenewal[];
   pm2Boot?: string | null;
+  /** 1.4.11 additions; absent on older servers. */
+  operatorHelper?: ServiceOperatorHelper | null;
+  nginxOwner?: NginxOwner | null;
+  pendingNginxApply?: PendingApply | null;
 }
 
 export type ServiceAction = 'start' | 'stop' | 'restart';
@@ -696,6 +966,10 @@ export interface Settings {
   sslAutoRenewDaysMax?: number;
   /** Restore the saved PM2 app list on the daemon's first start after a reboot. Absent on older servers. */
   pm2RestoreAfterReboot?: boolean;
+  /** 1.4.11 Windows Server: nginx managed by the background service. */
+  nginxManagedByService?: boolean;
+  /** 1.4.11 Windows Server: start nginx with the service (effective with managed). */
+  nginxStartWithService?: boolean;
   /** Folder new deployed apps are created in. Absent before contract 2.6.0. */
   deployDir?: string;
   deployDirDefault?: string;
@@ -719,6 +993,8 @@ export interface SettingsUpdate {
   sslAutoRenew?: boolean;
   sslAutoRenewDays?: number;
   pm2RestoreAfterReboot?: boolean;
+  nginxManagedByService?: boolean;
+  nginxStartWithService?: boolean;
   /** An absolute path, or '' to go back to the default. */
   deployDir?: string;
   dashboardBindAddress?: string;
@@ -1335,8 +1611,13 @@ export interface ApiErrorPayload {
   mismatches?: unknown[];
   files?: string[];
   details?: unknown;
-  restored?: boolean;
+  /** D.9 / D.11: saved-but-not-applied marker and warnings in error bodies. */
+  pendingApply?: PendingApply | null;
+  saved?: boolean;
+  applied?: boolean;
   reloaded?: boolean;
+  warnings?: string[];
+  restored?: boolean;
   retryAfterSeconds?: number;
   needsSetup?: boolean;
   authMode?: AuthMode;

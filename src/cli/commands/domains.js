@@ -1,16 +1,22 @@
 /**
  * cli/commands/domains.js
  *
- * `ezz domains list | add | edit <name> | enable <name> | disable <name> | delete <name>`
+ * `ezz domains list | add | edit <name> | enable <name> | disable <name> |
+ *  delete <name> | rewrite <name> [--overwrite]`
  *
  * Every call goes through the shared core modules the dashboard uses:
- * domains-db, nginx-apply.writeConfWithTest, cert-usage and nginx-service.
+ * domains-db, nginx-apply.writeConfWithTest / removeConfWithApply /
+ * rewriteDomainConfig / confStatusForDomain, cert-paths and cert-usage.
  * No command here writes or renames an nginx file directly.
  */
 
 import * as domainsDb from '../../core/domains-db.js';
 import * as nginxApply from '../../core/nginx-apply.js';
 import * as certUsage from '../../core/cert-usage.js';
+import {
+  normalizeDomainCertPaths,
+  domainConfHasBackslashPaths,
+} from '../../core/cert-paths.js';
 import { nginxDomainError } from '../../core/nginx-fields.js';
 import { loadConfig } from '../../core/config.js';
 import { getCertExpiry } from '../../core/cert-reader.js';
@@ -30,6 +36,11 @@ function defaults(deps = {}) {
     DOMAIN_DEFAULTS: domainsDb.DOMAIN_DEFAULTS,
     handleHubDomainCommand: domainsDb.handleHubDomainCommand,
     writeConfWithTest: nginxApply.writeConfWithTest,
+    removeConfWithApply: nginxApply.removeConfWithApply,
+    rewriteDomainConfig: nginxApply.rewriteDomainConfig,
+    confStatusForDomain: nginxApply.confStatusForDomain,
+    normalizeDomainCertPaths,
+    domainConfHasBackslashPaths,
     withCertificateLifecycleLock: certUsage.withCertificateLifecycleLock,
     missingCertFiles: certUsage.missingCertFiles,
     CERT_MISSING_HINT: certUsage.CERT_MISSING_HINT,
@@ -63,6 +74,160 @@ function applyErrorResponse(applied, isWindows) {
   return { error: 'nginx config test failed', details: applied.error, output };
 }
 
+// ─── D.9 apply outcome helpers ──────────────────────────────────────────────
+
+function pendingReasonOf(pending) {
+  if (!pending) return null;
+  if (typeof pending === 'string') return pending;
+  return typeof pending === 'object' ? (pending.reason ?? null) : null;
+}
+
+function pendingNoteLines(pending) {
+  const reason = pendingReasonOf(pending) ?? 'reload_failed';
+  const lines = [
+    `Saved changes not applied yet — nginx has not reloaded them (${reason}). Run: ezz nginx reload`,
+  ];
+  const detail = typeof pending === 'object' ? pending?.detail : null;
+  if (detail) {
+    const first = String(detail).split(/\r?\n/)[0].trim();
+    if (first) lines.push(`  ${first.length > 160 ? `${first.slice(0, 160)}…` : first}`);
+  }
+  return lines;
+}
+
+function classifyApply(result) {
+  if (!result) return 'failed';
+  if (result.code === 'reload_failed') return 'reload_failed';
+  if (pendingReasonOf(result.pendingApply) === 'reload_failed') return 'reload_failed';
+  if (result.ok === false) return 'failed';
+  if (result.applied === false) {
+    if (pendingReasonOf(result.pendingApply) === 'nginx_stopped' || result.nginxRunning === false) {
+      return 'nginx_stopped';
+    }
+    if (result.code === 'service_unreachable'
+      || pendingReasonOf(result.pendingApply) === 'service_unreachable'
+      || result.pendingApply) {
+      return 'reload_failed';
+    }
+    return 'nginx_stopped';
+  }
+  return 'applied';
+}
+
+function reloadFailureText(result) {
+  const raw = typeof result?.error === 'string' ? result.error
+    : (typeof result?.applyError === 'string' ? result.applyError : '');
+  if (/^Saved, but nginx did not take it/.test(raw)) return raw;
+  if (raw) return `Saved, but nginx did not take it — reload failed: ${raw}`;
+  const detail = String(result?.output ?? '').trim() || 'nginx reload failed';
+  return `Saved, but nginx did not take it — reload failed: ${detail}`;
+}
+
+function applyFailureMessage(result) {
+  const raw = typeof result?.error === 'string' && result.error
+    ? result.error
+    : 'nginx config test failed';
+  if (/^nginx -t failed:/.test(raw)) return raw;
+  if (result?.testFailed || /nginx rejected/i.test(raw)) return `nginx -t failed: ${raw}`;
+  return raw;
+}
+
+function warningsOf(result) {
+  return Array.isArray(result?.warnings) ? result.warnings : [];
+}
+
+/**
+ * Emits the shared D.9 outcome for add/edit/rewrite/toggle/delete:
+ * applied → "Applied — nginx reloaded"; stopped → saved-not-running (exit 0);
+ * reload failed → exact error + pending note (exit 1, state saved);
+ * test failure → "nginx -t failed: …" + restored note (exit 1).
+ */
+function emitApplyOutcome(kind, result, {
+  io, action, domain, extra = {}, appliedLine, savedLine, backupLines = [], recordOnReloadFailed = false,
+}) {
+  const warnings = warningsOf(result);
+  if (kind === 'applied') {
+    const payload = {
+      ok: true,
+      action,
+      domain,
+      ...extra,
+      saved: result?.saved !== false,
+      applied: true,
+      reloaded: result?.reloaded !== false,
+      pendingApply: result?.pendingApply ?? null,
+      warnings,
+    };
+    return {
+      code: emit(io, 0, payload, [appliedLine, ...backupLines]),
+      recorded: true,
+    };
+  }
+
+  if (kind === 'nginx_stopped') {
+    const pending = result?.pendingApply ?? { reason: 'nginx_stopped' };
+    const payload = {
+      ok: true,
+      action,
+      domain,
+      ...extra,
+      saved: true,
+      applied: false,
+      reloaded: false,
+      pendingApply: pending,
+      warnings,
+    };
+    return {
+      code: emit(io, 0, payload, [
+        savedLine,
+        'Saved; nginx is not running, it will use this when it starts.',
+        ...backupLines,
+      ]),
+      recorded: true,
+    };
+  }
+
+  if (kind === 'reload_failed') {
+    const pending = result?.pendingApply ?? { reason: 'reload_failed' };
+    const message = reloadFailureText(result);
+    const failed = fail(io, message, {
+      action,
+      domain,
+      ...extra,
+      code: 'reload_failed',
+      saved: true,
+      applied: false,
+      reloaded: false,
+      pendingApply: pending,
+      output: result?.output ?? '',
+      warnings,
+      ...(result?.restored !== undefined ? { restored: result.restored === true } : {}),
+    }, pendingNoteLines(pending));
+    return {
+      code: failed.code,
+      recorded: recordOnReloadFailed,
+    };
+  }
+
+  const message = applyFailureMessage(result);
+  const restored = result?.restored === true;
+  const failed = fail(io, message, {
+    action,
+    domain,
+    ...extra,
+    code: result?.code ?? 'apply_failed',
+    saved: false,
+    applied: false,
+    reloaded: false,
+    restored,
+    output: result?.output ?? '',
+    warnings,
+  }, restored ? ['(previous config restored)'] : []);
+  return { code: failed.code, recorded: false };
+}
+
+// ─── list ───────────────────────────────────────────────────────────────────
+
 function printDomainLine(io, d) {
   const ssl = d.ssl?.enabled ? 'HTTPS' : 'HTTP';
   const enabled = d.enabled === false ? 'disabled' : (d.wildcard ? 'wildcard' : 'active');
@@ -85,7 +250,24 @@ async function listDomains(opts, d, io) {
       expiry = info?.expiry ? new Date(info.expiry).toISOString() : null;
       daysLeft = info?.daysLeft ?? null;
     } catch { /* certificate status is decoration; the list still renders */ }
-    return { ...domain, certExpiry: expiry, daysLeft };
+
+    // D.10: the warning comes from the REAL nginx file, never from stored
+    // settings, which may still hold stale backslashes.
+    let sslPathWarning = false;
+    try {
+      sslPathWarning = Boolean(await d.domainConfHasBackslashPaths(domain));
+    } catch { sslPathWarning = false; }
+
+    // D.4: a managed file that differs from the stored settings.
+    let matchesSettings = true;
+    try {
+      const verdict = d.confStatusForDomain(domain);
+      if (verdict && typeof verdict === 'object' && verdict.matchesSettings === false) {
+        matchesSettings = false;
+      }
+    } catch { matchesSettings = true; }
+
+    return { ...domain, certExpiry: expiry, daysLeft, sslPathWarning, matchesSettings };
   }));
   if (io.json) {
     return emit(io, 0, { ok: true, domains: enriched });
@@ -95,9 +277,19 @@ async function listDomains(opts, d, io) {
     return 0;
   }
   io.line('  Domain                           Backend                  Type  SSL   Status    Cert');
-  for (const domain of enriched) printDomainLine(io, domain);
+  for (const domain of enriched) {
+    printDomainLine(io, domain);
+    if (domain.sslPathWarning) {
+      io.line(`    ⚠ nginx file has backslash certificate paths — save the domain to rewrite it with forward slashes`);
+    }
+    if (domain.matchesSettings === false) {
+      io.line(`    ⚠ nginx file does not match settings — ezz domains rewrite ${domain.name}`);
+    }
+  }
   return 0;
 }
+
+// ─── add / edit prompts ─────────────────────────────────────────────────────
 
 async function promptDomainFields({ d, deps, existing = null }) {
   const questions = [];
@@ -161,6 +353,8 @@ async function applyTrial(d, domain, overwrite) {
   }
 }
 
+// ─── add ────────────────────────────────────────────────────────────────────
+
 async function addDomain(opts, d, io) {
   const deps = opts.deps ?? {};
   const flags = opts.flags;
@@ -183,7 +377,7 @@ async function addDomain(opts, d, io) {
   if (args[0]) fields.name = String(args[0]).trim();
 
   const { answers, name, ssl } = fields;
-  const domain = d.createDomain({
+  const created = d.createDomain({
     name,
     port: answers.port,
     backendHost: answers.backendHost,
@@ -193,6 +387,9 @@ async function addDomain(opts, d, io) {
     enabled: true,
     ssl,
   });
+  const domain = typeof d.normalizeDomainCertPaths === 'function'
+    ? d.normalizeDomainCertPaths(created)
+    : created;
 
   const invalid = d.nginxDomainError(domain);
   if (invalid) return fail(io, invalid).code;
@@ -202,7 +399,13 @@ async function addDomain(opts, d, io) {
     const missing = await d.missingCertFiles(domain);
     if (missing) return { ok: false, missing };
     const applied = await d.writeConfWithTest(domain);
-    if (!applied.ok) return { ok: false, applyError: applyErrorResponse(applied, d.isWindows) };
+    if (!applied.ok) {
+      return {
+        ok: false,
+        applied,
+        reloadFailed: applied.code === 'reload_failed',
+      };
+    }
     const domains = d.getDomains();
     domains.push(domain);
     d.saveDomains(domains);
@@ -212,17 +415,42 @@ async function addDomain(opts, d, io) {
   if (!result.ok) {
     if (result.status === 'exists') return fail(io, result.error).code;
     if (result.missing) return certMissingFailure(io, result.missing, d).code;
-    const { error, details, output } = result.applyError;
-    return fail(io, error, { details, output }).code;
+    const applied = result.applied ?? {};
+    const kind = result.reloadFailed ? 'reload_failed' : classifyApply(applied);
+    const emitted = emitApplyOutcome(kind, applied, {
+      io,
+      action: 'add',
+      domain: name,
+      extra: {
+        configFile: applied.confPath ?? domain.configFile ?? null,
+        backupId: applied.backupId ?? null,
+      },
+      appliedLine: `Added domain "${name}". Applied — nginx reloaded`,
+      savedLine: `Added domain "${name}".`,
+      backupLines: applied.backupId ? [`Backup: ${applied.backupId}`] : [],
+    });
+    return emitted.code;
   }
 
-  recordAction(deps, 'domains.add', domain.name);
-  const payload = { ok: true, action: 'add', domain: domain.name, configFile: result.applied.confPath ?? domain.configFile ?? null };
-  return emit(io, 0, payload, [
-    `Added domain "${domain.name}".`,
-    ...(result.applied.backupId ? [`Backup: ${result.applied.backupId}`] : []),
-  ]);
+  const applied = result.applied;
+  const kind = classifyApply(applied);
+  const emitted = emitApplyOutcome(kind, applied, {
+    io,
+    action: 'add',
+    domain: domain.name,
+    extra: {
+      configFile: applied.confPath ?? domain.configFile ?? null,
+      backupId: applied.backupId ?? null,
+    },
+    appliedLine: `Added domain "${domain.name}". Applied — nginx reloaded`,
+    savedLine: `Added domain "${domain.name}".`,
+    backupLines: applied.backupId ? [`Backup: ${applied.backupId}`] : [],
+  });
+  if (emitted.recorded) recordAction(deps, 'domains.add', domain.name);
+  return emitted.code;
 }
+
+// ─── edit ───────────────────────────────────────────────────────────────────
 
 async function editDomain(opts, d, io) {
   const deps = opts.deps ?? {};
@@ -253,7 +481,7 @@ async function editDomain(opts, d, io) {
     throw error;
   }
   const { answers, ssl } = fields;
-  const updated = {
+  const built = {
     ...existing,
     backendHost: answers.backendHost,
     port: Number(answers.port),
@@ -263,6 +491,9 @@ async function editDomain(opts, d, io) {
     ssl: { ...existing.ssl, ...ssl, enabled: Boolean(answers.sslEnabled) },
     updatedAt: new Date().toISOString(),
   };
+  const updated = typeof d.normalizeDomainCertPaths === 'function'
+    ? d.normalizeDomainCertPaths(built)
+    : built;
   const invalid = d.nginxDomainError(updated);
   if (invalid) return fail(io, invalid).code;
 
@@ -292,7 +523,14 @@ async function editDomain(opts, d, io) {
       if (trial.handEdited) return { ok: false, handEdited: trial.handEdited, refusal: true };
     }
     if (!trial.applied?.ok) {
-      return { ok: false, applyError: applyErrorResponse(trial.applied ?? {}, d.isWindows) };
+      if (trial.applied?.code === 'reload_failed') {
+        return { ok: false, applied: trial.applied, reloadFailed: true };
+      }
+      return {
+        ok: false,
+        applied: trial.applied,
+        applyError: applyErrorResponse(trial.applied ?? {}, d.isWindows),
+      };
     }
     const domains = d.getDomains();
     const idx = domains.findIndex((item) => item.name === name);
@@ -309,23 +547,119 @@ async function editDomain(opts, d, io) {
       return fail(io, message, { code: 'hand_edited' }).code;
     }
     if (outcome.missing) return certMissingFailure(io, outcome.missing, d).code;
+    if (outcome.reloadFailed) {
+      const applied = outcome.applied ?? {};
+      const emitted = emitApplyOutcome('reload_failed', applied, {
+        io,
+        action: 'edit',
+        domain: name,
+        extra: {
+          backupId: applied.backupId ?? null,
+          overwritten: hasFlag(flags, 'overwrite') || applied.backupId != null,
+        },
+        appliedLine: `Updated domain "${name}". Applied — nginx reloaded`,
+        savedLine: `Updated domain "${name}".`,
+      });
+      return emitted.code;
+    }
     if (outcome.applyError) {
       const { error, details, output } = outcome.applyError;
-      return fail(io, error, { details, output }).code;
+      const appliedResult = outcome.applied ?? {};
+      return fail(io, error, {
+        action: 'edit',
+        domain: name,
+        code: appliedResult.code ?? 'apply_failed',
+        saved: false,
+        applied: false,
+        reloaded: false,
+        restored: appliedResult.restored === true,
+        output,
+        ...(details ? { details } : {}),
+        warnings: warningsOf(appliedResult),
+      }, appliedResult.restored === true ? ['(previous config restored)'] : []).code;
     }
     return fail(io, outcome.error ?? 'Could not update the domain.').code;
   }
 
-  recordAction(deps, 'domains.edit', name);
-  const payload = {
-    ok: true,
+  const applied = outcome.applied;
+  const backupId = applied.backupId ?? null;
+  const kind = classifyApply(applied);
+  const emitted = emitApplyOutcome(kind, applied, {
+    io,
     action: 'edit',
     domain: name,
-    backupId: outcome.applied.backupId ?? null,
-    overwritten: hasFlag(flags, 'overwrite') || outcome.applied.backupId != null,
-  };
-  return emit(io, 0, payload, [`Updated domain "${name}".${outcome.applied.backupId ? ` Backup: ${outcome.applied.backupId}` : ''}`]);
+    extra: {
+      backupId,
+      overwritten: hasFlag(flags, 'overwrite') || backupId != null,
+    },
+    appliedLine: `Updated domain "${name}". Applied — nginx reloaded`,
+    savedLine: `Updated domain "${name}".`,
+    backupLines: backupId ? [`Backup: ${backupId}`] : [],
+  });
+  if (emitted.recorded) recordAction(deps, 'domains.edit', name);
+  return emitted.code;
 }
+
+// ─── rewrite ────────────────────────────────────────────────────────────────
+
+async function rewriteDomain(opts, d, io) {
+  const deps = opts.deps ?? {};
+  const flags = opts.flags;
+  const args = opts.args ?? [];
+  let name = args[0];
+  if (!name) {
+    if (!isInteractive(deps) && typeof deps.prompt !== 'function') {
+      return fail(io, 'Name the domain to rewrite: ezz domains rewrite <name>').code;
+    }
+    const domains = d.getDomains();
+    if (!domains || domains.length === 0) return fail(io, 'No domains to rewrite.').code;
+    name = await askList('Select domain to rewrite:', domains.map((item) => item.name), { deps });
+  }
+
+  let result;
+  try {
+    result = await d.rewriteDomainConfig(name, { overwrite: hasFlag(flags, 'overwrite') });
+  } catch (error) {
+    if (error?.code === 'hand_edited') {
+      const message = `${error.message} Re-run with --overwrite to keep the manual version as a backup and write the generated config.`;
+      return fail(io, message, { action: 'rewrite', domain: name, code: 'hand_edited' }).code;
+    }
+    return fail(io, error?.message ?? String(error), { action: 'rewrite', domain: name }).code;
+  }
+
+  const kind = classifyApply(result);
+  const extra = {
+    backupId: result?.backupId ?? null,
+    ...(result?.diff !== undefined ? { diff: result.diff ?? null } : {}),
+  };
+  if (kind === 'failed') {
+    return fail(io, result?.error ?? 'Could not rewrite the nginx config.', {
+      action: 'rewrite',
+      domain: name,
+      ...extra,
+      code: result?.code ?? 'rewrite_failed',
+      saved: false,
+      applied: false,
+      reloaded: false,
+      restored: result?.restored === true,
+      output: result?.output ?? '',
+      warnings: warningsOf(result),
+    }, result?.restored === true ? ['(previous config restored)'] : []).code;
+  }
+  const emitted = emitApplyOutcome(kind, result, {
+    io,
+    action: 'rewrite',
+    domain: name,
+    extra,
+    appliedLine: `Rewrote domain "${name}" from settings. Applied — nginx reloaded`,
+    savedLine: `Rewrote domain "${name}" from settings.`,
+    backupLines: result?.backupId ? [`Backup: ${result.backupId}`] : [],
+  });
+  if (emitted.recorded) recordAction(deps, 'domains.rewrite', name);
+  return emitted.code;
+}
+
+// ─── enable / disable ───────────────────────────────────────────────────────
 
 async function toggleDomain(opts, d, io, action) {
   const deps = opts.deps ?? {};
@@ -358,10 +692,22 @@ async function toggleDomain(opts, d, io, action) {
       : (result?.error ?? `Could not ${action} the domain.`);
     return fail(io, message, result ?? {}).code;
   }
-  recordAction(deps, `domains.${action}`, name);
-  const payload = { ok: true, action, domain: name, enabled: wantEnabled };
-  return emit(io, 0, payload, [`Domain "${name}" ${wantEnabled ? 'enabled' : 'disabled'}.`]);
+  const kind = classifyApply(result);
+  const extra = { enabled: result.enabled ?? wantEnabled };
+  const emitted = emitApplyOutcome(kind, result, {
+    io,
+    action,
+    domain: name,
+    extra,
+    appliedLine: `Domain "${name}" ${wantEnabled ? 'enabled' : 'disabled'}. Applied — nginx reloaded`,
+    savedLine: `Domain "${name}" ${wantEnabled ? 'enabled' : 'disabled'}.`,
+    recordOnReloadFailed: true,
+  });
+  if (emitted.recorded) recordAction(deps, `domains.${action}`, name);
+  return emitted.code;
 }
+
+// ─── delete ─────────────────────────────────────────────────────────────────
 
 async function deleteDomain(opts, d, io) {
   const deps = opts.deps ?? {};
@@ -393,11 +739,32 @@ async function deleteDomain(opts, d, io) {
     const message = result?.error?.includes('not found')
       ? `Domain not found: ${name}`
       : (result?.error ?? 'Failed to delete the domain.');
-    return fail(io, message, result ?? {}).code;
+    return fail(io, message, {
+      ...(result ?? {}),
+      action: 'delete',
+      domain: name,
+      code: result?.code ?? 'delete_failed',
+      restored: result?.restored === true,
+    }, result?.restored === true ? ['(previous config restored)'] : []).code;
   }
-  recordAction(deps, 'domains.delete', name);
-  const payload = { ok: true, action: 'delete', domain: name, deleted: name };
-  return emit(io, 0, payload, [`Domain "${name}" deleted.`]);
+
+  const kind = classifyApply(result);
+  const extra = {
+    deleted: result.domain ?? name,
+    ...(result.directory !== undefined ? { directory: result.directory ?? null } : {}),
+    ...(Array.isArray(result.changedDomains) ? { changedDomains: result.changedDomains } : {}),
+  };
+  const emitted = emitApplyOutcome(kind, result, {
+    io,
+    action: 'delete',
+    domain: name,
+    extra,
+    appliedLine: `Domain "${name}" deleted. Applied — nginx reloaded`,
+    savedLine: `Domain "${name}" deleted.`,
+    recordOnReloadFailed: true,
+  });
+  if (emitted.recorded) recordAction(deps, 'domains.delete', name);
+  return emitted.code;
 }
 
 export async function domainsCommand(action, args = [], opts = {}) {
@@ -405,11 +772,11 @@ export async function domainsCommand(action, args = [], opts = {}) {
   const io = makeIo(opts);
   const flags = opts.flags ?? new Set();
   const yes = hasFlag(flags, 'yes');
-  const writeActions = new Set(['add', 'edit', 'enable', 'disable', 'delete']);
+  const writeActions = new Set(['add', 'edit', 'enable', 'disable', 'delete', 'rewrite']);
 
-  if (!['list', 'add', 'edit', 'enable', 'disable', 'delete'].includes(action)) {
+  if (!['list', 'add', 'edit', 'enable', 'disable', 'delete', 'rewrite'].includes(action)) {
     const f = fail(io, `Unknown domains action: ${action}`, {}, [
-      'Available: list, add, edit <name>, enable <name>, disable <name>, delete <name>',
+      'Available: list, add, edit <name>, enable <name>, disable <name>, delete <name>, rewrite <name>',
     ]);
     return f.code;
   }
@@ -437,6 +804,7 @@ export async function domainsCommand(action, args = [], opts = {}) {
       case 'disable':
         return await toggleDomain({ ...opts, args, flags, deps: opts.deps ?? {} }, d, io, action);
       case 'delete': return await deleteDomain({ ...opts, args, flags, deps: opts.deps ?? {} }, d, io);
+      case 'rewrite': return await rewriteDomain({ ...opts, args, flags, deps: opts.deps ?? {} }, d, io);
       default: return 1;
     }
   } catch (error) {

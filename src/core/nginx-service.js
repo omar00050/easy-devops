@@ -13,6 +13,8 @@ import {
   getNginxExe,
   nginxTestCmd,
   nginxServiceReloadCmd,
+  nginxIsRunningCmd,
+  isNginxRunning,
   combineOutput,
   isNginxTestOk,
   nginxLogPath,
@@ -21,6 +23,13 @@ import {
 import { completeLogLines, readBoundedTailSync } from './service/logTail.js';
 import { backupFile, listBackups, readBackup, writeExact, snapshotFiles } from './nginxBackups.js';
 import { unifiedDiff } from './textDiff.js';
+import { setPendingApply, clearPendingApply, reloadFailureMeansNginxStopped } from './nginx-pending.js';
+import {
+  runNginxControl,
+  describeNginxAccessDenied,
+  describeNginxAccessDeniedFor,
+  resolveNginxOwnerForDiagnosis,
+} from './nginx-owner.js';
 
 // ─── Error Types ──────────────────────────────────────────────────────────────
 
@@ -135,66 +144,114 @@ export function validateFilename(filename) {
   }
 }
 
+function extractWarnings(output) {
+  return String(output ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /\[warn\]/i.test(line));
+}
+
 function normalizeTestResult(result) {
+  let base;
   if (result && typeof result === 'object') {
     if (typeof result.ok === 'boolean') {
-      return { ok: result.ok, output: String(result.output ?? '') };
+      base = { ok: result.ok, output: String(result.output ?? '') };
+    } else if (typeof result.success === 'boolean' || 'stdout' in result || 'stderr' in result) {
+      base = { ok: isNginxTestOk(result), output: combineOutput(result) };
+    } else {
+      base = { ok: Boolean(result), output: '' };
     }
-    if (typeof result.success === 'boolean' || 'stdout' in result || 'stderr' in result) {
-      return { ok: isNginxTestOk(result), output: combineOutput(result) };
-    }
+  } else {
+    base = { ok: Boolean(result), output: '' };
   }
-  return { ok: Boolean(result), output: '' };
+  return { ...base, warnings: extractWarnings(base.output) };
 }
 
 function normalizeReloadResult(result) {
+  let base;
   if (result && typeof result === 'object') {
     if (typeof result.ok === 'boolean') {
-      return { ok: result.ok, output: String(result.output ?? '') };
-    }
-    if (typeof result.success === 'boolean') {
-      return {
+      base = { ok: result.ok, output: String(result.output ?? '') };
+    } else if (typeof result.success === 'boolean') {
+      base = {
         ok: result.success,
         output: String(result.output ?? combineOutput(result)),
       };
+    } else {
+      base = { ok: Boolean(result), output: '' };
     }
+  } else {
+    base = { ok: Boolean(result), output: '' };
   }
-  return { ok: Boolean(result), output: '' };
+  return { ...base, warnings: extractWarnings(base.output) };
+}
+
+async function rewriteReloadAccessDenied(output, deps = {}) {
+  const text = String(output ?? '');
+  if (!/Access is denied|OpenEvent\(.*\) failed/i.test(text)) return text;
+  if (/is owned by .*not the Easy DevOps service/.test(text) && /one-click owner fix/.test(text)) return text;
+  let owner = deps?.owner ?? deps?.nginxOwner ?? null;
+  if (owner === null || owner === undefined) {
+    try { owner = await resolveNginxOwnerForDiagnosis({ deps }); } catch { owner = null; }
+  }
+  return describeNginxAccessDenied(text, owner) ?? text;
+}
+
+async function finishReloadResult(normalized, deps = {}) {
+  let result = normalized;
+  if (!result.ok) {
+    const rewritten = await rewriteReloadAccessDenied(result.output, deps);
+    if (rewritten !== result.output) result = { ...result, output: rewritten, accessDenied: true };
+    return { ...result, warnings: extractWarnings(result.output) };
+  }
+  try { clearPendingApply({ dataDir: deps?.dataDir }); } catch { /* clearing never fails a reload */ }
+  return { ...result, warnings: extractWarnings(result.output) };
 }
 
 /**
  * Runs `nginx -t` for a prefix. `deps.test` (or `deps.run`) is injectable so
  * tests can drive every accept/reject branch without a real nginx.
- * @returns {Promise<{ ok: boolean, output: string }>}
+ * @returns {Promise<{ ok: boolean, output: string, warnings: string[] }>}
  */
 export async function runNginxTest(nginxDir, deps = {}) {
+  const routed = await runNginxControl('test', { deps });
+  if (routed) {
+    const normalized = normalizeTestResult(routed);
+    return {
+      ...normalized,
+      ...(routed.code ? { code: routed.code } : {}),
+      ...(routed.fix ? { fix: routed.fix } : {}),
+    };
+  }
   if (typeof deps?.test === 'function') {
     return normalizeTestResult(await deps.test(nginxDir, deps));
   }
   const runner = typeof deps?.run === 'function' ? deps.run : run;
-  // Linux: the full path, as in 1.4.9 — a systemd service's PATH may not
-  // include /usr/sbin. A test run without sudo rights gets the same plain
-  // explanation as before.
-  const cmd = isWindows ? nginxTestCmd(nginxDir) : `${await findNginxPath()} -t`;
+  const cmd = isWindows ? nginxTestCmd(nginxDir) : `${await findNginxPath(runner)} -t`;
   const result = await runner(cmd, { cwd: nginxDir });
-  const output = !isWindows && isSudoPermissionError(result) ? SUDO_PERMISSION_MSG : combineOutput(result);
-  return { ok: isNginxTestOk(result), output };
+  const rawOutput = combineOutput(result);
+  const output = !isWindows && isSudoPermissionError(result) ? SUDO_PERMISSION_MSG : rawOutput;
+  const ok = result?.success === true
+    || (!isWindows && rawOutput.includes('syntax is ok') && !rawOutput.includes('[emerg]'));
+  return { ok, output, warnings: extractWarnings(output) };
 }
 
 /**
  * Reloads nginx through the existing reload() path. `deps.reload` is injectable
  * for tests.
- * @returns {Promise<{ ok: boolean, output: string }>}
+ * @returns {Promise<{ ok: boolean, output: string, warnings: string[] }>}
  */
 export async function runNginxReload(nginxDir, deps = {}) {
+  const routed = await runNginxControl('reload', { deps });
+  if (routed) return finishReloadResult(normalizeReloadResult(routed), deps);
   if (typeof deps?.reload === 'function') {
-    return normalizeReloadResult(await deps.reload(nginxDir, deps));
+    return finishReloadResult(normalizeReloadResult(await deps.reload(nginxDir, deps)), deps);
   }
   if (typeof deps?.run === 'function') {
     const result = await deps.run(nginxServiceReloadCmd(nginxDir), { cwd: nginxDir });
-    return normalizeReloadResult(result);
+    return finishReloadResult(normalizeReloadResult(result), deps);
   }
-  return normalizeReloadResult(await reload());
+  return finishReloadResult(normalizeReloadResult(await reload(deps)), deps);
 }
 
 function backupOptions(reason, deps = {}) {
@@ -238,8 +295,8 @@ function isSudoPermissionError(result) {
   );
 }
 
-async function findNginxPath() {
-  const result = await run('which nginx');
+async function findNginxPath(runner = run) {
+  const result = await runner('which nginx');
   if (result.success && result.stdout.trim()) {
     return result.stdout.trim().split('\n')[0].trim();
   }
@@ -247,11 +304,42 @@ async function findNginxPath() {
 }
 
 /** Checks if nginx is installed and throws NginxNotFoundError if not. */
-async function assertNginxInstalled(nginxExe) {
-  const versionResult = await run(`${nginxExe} -v`);
+async function assertNginxInstalled(nginxExe, runner = run) {
+  const versionResult = await runner(`${nginxExe} -v`);
   if (!versionResult.success && !versionResult.stderr.includes('nginx/')) {
     throw new NginxNotFoundError('nginx binary not found');
   }
+}
+
+async function nginxRunningForDeps(deps = {}) {
+  const source = deps?.nginxRunning;
+  if (typeof source === 'function') {
+    try {
+      const value = await source(deps);
+      if (value === undefined || value === null) return true;
+      return Boolean(value);
+    } catch {
+      return true;
+    }
+  }
+  if (source !== undefined && source !== null) return Boolean(source);
+  if (process.env.EZ_TEST === '1' && typeof deps?.run !== 'function') return true;
+  try {
+    const runner = typeof deps?.run === 'function' ? deps.run : run;
+    const result = await runner(nginxIsRunningCmd());
+    return Boolean(isNginxRunning(result));
+  } catch {
+    return true;
+  }
+}
+
+function routedResult(routed) {
+  return {
+    success: routed.ok === true,
+    output: routed.output,
+    ...(routed.code ? { code: routed.code } : {}),
+    ...(routed.fix ? { fix: routed.fix } : {}),
+  };
 }
 
 // ─── US1: Status ──────────────────────────────────────────────────────────────
@@ -293,29 +381,50 @@ export async function getStatus() {
 
 // ─── US2: Control ─────────────────────────────────────────────────────────────
 
-export async function reload() {
+export async function reload(deps = {}) {
+  const routed = await runNginxControl('reload', { deps });
+  if (routed) {
+    const result = routedResult(routed);
+    if (result.success) {
+      try { clearPendingApply({ dataDir: deps?.dataDir }); } catch { /* clearing never fails a reload */ }
+    } else {
+      result.output = await rewriteReloadAccessDenied(result.output, deps);
+    }
+    const warnings = extractWarnings(result.output);
+    return { ...result, ...(warnings.length ? { warnings } : {}) };
+  }
   const nginxDir = getNginxDir();
   const nginxExe = getNginxExe(nginxDir);
-  await assertNginxInstalled(nginxExe);
+  const runner = typeof deps?.run === 'function' ? deps.run : run;
+  await assertNginxInstalled(nginxExe, runner);
 
   const result = isWindows
-    ? await run(`${nginxExe} -s reload`, { cwd: nginxDir, timeout: 15000 })
-    : await run('sudo -n /usr/bin/systemctl reload nginx');
+    ? await runner(`${nginxExe} -s reload`, { cwd: nginxDir, timeout: 15000 })
+    : await runner('sudo -n /usr/bin/systemctl reload nginx');
   if (!result.success && !isWindows && isSudoPermissionError(result)) {
     return { success: false, output: SUDO_PERMISSION_MSG };
   }
-  return { success: result.success, output: combineOutput(result) || '' };
+  let output = combineOutput(result) || '';
+  if (!result.success) {
+    output = await rewriteReloadAccessDenied(output, deps);
+  } else {
+    try { clearPendingApply({ dataDir: deps?.dataDir }); } catch { /* clearing never fails a reload */ }
+  }
+  return { success: result.success, output };
 }
 
-export async function restart() {
+export async function restart(deps = {}) {
+  const routed = await runNginxControl('restart', { deps });
+  if (routed) return routedResult(routed);
   const nginxDir = getNginxDir();
   const nginxExe = getNginxExe(nginxDir);
-  await assertNginxInstalled(nginxExe);
+  const runner = typeof deps?.run === 'function' ? deps.run : run;
+  await assertNginxInstalled(nginxExe, runner);
 
   if (isWindows) {
-    const stopResult = await run('taskkill /f /IM nginx.exe');
+    const stopResult = await runner('taskkill /f /IM nginx.exe');
     await new Promise(resolve => setTimeout(resolve, 2000));
-    const startResult = await run(nginxExe, { cwd: nginxDir, timeout: 15000 });
+    const startResult = await runner(nginxExe, { cwd: nginxDir, timeout: 15000 });
     const output = [combineOutput(stopResult), combineOutput(startResult)]
       .filter(Boolean)
       .join('\n')
@@ -323,17 +432,20 @@ export async function restart() {
     return { success: startResult.success, output };
   }
 
-  const result = await run('sudo -n /usr/bin/systemctl restart nginx');
+  const result = await runner('sudo -n /usr/bin/systemctl restart nginx');
   if (!result.success && isSudoPermissionError(result)) {
     return { success: false, output: SUDO_PERMISSION_MSG };
   }
   return { success: result.success, output: combineOutput(result) || '' };
 }
 
-export async function start() {
+export async function start(deps = {}) {
+  const routed = await runNginxControl('start', { deps });
+  if (routed) return routedResult(routed);
   const nginxDir = getNginxDir();
   const nginxExe = getNginxExe(nginxDir);
-  await assertNginxInstalled(nginxExe);
+  const runner = typeof deps?.run === 'function' ? deps.run : run;
+  await assertNginxInstalled(nginxExe, runner);
 
   // Ensure required directories exist on Windows
   if (isWindows) {
@@ -343,10 +455,10 @@ export async function start() {
 
   // Test config before starting
   await ensureNginxInclude(nginxDir);
-  const nginxPath = isWindows ? null : await findNginxPath();
+  const nginxPath = isWindows ? null : await findNginxPath(runner);
   const testResult = isWindows
-    ? await run(nginxTestCmd(nginxDir), { cwd: nginxDir })
-    : await run(`${nginxPath} -t`);
+    ? await runner(nginxTestCmd(nginxDir), { cwd: nginxDir })
+    : await runner(`${nginxPath} -t`);
   if (!isNginxTestOk(testResult)) {
     return {
       success: false,
@@ -358,9 +470,9 @@ export async function start() {
   if (isWindows) {
     const confPath = path.join(nginxDir, 'conf', 'nginx.conf');
     const startCmd = `Start-Process -FilePath ${powerShellLiteral(path.join(nginxDir, 'nginx.exe'))} -ArgumentList @('-c', ${powerShellLiteral(confPath)}) -WorkingDirectory ${powerShellLiteral(nginxDir)} -WindowStyle Hidden`;
-    await run(startCmd, { cwd: nginxDir, timeout: 10000 });
+    await runner(startCmd, { cwd: nginxDir, timeout: 10000 });
   } else {
-    const result = await run('sudo -n /usr/bin/systemctl start nginx');
+    const result = await runner('sudo -n /usr/bin/systemctl start nginx');
     if (!result.success) {
       return { success: false, output: isSudoPermissionError(result) ? SUDO_PERMISSION_MSG : combineOutput(result) || '' };
     }
@@ -371,10 +483,10 @@ export async function start() {
 
   let running = false;
   if (isWindows) {
-    const check = await run('tasklist /FI "IMAGENAME eq nginx.exe" /NH');
+    const check = await runner('tasklist /FI "IMAGENAME eq nginx.exe" /NH');
     running = check.success && check.stdout.toLowerCase().includes('nginx.exe');
   } else {
-    const check = await run('systemctl is-active nginx');
+    const check = await runner('systemctl is-active nginx');
     running = check.stdout.trim() === 'active';
   }
 
@@ -392,14 +504,17 @@ export async function start() {
   };
 }
 
-export async function stop() {
+export async function stop(deps = {}) {
+  const routed = await runNginxControl('stop', { deps });
+  if (routed) return routedResult(routed);
   const nginxDir = getNginxDir();
   const nginxExe = getNginxExe(nginxDir);
-  await assertNginxInstalled(nginxExe);
+  const runner = typeof deps?.run === 'function' ? deps.run : run;
+  await assertNginxInstalled(nginxExe, runner);
 
   const result = isWindows
-    ? await run('taskkill /f /IM nginx.exe')
-    : await run('sudo -n /usr/bin/systemctl stop nginx');
+    ? await runner('taskkill /f /IM nginx.exe')
+    : await runner('sudo -n /usr/bin/systemctl stop nginx');
 
   if (!result.success && !isWindows && isSudoPermissionError(result)) {
     return { success: false, output: SUDO_PERMISSION_MSG };
@@ -409,21 +524,33 @@ export async function stop() {
 
 // ─── US3: Test Config ─────────────────────────────────────────────────────────
 
-export async function test() {
+export async function test(deps = {}) {
+  const routed = await runNginxControl('test', { deps });
+  if (routed) {
+    const output = routed.output;
+    return {
+      success: routed.ok === true,
+      output,
+      warnings: extractWarnings(output),
+      ...(routed.code ? { code: routed.code } : {}),
+      ...(routed.fix ? { fix: routed.fix } : {}),
+    };
+  }
   const nginxDir = getNginxDir();
   const nginxExe = getNginxExe(nginxDir);
-  await assertNginxInstalled(nginxExe);
+  const runner = typeof deps?.run === 'function' ? deps.run : run;
+  await assertNginxInstalled(nginxExe, runner);
 
   await ensureNginxInclude(nginxDir);
-  const nginxPath = isWindows ? null : await findNginxPath();
+  const nginxPath = isWindows ? null : await findNginxPath(runner);
   const result = isWindows
-    ? await run(nginxTestCmd(nginxDir), { cwd: nginxDir })
-    : await run(`${nginxPath} -t`);
+    ? await runner(nginxTestCmd(nginxDir), { cwd: nginxDir })
+    : await runner(`${nginxPath} -t`);
   if (!result.success && !isWindows && isSudoPermissionError(result)) {
-    return { success: false, output: SUDO_PERMISSION_MSG };
+    return { success: false, output: SUDO_PERMISSION_MSG, warnings: extractWarnings(SUDO_PERMISSION_MSG) };
   }
   const output = combineOutput(result);
-  return { success: isNginxTestOk(result), output };
+  return { success: isNginxTestOk(result), output, warnings: extractWarnings(output) };
 }
 
 // ─── US4: Config File Management ──────────────────────────────────────────────
@@ -451,9 +578,10 @@ export async function getConfig(filename) {
 
 /**
  * Saves an nginx config file safely: backup first, write, nginx -t, reload.
- * On a failed test or reload the previous bytes are restored exactly (a new
- * file is removed). Throws NginxConfigError when nginx rejects the result or
- * the reload fails.
+ * D.9: a failed test restores the previous bytes exactly; a passed test whose
+ * reload fails keeps the tested file and writes the pending marker; a stopped
+ * nginx writes the file without reloading. Throws NginxConfigError on a failed
+ * test or reload.
  *
  * @param {string} filename
  * @param {string} content
@@ -484,28 +612,83 @@ export async function saveConfig(filename, content, { reload: shouldReload = tru
     restoreSnapshot(snapshot);
     const output = tested.output || '(no output)';
     throw new NginxConfigError([
-      `nginx rejected the configuration in ${confPath}. The previous version was restored.`,
-      'Fix the error shown below and save again.',
-      '',
-      output,
+      `nginx -t failed: ${output}`,
+      `The previous version of ${confPath} was restored.`,
+      'Fix the error shown above and save again.',
     ].join('\n'));
   }
+  const warnings = tested?.warnings ?? [];
 
   if (!shouldReload) {
-    return { success: true, output: tested.output, backupId, reloaded: false };
+    return {
+      success: true, output: tested.output, backupId, reloaded: false,
+      applied: false, saved: true, warnings, pendingApply: null,
+    };
+  }
+
+  const running = await nginxRunningForDeps(deps);
+  if (!running) {
+    setPendingApply({ reason: 'nginx_stopped', files: [confPath], dataDir: deps?.dataDir });
+    return {
+      success: true,
+      output: tested.output,
+      backupId,
+      applied: false,
+      saved: true,
+      reloaded: false,
+      nginxRunning: false,
+      pendingApply: { reason: 'nginx_stopped' },
+      warnings,
+      message: 'Saved; nginx is not running, it will use this when it starts',
+    };
   }
 
   const reloaded = await runNginxReload(nginxDir, deps);
   if (!reloaded.ok) {
-    const restoreResult = restoreSnapshot(snapshot);
-    const recheck = await runNginxTest(nginxDir, deps);
-    const again = await runNginxReload(nginxDir, deps);
-    throw new NginxConfigError(
-      reloadFailureMessage(confPath, tested.output, reloaded, restoreResult, recheck, again),
-    );
+    const reloadOutput = String(reloaded.output ?? '');
+    if (reloadFailureMeansNginxStopped(reloadOutput)) {
+      setPendingApply({ reason: 'nginx_stopped', files: [confPath], dataDir: deps?.dataDir });
+      return {
+        success: true,
+        output: tested.output,
+        backupId,
+        applied: false,
+        saved: true,
+        reloaded: false,
+        nginxRunning: false,
+        pendingApply: { reason: 'nginx_stopped' },
+        warnings,
+        message: 'Saved; nginx is not running, it will use this when it starts',
+      };
+    }
+    markPendingReloadFailed({ detail: reloadOutput, files: [confPath], dataDir: deps?.dataDir });
+    const err = new NginxConfigError(`Saved, but nginx did not take it — reload failed: ${reloadOutput || '(no output)'}`);
+    err.code = 'reload_failed';
+    err.saved = true;
+    err.restored = false;
+    err.applied = false;
+    err.reloaded = false;
+    err.pendingApply = true;
+    err.reloadOutput = reloadOutput;
+    throw err;
   }
 
-  return { success: true, output: tested.output, backupId, reloaded: true };
+  try { clearPendingApply({ dataDir: deps?.dataDir }); } catch { /* clearing never fails a reload */ }
+  return {
+    success: true,
+    output: tested.output,
+    backupId,
+    applied: true,
+    saved: true,
+    reloaded: true,
+    nginxRunning: true,
+    pendingApply: null,
+    warnings,
+  };
+}
+
+function markPendingReloadFailed({ detail, files, dataDir }) {
+  setPendingApply({ reason: 'reload_failed', detail, files, dataDir });
 }
 
 /**
@@ -573,8 +756,9 @@ export function listConfigBackups(filename, { deps = {} } = {}) {
 
 /**
  * Restores a stored backup: backs up the current file first, writes the
- * backup's exact bytes, tests and reloads. Any failure restores the previous
- * bytes and re-tests/reloads before throwing.
+ * backup's exact bytes, tests and reloads. D.9: a failed test restores the
+ * previous bytes; a passed test whose reload fails keeps the restored backup
+ * file and writes the pending marker.
  */
 export async function restoreConfigBackup(filename, id, { reload: shouldReload = true, deps = {} } = {}) {
   validateFilename(filename);
@@ -601,28 +785,79 @@ export async function restoreConfigBackup(filename, id, { reload: shouldReload =
     restoreSnapshot(snapshot);
     const output = tested.output || '(no output)';
     throw new NginxConfigError([
+      `nginx -t failed: ${output}`,
       `nginx rejected the restored configuration for ${confPath}. The previous version was put back.`,
       'Choose a different backup or fix the config file by hand.',
-      '',
-      output,
     ].join('\n'));
   }
+  const warnings = tested?.warnings ?? [];
 
   if (!shouldReload) {
-    return { success: true, output: tested.output, backupId, reloaded: false };
+    return {
+      success: true, output: tested.output, backupId, reloaded: false,
+      applied: false, saved: true, warnings, pendingApply: null,
+    };
+  }
+
+  const running = await nginxRunningForDeps(deps);
+  if (!running) {
+    setPendingApply({ reason: 'nginx_stopped', files: [confPath], dataDir: deps?.dataDir });
+    return {
+      success: true,
+      output: tested.output,
+      backupId,
+      applied: false,
+      saved: true,
+      reloaded: false,
+      nginxRunning: false,
+      pendingApply: { reason: 'nginx_stopped' },
+      warnings,
+      message: 'Saved; nginx is not running, it will use this when it starts',
+    };
   }
 
   const reloaded = await runNginxReload(nginxDir, deps);
   if (!reloaded.ok) {
-    const restoreResult = restoreSnapshot(snapshot);
-    const recheck = await runNginxTest(nginxDir, deps);
-    const again = await runNginxReload(nginxDir, deps);
-    throw new NginxConfigError(
-      reloadFailureMessage(confPath, tested.output, reloaded, restoreResult, recheck, again),
-    );
+    const reloadOutput = String(reloaded.output ?? '');
+    if (reloadFailureMeansNginxStopped(reloadOutput)) {
+      setPendingApply({ reason: 'nginx_stopped', files: [confPath], dataDir: deps?.dataDir });
+      return {
+        success: true,
+        output: tested.output,
+        backupId,
+        applied: false,
+        saved: true,
+        reloaded: false,
+        nginxRunning: false,
+        pendingApply: { reason: 'nginx_stopped' },
+        warnings,
+        message: 'Saved; nginx is not running, it will use this when it starts',
+      };
+    }
+    markPendingReloadFailed({ detail: reloadOutput, files: [confPath], dataDir: deps?.dataDir });
+    const err = new NginxConfigError(`Saved, but nginx did not take it — reload failed: ${reloadOutput || '(no output)'}`);
+    err.code = 'reload_failed';
+    err.saved = true;
+    err.restored = false;
+    err.applied = false;
+    err.reloaded = false;
+    err.pendingApply = true;
+    err.reloadOutput = reloadOutput;
+    throw err;
   }
 
-  return { success: true, output: tested.output, backupId, reloaded: true };
+  try { clearPendingApply({ dataDir: deps?.dataDir }); } catch { /* clearing never fails a reload */ }
+  return {
+    success: true,
+    output: tested.output,
+    backupId,
+    applied: true,
+    saved: true,
+    reloaded: true,
+    nginxRunning: true,
+    pendingApply: null,
+    warnings,
+  };
 }
 
 // ─── US5: Logs ────────────────────────────────────────────────────────────────

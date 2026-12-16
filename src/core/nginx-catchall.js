@@ -22,7 +22,14 @@ import path from 'path';
 import crypto from 'crypto';
 
 import { loadConfig, saveConfig } from './config.js';
-import { getDataDir, isWindows, isNginxTestOk, nginxLogPath } from './platform.js';
+import {
+  getDataDir,
+  isWindows,
+  isNginxTestOk,
+  nginxLogPath,
+  nginxIsRunningCmd,
+  isNginxRunning,
+} from './platform.js';
 import {
   CATCHALL_FILENAME,
   CATCHALL_LOG_FORMAT_NAME,
@@ -31,10 +38,15 @@ import {
   findDefaultServers,
   getConfDDir,
   ensureNginxInclude,
+  DEFAULT_ACME_CHALLENGE_PORT,
+  hasChallengeLocation,
 } from './nginx-conf-generator.js';
 import * as nginxService from './nginx-service.js';
 import { backupFile, backupRoot, writeExact } from './nginxBackups.js';
 import { renameWithRetry } from './atomicState.js';
+import { markReloadFailed, markNginxStopped, markReloadOk } from './nginx-apply.js';
+import { describeNginxAccessDeniedFor, resolveNginxOwnerForDiagnosis } from './nginx-owner.js';
+import { run as shellRun } from './shell.js';
 
 const ROOT_FIX = 'Remove the other default_server listener from that file and run `ezz nginx reject-unknown on` again.';
 const ROLLBACK_FIX = 'nginx was left with its previous configuration. Fix the reported problem and try again.';
@@ -157,12 +169,68 @@ function resolveContext(deps = {}) {
     readConfig,
     writeConfig,
     version,
-    test: async () => (typeof deps.test === 'function' ? deps.test() : nginxService.test()),
-    reload: async () => (typeof deps.reload === 'function' ? deps.reload() : nginxService.reload()),
+    test: async () => (typeof deps.test === 'function'
+      ? deps.test()
+      : nginxService.runNginxTest(nginxDir, deps)),
+    reload: async () => (typeof deps.reload === 'function' ? deps.reload() : nginxService.reload(deps)),
     backup: (file, options) => (typeof deps.backupFile === 'function'
       ? deps.backupFile(file, options)
       : backupFile(file, options)),
   };
+}
+
+function testPassed(result) {
+  if (result === true) return true;
+  if (!result) return false;
+  if (result.ok === true || result.success === true) return true;
+  return isNginxTestOk(result);
+}
+
+function reloadPassed(result) {
+  return result === true || result?.success === true || result?.ok === true;
+}
+
+async function catchAllNginxRunning(deps = {}) {
+  const source = deps?.nginxRunning;
+  if (typeof source === 'function') {
+    try {
+      const value = await source(deps);
+      return value === undefined || value === null ? true : Boolean(value);
+    } catch {
+      return true;
+    }
+  }
+  if (source !== undefined && source !== null) return Boolean(source);
+  if (typeof deps?.run === 'function') {
+    try {
+      const result = await deps.run(nginxIsRunningCmd());
+      return Boolean(isNginxRunning(result));
+    } catch {
+      return true;
+    }
+  }
+  // Under the test guard without an injected probe, assume nginx is running so
+  // existing fake-nginx tests keep exercising the reload path. Tests for the
+  // stopped path inject deps.nginxRunning or deps.run.
+  if (process.env.EZ_TEST === '1') return true;
+  try {
+    const result = await shellRun(nginxIsRunningCmd());
+    return Boolean(isNginxRunning(result));
+  } catch {
+    return true;
+  }
+}
+
+async function describeReloadOutput(output, deps = {}) {
+  const text = String(output ?? '');
+  if (!/Access is denied|OpenEvent\(.*\) failed/i.test(text)) return text;
+  if (/is owned by .*not the Easy DevOps service/.test(text) && /one-click owner fix/.test(text)) return text;
+  let owner = deps?.owner ?? deps?.nginxOwner ?? null;
+  if (owner === null || owner === undefined) {
+    try { owner = await resolveNginxOwnerForDiagnosis({ deps }); } catch { owner = null; }
+  }
+  const described = describeNginxAccessDeniedFor(text, { deps, owner });
+  return (await described) ?? text;
 }
 
 // ─── Conflict scan ────────────────────────────────────────────────────────────
@@ -416,16 +484,29 @@ export async function catchAllStatus(options = {}) {
   let present = false;
   let mode = null;
   let conflicts = [];
+  let challengePath = true;
   try {
     const file = catchAllPathFor(nginxDir);
     present = exists(file);
     if (present) {
-      const text = fs.readFileSync(file, 'utf8');
-      if (/\bssl_reject_handshake\s+on\s*;/.test(text)) mode = 'reject_handshake';
-      else if (/\bssl_certificate\s+/.test(text)) mode = 'self_signed';
+      let text = null;
+      try {
+        text = fs.readFileSync(file, 'utf8');
+      } catch {
+        text = null;
+      }
+      if (text === null) {
+        challengePath = false;
+      } else {
+        challengePath = hasChallengeLocation(text);
+        if (/\bssl_reject_handshake\s+on\s*;/.test(text)) mode = 'reject_handshake';
+        else if (/\bssl_certificate\s+/.test(text)) mode = 'self_signed';
+      }
     }
     conflicts = scanDefaultServers({ nginxDir });
-  } catch { /* unreadable nginx tree: report conflicts as empty */ }
+  } catch { /* unreadable nginx tree: report conflicts as empty */
+    if (present) challengePath = false;
+  }
 
   let version = null;
   try {
@@ -439,6 +520,7 @@ export async function catchAllStatus(options = {}) {
     mode,
     conflicts,
     nginxVersion: version ?? null,
+    challengePath,
   };
 }
 
@@ -482,12 +564,18 @@ export async function enableCatchAll(options = {}) {
   try {
     ctx = resolveContext(deps);
   } catch (error) {
-    return { ok: false, code: 'config_unavailable', error: error?.message ?? String(error), fix: 'Check the data directory and try again.' };
+    return {
+      ok: false, code: 'config_unavailable', error: error?.message ?? String(error),
+      fix: 'Check the data directory and try again.', restored: true,
+    };
   }
 
   const { nginxDir, sslDir, dataDir } = ctx;
   if (!nginxDir || !sslDir) {
-    return { ok: false, code: 'config_incomplete', error: 'nginxDir and sslDir are not configured.', fix: 'Set nginxDir and sslDir in Settings first.' };
+    return {
+      ok: false, code: 'config_incomplete', error: 'nginxDir and sslDir are not configured.',
+      fix: 'Set nginxDir and sslDir in Settings first.', restored: true,
+    };
   }
 
   // 1. Scan for default_server conflicts before changing anything.
@@ -495,7 +583,10 @@ export async function enableCatchAll(options = {}) {
   try {
     conflicts = scanDefaultServers({ nginxDir });
   } catch (error) {
-    return { ok: false, code: 'scan_failed', error: error?.message ?? String(error), fix: 'Make sure nginxDir exists and is readable, then try again.' };
+    return {
+      ok: false, code: 'scan_failed', error: error?.message ?? String(error),
+      fix: 'Make sure nginxDir exists and is readable, then try again.', restored: true,
+    };
   }
 
   const nonDistro = conflicts.filter((entry) => !entry.distroDefault);
@@ -506,6 +597,7 @@ export async function enableCatchAll(options = {}) {
       code: 'default_server_conflict',
       conflicts,
       fix: `${ROOT_FIX} Conflicting file(s): ${files.join(', ')}.`,
+      restored: true,
     };
   }
 
@@ -517,6 +609,7 @@ export async function enableCatchAll(options = {}) {
       file: distroFiles[0],
       conflicts,
       fix: `${distroFiles[0]} is the distribution default site. Retry with confirmDisableDistroDefault: true to back it up and disable it; the original is never deleted.`,
+      restored: true,
     };
   }
 
@@ -540,6 +633,15 @@ export async function enableCatchAll(options = {}) {
   let newCert = false;
   let certDir = null;
   let certFiles = [];
+  let testOutput = '';
+  let stopped = false;
+  let warnings = [];
+  const pendingFiles = () => {
+    const files = [catchAllPath];
+    if (nginxConfTouched) files.push(nginxConfPathName);
+    for (const file of distroFiles) if (!files.includes(file)) files.push(file);
+    return files;
+  };
 
   const rollback = () => {
     if (catchAllTouched) {
@@ -640,7 +742,15 @@ export async function enableCatchAll(options = {}) {
     // [::] listens only where the host has IPv6: on a host with IPv6 turned
     // off nginx cannot bind them and `nginx -t` would refuse the whole file.
     const ipv6 = typeof deps.ipv6 === 'boolean' ? deps.ipv6 : hostHasIpv6();
-    const { conf, httpLevel } = buildCatchAllConf({ rejectHandshake, certPath, keyPath, logPath, ipv6 });
+    const challengePort = Number(ctx.readConfig()?.acmeChallengePort) || DEFAULT_ACME_CHALLENGE_PORT;
+    const { conf, httpLevel } = buildCatchAllConf({
+      rejectHandshake,
+      certPath,
+      keyPath,
+      logPath,
+      ipv6,
+      challengePort,
+    });
 
     if (isWindows) {
       try { fs.mkdirSync(path.dirname(logPath), { recursive: true }); } catch { /* nginx -t will report */ }
@@ -664,32 +774,62 @@ ${conf}` : conf, 'utf8');
 
     // 6. Test and reload.
     const testResult = await ctx.test();
-    if (!isNginxTestOk(testResult)) {
+    if (!testPassed(testResult)) {
       const error = new Error(describeResult(testResult) || 'nginx -t failed');
       error.stageCode = 'nginx_test_failed';
       error.output = describeResult(testResult);
       throw error;
     }
-    const reloadResult = await ctx.reload();
-    if (!(reloadResult === true || reloadResult?.success === true)) {
-      const error = new Error(describeResult(reloadResult) || 'nginx reload failed');
-      error.stageCode = 'nginx_reload_failed';
-      error.output = describeResult(reloadResult);
-      throw error;
+    testOutput = String(describeResult(testResult) ?? '');
+    warnings = Array.isArray(testResult?.warnings) ? testResult.warnings : [];
+    const running = await catchAllNginxRunning(deps);
+    if (!running) {
+      markNginxStopped({ files: pendingFiles(), dataDir });
+      stopped = true;
+    } else {
+      const reloadResult = await ctx.reload();
+      if (!reloadPassed(reloadResult)) {
+        const error = new Error(describeResult(reloadResult) || 'nginx reload failed');
+        error.stageCode = 'nginx_reload_failed';
+        error.output = await describeReloadOutput(describeResult(reloadResult), deps);
+        throw error;
+      }
+      markReloadOk({ dataDir });
     }
   } catch (error) {
+    const stageCode = error?.stageCode ?? 'enable_failed';
+
+    // D.9: a reload failure keeps the tested configuration and records it as
+    // pending; only a failed nginx -t (or a pre-reload error) restores.
+    if (stageCode === 'nginx_reload_failed') {
+      const output = error?.output ?? describeResult(error) ?? error?.message ?? String(error);
+      try {
+        markReloadFailed({ detail: String(output ?? ''), files: pendingFiles(), dataDir });
+      } catch { /* the reload failure is still reported */ }
+      return {
+        ok: false,
+        code: stageCode,
+        error: output,
+        output,
+        fix: 'The catch-all passed nginx -t but nginx did not take it. Fix the nginx problem shown above, then run `ezz nginx reject-unknown on` again.',
+        restored: false,
+        ...(restoreFailures.length ? { restoreFailures } : {}),
+        pendingApply: { reason: 'reload_failed' },
+      };
+    }
+
     rollback();
 
     if (isPermissionError(error)) {
-      return permissionFailure(error);
+      const failure = permissionFailure(error);
+      return {
+        ...failure,
+        restored: restoreFailures.length === 0,
+        ...(restoreFailures.length ? { restoreFailures } : {}),
+      };
     }
 
-    const stageCode = error?.stageCode ?? 'enable_failed';
     const output = error?.output ?? describeResult(error) ?? error?.message ?? String(error);
-    // Put the tree back, then prove it is valid and reload the restored config.
-    try { await ctx.test(); } catch { /* best effort */ }
-    try { await ctx.reload(); } catch { /* best effort */ }
-
     const fix = stageCode === 'nginx_test_failed'
       ? 'Fix the nginx configuration error shown above, then run `ezz nginx reject-unknown on` again.'
       : stageCode === 'nginx_reload_failed'
@@ -699,6 +839,7 @@ ${conf}` : conf, 'utf8');
       ok: false,
       code: stageCode,
       error: output,
+      output,
       fix,
       restored: restoreFailures.length === 0,
       ...(restoreFailures.length ? { restoreFailures } : {}),
@@ -718,6 +859,8 @@ ${conf}` : conf, 'utf8');
       error: error?.message ?? String(error),
       fix: 'The catch-all is active but the setting could not be saved. Check the data directory and save it again.',
       enabled: true,
+      restored: false,
+      output: testOutput,
     };
   }
 
@@ -729,6 +872,13 @@ ${conf}` : conf, 'utf8');
     file: catchAllPath,
     logPath,
     disabledDistroDefaults: distroRecords,
+    output: testOutput,
+    saved: true,
+    applied: !stopped,
+    reloaded: !stopped,
+    pendingApply: stopped ? { reason: 'nginx_stopped' } : null,
+    ...(stopped ? { message: 'Saved; nginx is not running, it will use this when it starts' } : {}),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -740,11 +890,17 @@ export async function disableCatchAll(options = {}) {
   try {
     ctx = resolveContext(deps);
   } catch (error) {
-    return { ok: false, code: 'config_unavailable', error: error?.message ?? String(error), fix: 'Check the data directory and try again.' };
+    return {
+      ok: false, code: 'config_unavailable', error: error?.message ?? String(error),
+      fix: 'Check the data directory and try again.', restored: true,
+    };
   }
   const { nginxDir, dataDir } = ctx;
   if (!nginxDir) {
-    return { ok: false, code: 'config_incomplete', error: 'nginxDir is not configured.', fix: 'Set nginxDir in Settings first.' };
+    return {
+      ok: false, code: 'config_incomplete', error: 'nginxDir is not configured.',
+      fix: 'Set nginxDir in Settings first.', restored: true,
+    };
   }
   const catchAllPath = catchAllPathFor(nginxDir);
   const before = readBytesOrNull(catchAllPath);
@@ -771,9 +927,15 @@ export async function disableCatchAll(options = {}) {
       const latest = ctx.readConfig() ?? {};
       ctx.writeConfig({ ...latest, rejectUnknownDomains: false });
     } catch (error) {
-      return { ok: false, code: 'config_save_failed', error: error?.message ?? String(error), fix: 'Check the data directory and try again.' };
+      return withReport({
+        ok: false, code: 'config_save_failed', error: error?.message ?? String(error),
+        fix: 'Check the data directory and try again.', restored: true,
+      });
     }
-    return withReport({ ok: true, removed: false, enabled: false });
+    return withReport({
+      ok: true, removed: false, enabled: false, output: '',
+      saved: true, applied: false, reloaded: false, pendingApply: null,
+    });
   }
 
   try {
@@ -784,41 +946,81 @@ export async function disableCatchAll(options = {}) {
       code: 'backup_failed',
       error: error?.message ?? String(error),
       fix: 'The catch-all was not removed because its backup could not be written. Check the data directory and try again.',
+      restored: true,
     });
   }
 
+  let testOutput = '';
+  let stopped = false;
+  let warnings = [];
   try {
     fs.rmSync(catchAllPath, { force: true });
     const testResult = await ctx.test();
-    if (!isNginxTestOk(testResult)) {
+    if (!testPassed(testResult)) {
       const error = new Error(describeResult(testResult) || 'nginx -t failed');
       error.stageCode = 'nginx_test_failed';
       error.output = describeResult(testResult);
       throw error;
     }
-    const reloadResult = await ctx.reload();
-    if (!(reloadResult === true || reloadResult?.success === true)) {
-      const error = new Error(describeResult(reloadResult) || 'nginx reload failed');
-      error.stageCode = 'nginx_reload_failed';
-      error.output = describeResult(reloadResult);
-      throw error;
+    testOutput = String(describeResult(testResult) ?? '');
+    warnings = Array.isArray(testResult?.warnings) ? testResult.warnings : [];
+    const running = await catchAllNginxRunning(deps);
+    if (!running) {
+      markNginxStopped({ files: [catchAllPath], dataDir });
+      stopped = true;
+    } else {
+      const reloadResult = await ctx.reload();
+      if (!reloadPassed(reloadResult)) {
+        const error = new Error(describeResult(reloadResult) || 'nginx reload failed');
+        error.stageCode = 'nginx_reload_failed';
+        error.output = await describeReloadOutput(describeResult(reloadResult), deps);
+        throw error;
+      }
+      markReloadOk({ dataDir });
     }
   } catch (error) {
-    // Restore the catch-all byte for byte, then validate/reload the restored config.
+    const stageCode = error?.stageCode ?? 'disable_failed';
+    const output = error?.output ?? describeResult(error) ?? error?.message ?? String(error);
+
+    // D.9: a reload failure keeps the removed catch-all and marks it pending.
+    if (stageCode === 'nginx_reload_failed') {
+      try {
+        markReloadFailed({ detail: String(output ?? ''), files: [catchAllPath], dataDir });
+      } catch { /* the reload failure is still reported */ }
+      return withReport({
+        ok: false,
+        code: stageCode,
+        error: output,
+        output,
+        fix: 'The catch-all passed nginx -t but nginx did not take the removal. Fix the nginx problem shown above and try again.',
+        restored: false,
+        pendingApply: { reason: 'reload_failed' },
+      });
+    }
+
+    // Restore the catch-all byte for byte; a failed test never reloads.
+    let restoreOk = true;
     try {
       writeExact(catchAllPath, before);
-    } catch { /* the failure below reports the problem */ }
-    if (isPermissionError(error)) {
-      return withReport(permissionFailure(error));
+    } catch {
+      restoreOk = false;
     }
-    try { await ctx.test(); } catch { /* best effort */ }
-    try { await ctx.reload(); } catch { /* best effort */ }
-    const stageCode = error?.stageCode ?? 'disable_failed';
+    const restoreFailures = restoreOk ? [] : [{ file: catchAllPath, reason: 'could not restore the previous catch-all file' }];
+    if (isPermissionError(error)) {
+      return withReport({
+        ...permissionFailure(error),
+        restored: restoreOk,
+        ...(restoreFailures.length ? { restoreFailures } : {}),
+      });
+    }
     return withReport({
       ok: false,
       code: stageCode,
-      error: error?.output ?? describeResult(error) ?? error?.message ?? String(error),
+      error: output,
+      output,
       fix: 'The catch-all was restored. Fix the nginx problem shown above and try again.',
+      restored: restoreOk,
+      ...(restoreFailures.length ? { restoreFailures } : {}),
     });
   }
 
@@ -832,10 +1034,207 @@ export async function disableCatchAll(options = {}) {
       error: error?.message ?? String(error),
       fix: 'The catch-all was removed but the setting could not be saved. Check the data directory and save it again.',
       enabled: false,
+      restored: false,
+      output: testOutput,
     });
   }
 
-  return withReport({ ok: true, removed: true, enabled: false });
+  return withReport({
+    ok: true,
+    removed: true,
+    enabled: false,
+    output: testOutput,
+    saved: true,
+    applied: !stopped,
+    reloaded: !stopped,
+    pendingApply: stopped ? { reason: 'nginx_stopped' } : null,
+    ...(stopped ? { message: 'Saved; nginx is not running, it will use this when it starts' } : {}),
+    ...(warnings.length ? { warnings } : {}),
+  });
+}
+
+// ─── Once-per-version upgrade (D.11) ─────────────────────────────────────────
+
+/**
+ * Regenerates an existing catch-all file that predates the ACME challenge
+ * location. Backup -> write -> one `nginx -t` -> reload; a failed test restores
+ * the old bytes, a failed reload keeps the tested file and writes the pending
+ * marker (D.9). Never deletes anything.
+ *
+ * @param {{ deps?: Object }} [options]
+ * @returns {Promise<{ ok: boolean, status: 'done'|'skipped'|'failed', regenerated?: boolean,
+ *   reason?: string, error?: string, restored?: boolean, output?: string,
+ *   reloaded?: boolean, applied?: boolean, pendingApply?: Object|null, file?: string }>}
+ */
+export async function upgradeCatchAllConfig(options = {}) {
+  const deps = options?.deps ?? options ?? {};
+  let ctx;
+  try {
+    ctx = resolveContext(deps);
+  } catch (error) {
+    return { ok: false, status: 'failed', error: error?.message ?? String(error), reason: 'config unavailable' };
+  }
+  const { nginxDir, sslDir, dataDir } = ctx;
+  if (!nginxDir || !sslDir) {
+    return { ok: false, status: 'failed', error: 'nginxDir and sslDir are not configured.', reason: 'config incomplete' };
+  }
+  const catchAllPath = catchAllPathFor(nginxDir);
+  let beforeBytes = null;
+  try {
+    beforeBytes = readBytesOrNull(catchAllPath);
+  } catch (error) {
+    return { ok: false, status: 'failed', error: error?.message ?? String(error), reason: 'could not read catch-all' };
+  }
+  if (beforeBytes === null) {
+    return { ok: true, status: 'skipped', regenerated: false, reason: 'no catch-all', file: catchAllPath };
+  }
+  const beforeText = beforeBytes.toString('utf8');
+  if (hasChallengeLocation(beforeText)) {
+    return { ok: true, status: 'skipped', regenerated: false, reason: 'already current', file: catchAllPath };
+  }
+
+  let version = null;
+  try { version = await ctx.version(); } catch { version = null; }
+  const rejectHandshake = nginxSupportsRejectHandshake(version);
+  let certPath = null;
+  let keyPath = null;
+  let certDir = null;
+  let certFiles = [];
+  let newCert = false;
+  if (!rejectHandshake) {
+    certDir = path.join(sslDir, '_easy-devops-catchall');
+    certPath = path.join(certDir, 'cert.pem');
+    keyPath = path.join(certDir, 'key.pem');
+    try {
+      const created = ensureSelfSignedCert({ certDir, certPath, keyPath });
+      newCert = created.created;
+      certFiles = created.created ? [certPath, keyPath] : [];
+    } catch (error) {
+      return {
+        ok: false, status: 'failed', error: error?.message ?? String(error),
+        reason: 'could not prepare the catch-all certificate',
+      };
+    }
+  }
+
+  let nextText;
+  try {
+    const ipv6 = typeof deps.ipv6 === 'boolean' ? deps.ipv6 : hostHasIpv6();
+    const challengePort = Number(ctx.readConfig()?.acmeChallengePort) || DEFAULT_ACME_CHALLENGE_PORT;
+    const logPath = catchAllLogPath(nginxDir);
+    const { conf, httpLevel } = buildCatchAllConf({
+      rejectHandshake,
+      certPath,
+      keyPath,
+      logPath,
+      ipv6,
+      challengePort,
+    });
+    nextText = httpLevel ? `${httpLevel}\n${conf}` : conf;
+  } catch (error) {
+    return {
+      ok: false, status: 'failed', error: error?.message ?? String(error),
+      reason: 'could not build the catch-all config',
+    };
+  }
+
+  try {
+    ctx.backup(catchAllPath, { reason: 'upgrade-catchall', dataDir });
+  } catch (error) {
+    if (newCert && certFiles.length) removeNewCertFiles(certFiles, certDir);
+    return {
+      ok: false, status: 'failed', error: error?.message ?? String(error),
+      reason: 'backup failed',
+    };
+  }
+
+  try {
+    fs.writeFileSync(catchAllPath, nextText, 'utf8');
+  } catch (error) {
+    if (newCert && certFiles.length) removeNewCertFiles(certFiles, certDir);
+    return {
+      ok: false, status: 'failed', error: error?.message ?? String(error),
+      reason: 'could not write the catch-all',
+    };
+  }
+
+  const testResult = await ctx.test();
+  if (!testPassed(testResult)) {
+    const output = String(describeResult(testResult) ?? '');
+    try {
+      writeExact(catchAllPath, beforeBytes);
+    } catch (error) {
+      return {
+        ok: false, status: 'failed', error: output || 'nginx -t failed',
+        reason: `nginx -t failed and the old file could not be restored: ${error?.message ?? error}`,
+        restored: false, output, testFailed: true, file: catchAllPath,
+      };
+    }
+    if (newCert && certFiles.length) removeNewCertFiles(certFiles, certDir);
+    return {
+      ok: false,
+      status: 'failed',
+      error: `nginx -t failed: ${output || '(no output)'}`,
+      reason: `nginx -t failed: ${output || '(no output)'}`,
+      restored: true,
+      output,
+      testFailed: true,
+      file: catchAllPath,
+    };
+  }
+  const testOutput = String(describeResult(testResult) ?? '');
+  const warnings = Array.isArray(testResult?.warnings) ? testResult.warnings : [];
+
+  const running = await catchAllNginxRunning(deps);
+  if (!running) {
+    try {
+      markNginxStopped({ files: [catchAllPath], dataDir });
+    } catch { /* daemon start never fails on a marker */ }
+    return {
+      ok: true,
+      status: 'done',
+      regenerated: true,
+      applied: false,
+      reloaded: false,
+      pendingApply: { reason: 'nginx_stopped' },
+      output: testOutput,
+      file: catchAllPath,
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
+
+  const reloadResult = await ctx.reload();
+  if (!reloadPassed(reloadResult)) {
+    const output = await describeReloadOutput(describeResult(reloadResult), deps);
+    try {
+      markReloadFailed({ detail: String(output ?? ''), files: [catchAllPath], dataDir });
+    } catch { /* daemon start never fails on a marker */ }
+    return {
+      ok: false,
+      status: 'failed',
+      error: `nginx reload failed: ${String(output ?? '').split('\n')[0]}`,
+      reason: `nginx reload failed: ${String(output ?? '').split('\n')[0]}`,
+      restored: false,
+      output,
+      reloaded: false,
+      applied: false,
+      pendingApply: { reason: 'reload_failed' },
+      file: catchAllPath,
+    };
+  }
+
+  try { markReloadOk({ dataDir }); } catch { /* clearing never fails */ }
+  return {
+    ok: true,
+    status: 'done',
+    regenerated: true,
+    applied: true,
+    reloaded: true,
+    pendingApply: null,
+    output: testOutput,
+    file: catchAllPath,
+    ...(warnings.length ? { warnings } : {}),
+  };
 }
 
 // ─── New-install wiring ──────────────────────────────────────────────────────
@@ -852,10 +1251,10 @@ export async function ensureCatchAllForNewInstall(options = {}) {
     const ctx = resolveContext(deps);
     const config = ctx.readConfig() ?? {};
     if (config.rejectUnknownDomains !== true) {
-      return { ok: false, skipped: true, reason: 'disabled' };
+      return { ok: false, skipped: true, reason: 'disabled', restored: true };
     }
     if (!ctx.nginxDir) {
-      return { ok: false, skipped: true, reason: 'nginxDir_missing' };
+      return { ok: false, skipped: true, reason: 'nginxDir_missing', restored: true };
     }
     const catchAllPath = catchAllPathFor(ctx.nginxDir);
     if (exists(catchAllPath)) {
@@ -877,6 +1276,7 @@ export async function ensureCatchAllForNewInstall(options = {}) {
         fix: nonDistro.length > 0
           ? `${ROOT_FIX} Conflicting file(s): ${[...new Set(nonDistro.map((entry) => entry.file))].join(', ')}.`
           : `${conflicts[0].file} is the distribution default site; confirm disabling it from Nginx settings.`,
+        restored: true,
       };
     }
 
@@ -894,6 +1294,7 @@ export async function ensureCatchAllForNewInstall(options = {}) {
       code: 'ensure_failed',
       error: error?.message ?? String(error),
       fix: 'Enable "Reject unknown domains" from Nginx settings after checking the nginx configuration.',
+      restored: true,
     };
   }
 }

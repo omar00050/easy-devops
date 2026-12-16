@@ -179,7 +179,7 @@ async function bootRestoreSetting(value, opts, io) {
   const writeConfig = opts.deps?.saveConfig ?? saveConfig;
   const server = opts.deps?.isServerMode ?? isServerMode;
   const note = (typeof server === 'function' ? server() : server)
-    ? ' (no effect on Windows Server: the service cannot reach your PM2; planned with the 1.4.11 operator helper)'
+    ? ' (on Windows Server PM2 runs through the operator helper: ezz operator install)'
     : '';
   const config = readConfig() ?? {};
   if (value === undefined || value === 'status') {

@@ -26,6 +26,7 @@ import * as acme from 'acme-client';
 import { loadConfig } from './config.js';
 import { runPreflight, summarizePreflight, fixForAcmeError } from './ssl/preflight.js';
 import {
+  PROGRESS_STAGE_ORDER,
   createSslProgress,
   isValidOpId,
   newOpId,
@@ -44,6 +45,15 @@ import {
   isNginxTestOk,
   combineOutput,
 } from './platform.js';
+import {
+  runNginxControl,
+  describeNginxAccessDenied,
+  describeNginxAccessDeniedFor,
+  resolveNginxOwnerForDiagnosis,
+  serviceManagedNginx,
+  isServiceProcess,
+} from './nginx-owner.js';
+import { clearPendingApply } from './nginx-pending.js';
 import {
   getConfDDir,
   hasChallengeLocation,
@@ -149,12 +159,43 @@ async function readDomainConf(nginxDir, domainName) {
   }
 }
 
+async function describeReloadFailureOutput(output, deps = {}) {
+  const text = String(output ?? '');
+  if (!/Access is denied|OpenEvent\(.*\) failed/i.test(text)) return text;
+  if (/is owned by .*not the Easy DevOps service/.test(text) && /one-click owner fix/.test(text)) return text;
+  let owner = deps?.owner ?? deps?.nginxOwner ?? null;
+  if (owner === null || owner === undefined) {
+    try { owner = await resolveNginxOwnerForDiagnosis({ deps }); } catch { owner = null; }
+  }
+  const described = await describeNginxAccessDeniedFor(text, { deps, owner });
+  return described ?? describeNginxAccessDenied(text, owner) ?? text;
+}
+
 /**
  * Graceful reload. Never stops nginx; validity is checked with isNginxTestOk().
+ * On Windows Server with nginxManagedByService on and a non-service caller,
+ * both test and reload go through the service (Part B); otherwise the exact
+ * 1.4.10 commands run.
  * @returns {Promise<{ ok: boolean, output: string }>}
  */
-export async function reloadNginx(run = defaultRun) {
+export async function reloadNginx(run = defaultRun, deps = {}) {
   const { nginxDir } = loadConfig();
+
+  if (serviceManagedNginx(loadConfig(), deps) && !isServiceProcess(deps)) {
+    const tested = await runNginxControl('test', { deps });
+    if (tested) {
+      if (!tested.ok) return { ok: false, output: tested.output };
+      const reloaded = await runNginxControl('reload', { deps });
+      if (reloaded) {
+        if (reloaded.ok) {
+          try { clearPendingApply({ dataDir: deps?.dataDir }); } catch { /* never fail a reload */ }
+          return { ok: true, output: reloaded.output };
+        }
+        const described = await describeReloadFailureOutput(reloaded.output, deps);
+        return { ok: false, output: described };
+      }
+    }
+  }
 
   const testResult = await run(nginxTestCmd(nginxDir), { cwd: nginxDir });
   if (!isNginxTestOk(testResult)) {
@@ -162,7 +203,13 @@ export async function reloadNginx(run = defaultRun) {
   }
 
   const result = await run(nginxServiceReloadCmd(nginxDir), { cwd: nginxDir });
-  return { ok: result.success, output: combineOutput(result) };
+  const rawOutput = combineOutput(result);
+  if (!result.success) {
+    const described = await describeReloadFailureOutput(rawOutput, deps);
+    return { ok: false, output: described };
+  }
+  try { clearPendingApply({ dataDir: deps?.dataDir }); } catch { /* never fail a reload */ }
+  return { ok: true, output: rawOutput };
 }
 
 /**
@@ -225,9 +272,10 @@ function buildError(step, cause, consequence, extra = {}) {
  * @param {Function} [run] Injected shell runner (testing only)
  * @returns {Promise<{ ok: boolean, regenerated: boolean, reason: string, error: string|null }>}
  */
-export async function prepareDomainForHttpChallenge(domain, run = defaultRun) {
+export async function prepareDomainForHttpChallenge(domain, run = defaultRun, deps = {}) {
   const { nginxDir } = loadConfig();
   const { confPath, text } = await readDomainConf(nginxDir, domain.name);
+  const applyDeps = { ...deps, run };
 
   if (text === null) {
     // Write an HTTP-only variant: at this point the certificate may not exist,
@@ -235,30 +283,46 @@ export async function prepareDomainForHttpChallenge(domain, run = defaultRun) {
     const httpOnly = { ...domain, ssl: { ...(domain.ssl ?? {}), enabled: false } };
 
     const { writeConfWithTest } = await import('./nginx-apply.js');
-    const applied = await writeConfWithTest(httpOnly);
+    const applied = await writeConfWithTest(httpOnly, { reload: true, deps: applyDeps });
 
     if (!applied.ok) {
+      const reloadFailed = applied.code === 'reload_failed';
+      const error = reloadFailed
+        ? (await describeReloadFailureOutput(applied.output ?? applied.error, deps)) ?? applied.error
+        : (applied.error ?? `nginx rejected the temporary HTTP config for ${domain.name}`);
       return {
         ok: false,
-        regenerated: false,
-        reason: 'no config existed',
-        error: applied.error ?? `nginx rejected the temporary HTTP config for ${domain.name}`,
+        regenerated: reloadFailed && applied.saved === true,
+        reason: reloadFailed ? 'config written but nginx reload failed' : 'no config existed',
+        error,
+        ...(reloadFailed ? {
+          code: 'reload_failed',
+          fix: 'add-challenge-location',
+          fixId: 'add-challenge-location',
+          pendingApply: applied.pendingApply ?? { reason: 'reload_failed' },
+        } : {}),
       };
     }
 
-    const reloaded = await reloadNginx(run);
-    if (!reloaded.ok) {
+    if (applied.applied === false || applied.reloaded === false) {
       return {
-        ok: false,
+        ok: true,
         regenerated: true,
-        reason: 'config written but nginx reload failed',
-        error: reloaded.output,
+        applied: false,
+        reloaded: false,
+        pendingApply: applied.pendingApply ?? { reason: 'nginx_stopped' },
+        note: applied.message ?? 'Saved; nginx is not running, it will use this when it starts',
+        reason: `wrote a temporary HTTP-only config for ${domain.name} (${confPath})`,
+        error: null,
       };
     }
 
     return {
       ok: true,
       regenerated: true,
+      applied: true,
+      reloaded: true,
+      pendingApply: null,
       reason: `wrote a temporary HTTP-only config for ${domain.name} (${confPath})`,
       error: null,
     };
@@ -306,23 +370,23 @@ export async function prepareDomainForHttpChallenge(domain, run = defaultRun) {
     };
   }
 
-  const reloadWithRun = async () => {
-    try {
-      const result = await run(nginxServiceReloadCmd(nginxDir), { cwd: nginxDir });
-      return { ok: result.success, output: combineOutput(result) };
-    } catch (err) {
-      return { ok: false, output: err?.message ?? String(err) };
-    }
-  };
-
   const regenerated = await apply.regenerateManagedConfs({
     reason: 'http-challenge',
     domains: [domain],
-    deps: { run, reload: reloadWithRun },
+    deps: applyDeps,
   });
 
   if (servedOn80 && (!regenerated.ok || regenerated.skippedHandEdited?.some((entry) => entry.domain === domain.name))) {
-    return proceedOn80(`the port-443 challenge location could not be added (${firstLine(regenerated.error ?? 'edited by hand')})`);
+    const why = regenerated.code === 'reload_failed'
+      ? await describeReloadFailureOutput(regenerated.output ?? regenerated.error, deps)
+      : (regenerated.error ?? 'edited by hand');
+    const proceeded = proceedOn80(`the port-443 challenge location could not be added (${firstLine(why)})`);
+    return {
+      ...proceeded,
+      ...(regenerated.code === 'reload_failed'
+        ? { applied: false, reloaded: false, pendingApply: regenerated.pendingApply ?? { reason: 'reload_failed' } }
+        : {}),
+    };
   }
 
   if (regenerated.skippedHandEdited?.some((entry) => entry.domain === domain.name)) {
@@ -340,18 +404,39 @@ export async function prepareDomainForHttpChallenge(domain, run = defaultRun) {
   }
 
   if (!regenerated.ok) {
+    const reloadFailed = regenerated.code === 'reload_failed';
+    const error = reloadFailed
+      ? (await describeReloadFailureOutput(regenerated.output ?? regenerated.error, deps)) ?? regenerated.error
+      : (regenerated.error ?? `nginx rejected the regenerated configuration for ${domain.name}`);
     return {
       ok: false,
       regenerated: false,
+      ...(reloadFailed ? { code: 'reload_failed' } : {}),
       reason: servedOn80 ? 'config had no challenge location on port 443' : 'config had no challenge location',
-      error: regenerated.error ?? `nginx rejected the regenerated configuration for ${domain.name}`,
+      fix: 'add-challenge-location',
+      fixId: 'add-challenge-location',
+      ...(reloadFailed ? { pendingApply: regenerated.pendingApply ?? { reason: 'reload_failed' } } : {}),
+      error,
     };
   }
 
   const changed = Array.isArray(regenerated.regenerated) && regenerated.regenerated.length > 0;
+  if (changed && regenerated.applied === false) {
+    return {
+      ok: true,
+      regenerated: true,
+      applied: false,
+      reloaded: false,
+      pendingApply: regenerated.pendingApply ?? { reason: 'nginx_stopped' },
+      note: regenerated.message ?? 'Saved; nginx is not running, it will use this when it starts',
+      reason: `regenerated ${confPath} to add the ACME challenge location`,
+      error: null,
+    };
+  }
   return {
     ok: true,
     regenerated: changed,
+    ...(changed ? { applied: regenerated.applied !== false, reloaded: regenerated.reloaded !== false, pendingApply: regenerated.pendingApply ?? null } : {}),
     reason: changed
       ? `regenerated ${confPath} to add the ACME challenge location`
       : 'config already serves the challenge',
@@ -366,17 +451,7 @@ export const ISSUANCE_TIMEOUT_MS = 5 * 60 * 1000;
  * The stages every certificate operation reports, in order. Exported so the
  * tests and the documentation cannot drift from the implementation.
  */
-export const ISSUANCE_STAGES = Object.freeze([
-  'preflight',
-  'account and order',
-  'challenge ready',
-  'waiting for validation',
-  'certificate received',
-  'files written',
-  'nginx config test',
-  'nginx reload',
-  'https verified',
-]);
+export const ISSUANCE_STAGES = PROGRESS_STAGE_ORDER;
 
 function firstLine(value) {
   return String(value ?? '').split('\n')[0].trim();
@@ -498,7 +573,7 @@ async function fetchPeerCertificate(domainName, { timeoutMs = 5000, deps = {} } 
  *
  * @returns {Promise<{ ok: boolean, message: string }>}
  */
-export async function verifyServedCertificate(domainName, certPath, { timeoutMs = 5000, deps = {} } = {}) {
+export async function verifyServedCertificate(domainName, certPath, { timeoutMs = 5000, deps = {}, reloadOutput, reloadError } = {}) {
   const readFile = deps.readFile ?? fs.readFile;
 
   try {
@@ -510,10 +585,14 @@ export async function verifyServedCertificate(domainName, certPath, { timeoutMs 
     const served = new X509Certificate(peer.raw);
     const actual = served.fingerprint256.replace(/:/g, '').toLowerCase();
     if (actual !== expected) {
-      return {
-        ok: false,
-        message: 'the server is not serving the new certificate yet (nginx may not have reloaded)',
-      };
+      const failureOutput = reloadOutput ?? reloadError ?? deps.reloadOutput ?? deps.reloadError ?? null;
+      const accessText = failureOutput === null
+        ? null
+        : await describeReloadFailureOutput(failureOutput, deps);
+      const message = accessText && /Access is denied|OpenEvent\(.*\) failed/i.test(String(failureOutput))
+        ? accessText
+        : 'the server is not serving the new certificate yet (nginx may not have reloaded)';
+      return { ok: false, message };
     }
     return { ok: true, message: 'the server is serving the new certificate' };
   } catch (err) {
@@ -553,6 +632,8 @@ async function applyNginxAndVerify({
 }) {
   let nginxReloaded = null;
   let httpsVerified = null;
+  let reloadFailureOutput = null;
+  let accessDeniedText = null;
 
   if (mode === 'dns-01') {
     report('nginx config test', 'skipped', 'DNS-01 leaves nginx untouched');
@@ -562,12 +643,18 @@ async function applyNginxAndVerify({
 
     let reloaded;
     try {
-      reloaded = await withTimeout(reloadNginx(run), remaining(), 'nginx reload');
+      reloaded = await withTimeout(reloadNginx(run, deps), remaining(), 'nginx reload');
     } catch (err) {
       reloaded = { ok: false, output: err.message };
     }
 
-    const detail = reloaded.ok ? undefined : firstLine(reloaded.output) || 'nginx did not reload';
+    if (!reloaded.ok) {
+      reloadFailureOutput = String(reloaded.output ?? '');
+      accessDeniedText = await describeReloadFailureOutput(reloadFailureOutput, deps);
+    }
+    const detail = reloaded.ok
+      ? undefined
+      : firstLine(accessDeniedText || reloaded.output) || 'nginx did not reload';
     report('nginx config test', reloaded.ok ? 'ok' : 'failed', detail);
     report('nginx reload', 'running');
     report('nginx reload', reloaded.ok ? 'ok' : 'failed', detail);
@@ -576,6 +663,7 @@ async function applyNginxAndVerify({
 
   // Cloudflare-proxied domains are verified locally too: nginx's own listener
   // is what must serve the new certificate before a renewal counts as done.
+  let verifyMessage = null;
   if (!certPath) {
     report('https verified', 'skipped', 'no certificate file to compare');
   } else {
@@ -583,19 +671,39 @@ async function applyNginxAndVerify({
     let verified;
     try {
       const verify = deps.verifyHttps ?? verifyServedCertificate;
+      const httpsOptions = {
+        ...(deps.https ?? {}),
+        ...(reloadFailureOutput !== null ? { reloadOutput: reloadFailureOutput } : {}),
+      };
       verified = await withTimeout(
-        verify(domainName, certPath, deps.https ?? {}),
+        verify(domainName, certPath, httpsOptions),
         remaining(),
         'https verified',
       );
     } catch (err) {
       verified = { ok: false, message: firstLine(err.message) };
     }
+    if (!verified?.ok && accessDeniedText
+      && /Access is denied|OpenEvent\(.*\) failed/i.test(reloadFailureOutput ?? '')) {
+      verified = { ...verified, message: accessDeniedText };
+    }
     httpsVerified = Boolean(verified?.ok);
+    verifyMessage = verified?.ok ? null : (verified?.message ?? null);
     report('https verified', verified?.ok ? 'ok' : 'failed', verified?.ok ? undefined : verified?.message);
   }
 
-  return { nginxReloaded, httpsVerified };
+  let error = null;
+  const cause = verifyMessage || accessDeniedText || (nginxReloaded === false ? reloadFailureOutput : null);
+  if (nginxReloaded === false || (certPath && httpsVerified === false)) {
+    error = buildError(
+      'served certificate',
+      String(cause || 'the server is not serving the new certificate yet'),
+      'The certificate files are on disk, but this server is not serving them yet. Nothing was rolled back.',
+      { nginxRunning: true, configSaved: false },
+    );
+  }
+
+  return { nginxReloaded, httpsVerified, ...(error ? { error } : {}) };
 }
 
 /**
@@ -1064,6 +1172,7 @@ async function issueViaProxy({
 
   let phase = 'challenge ready';
   let heartbeat = null;
+  let challengeCreated = false;
   report('challenge ready', 'running', 'Starting the ACME challenge listener');
 
   try {
@@ -1074,6 +1183,7 @@ async function issueViaProxy({
         termsOfServiceAgreed: true,
         challengePriority: ['http-01'],
         challengeCreateFn: async (authz, challenge, keyAuthorization) => {
+          challengeCreated = true;
           setToken(challenge.token, keyAuthorization);
           report('challenge ready', 'ok', 'The challenge token is being served over HTTP');
           phase = 'waiting for validation';
@@ -1086,6 +1196,9 @@ async function issueViaProxy({
       }), remaining(), () => phase);
     });
 
+    if (!challengeCreated) {
+      report('challenge ready', 'ok', 'Challenge already validated');
+    }
     stopHeartbeat(heartbeat);
     report('waiting for validation', 'ok', "Let's Encrypt accepted the challenge");
     report('certificate received', 'ok', "Certificate received from Let's Encrypt");
@@ -1134,6 +1247,7 @@ async function issueViaStandalone({
   const outcome = { ...base, mode: CHALLENGE_MODES.STANDALONE, nginxRestored: !nginxWasRunning };
   let phase = 'challenge ready';
   let heartbeat = null;
+  let challengeCreated = false;
 
   try {
     if (nginxWasRunning) {
@@ -1150,6 +1264,7 @@ async function issueViaStandalone({
         termsOfServiceAgreed: true,
         challengePriority: ['http-01'],
         challengeCreateFn: async (authz, challenge, keyAuthorization) => {
+          challengeCreated = true;
           setToken(challenge.token, keyAuthorization);
           report('challenge ready', 'ok', 'The challenge token is being served on port 80');
           phase = 'waiting for validation';
@@ -1162,6 +1277,9 @@ async function issueViaStandalone({
       }), remaining(), () => phase);
     });
 
+    if (!challengeCreated) {
+      report('challenge ready', 'ok', 'Challenge already validated');
+    }
     stopHeartbeat(heartbeat);
     report('waiting for validation', 'ok', "Let's Encrypt accepted the challenge");
     report('certificate received', 'ok', "Certificate received from Let's Encrypt");

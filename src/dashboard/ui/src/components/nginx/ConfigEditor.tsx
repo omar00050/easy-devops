@@ -21,6 +21,9 @@ interface ReviewedChange extends NginxConfigPreview {
   content: string;
 }
 
+const ADVANCED_WARNING =
+  'Edits here are written to nginx directly. Each save is backed up and tested with nginx -t; a failing test restores the previous file, while a failed reload keeps the tested file pending until nginx reloads it.';
+
 function nginxErrorOutput(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     const payload = error.payload;
@@ -43,6 +46,33 @@ function isRejectedConfigError(error: unknown): error is ApiError {
   );
 }
 
+/** 1.4.11 D.9: `nginx -t` failed; the previous file was restored byte for byte. */
+function isNginxTestError(error: unknown): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    (error.status === 422 ||
+      error.code === 'nginx_test_failed' ||
+      error.payload.error === 'nginx -t failed' ||
+      error.payload.code === 'nginx_test_failed')
+  );
+}
+
+/** 1.4.11 D.9: saved but the reload failed; the tested file stays pending. */
+function isReloadFailedError(error: unknown): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    (error.code === 'reload_failed' || error.payload.code === 'reload_failed')
+  );
+}
+
+function payloadText(payload: ApiError['payload'], keys: string[]): string | null {
+  for (const key of keys) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return null;
+}
+
 /**
  * Nginx → Advanced: the raw configuration editor behind a warning, with a
  * mandatory diff preview before saving, the backup list, and rollback on a
@@ -52,10 +82,13 @@ function isRejectedConfigError(error: unknown): error is ApiError {
 export function ConfigEditor({
   refreshToken = 0,
   onDraftChange,
+  onSaved,
 }: {
   refreshToken?: number;
   /** Reports the unsaved raw-edit state so the page can guard a tab switch. */
   onDraftChange?: (dirty: boolean, filename: string | null) => void;
+  /** Called after a save answer changed nginx state (for the pending banner). */
+  onSaved?: () => void;
 }) {
   const toast = useToast();
   const confirm = useConfirm();
@@ -79,9 +112,17 @@ export function ConfigEditor({
   const [configResult, setConfigResult] = useState<{
     ok: boolean;
     outcomeUnknown?: boolean;
+    /** Reload failed after nginx -t passed: the tested file stays pending. */
+    reloadFailed?: boolean;
+    /** nginx -t failed: the previous file was restored. */
+    testFailed?: boolean;
+    restored?: boolean | null;
+    stopped?: boolean;
     /** Unknown outcome only: whether the file could be reloaded from the server. */
     reloadedFromServer?: boolean;
+    message?: string;
     output: string;
+    warnings: string[];
     backupId?: string | null;
     reloaded?: boolean;
   } | null>(null);
@@ -172,34 +213,113 @@ export function ConfigEditor({
     setElevation(null);
     try {
       const result = await api.nginx.saveConfig(currentReview.filename, currentReview.content);
+      const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+      const reloadFailed =
+        result.ok === false ||
+        result.success === false ||
+        result.code === 'reload_failed' ||
+        (typeof result.error === 'string' && result.error.length > 0);
+      if (reloadFailed) {
+        const error =
+          (typeof result.error === 'string' && result.error) ||
+          result.output ||
+          'nginx reload failed';
+        setOriginal(currentReview.content);
+        setReview(null);
+        setConfigResult({
+          ok: false,
+          reloadFailed: true,
+          message: error,
+          output: error,
+          warnings,
+          backupId: result.backupId ?? null,
+          reloaded: false,
+        });
+        toast.error('Saved, but nginx did not reload', error);
+        setBackupsToken((value) => value + 1);
+        onSaved?.();
+        return;
+      }
+      const pendingReason =
+        result.pendingApply && typeof result.pendingApply === 'object'
+          ? result.pendingApply.reason
+          : null;
+      const stopped =
+        pendingReason === 'nginx_stopped' ||
+        (result.reloaded === false && result.applied === false) ||
+        (typeof result.message === 'string' && result.message.includes('nginx is not running'));
       setOriginal(currentReview.content);
-      setConfigResult({
-        ok: true,
-        output: result.output || 'Saved and tested successfully.',
-        backupId: result.backupId ?? null,
-        reloaded: result.reloaded === true,
-      });
       setReview(null);
-      toast.success(
-        'Configuration saved',
-        result.reloaded === true
-          ? 'nginx -t passed and nginx reloaded.'
-          : 'nginx -t passed. Reload nginx to apply it.'
-      );
+      if (stopped) {
+        setConfigResult({
+          ok: true,
+          stopped: true,
+          message: 'Saved; nginx is not running, it will use this when it starts',
+          output: result.output ?? '',
+          warnings,
+          backupId: result.backupId ?? null,
+          reloaded: false,
+        });
+        toast.info('Saved; nginx is not running, it will use this when it starts');
+      } else {
+        setConfigResult({
+          ok: true,
+          message: 'Applied',
+          output: result.output ?? '',
+          warnings,
+          backupId: result.backupId ?? null,
+          reloaded: result.reloaded !== false,
+        });
+        toast.success('Applied', 'nginx -t passed and nginx reloaded.');
+      }
       setBackupsToken((value) => value + 1);
+      onSaved?.();
     } catch (error) {
       const refused = elevationFrom(error);
       if (refused) {
         setElevation(refused);
         setSaveError(error);
-      } else if (isRejectedConfigError(error)) {
-        // Only the documented rejected-test answer proves nginx rejected the
-        // file and the server restored the previous bytes.
-        setSaveError(error);
+      } else if (isReloadFailedError(error)) {
+        const payload = error.payload;
+        const message =
+          payloadText(payload, ['error', 'message', 'detail', 'output']) ?? error.message;
+        if (payload.saved === true) setOriginal(currentReview.content);
+        setReview(null);
         setConfigResult({
           ok: false,
-          output: nginxErrorOutput(error, 'The save failed.'),
+          reloadFailed: true,
+          message,
+          output: message,
+          warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
+          reloaded: false,
         });
+        toast.error('Saved, but nginx did not reload', message);
+        setBackupsToken((value) => value + 1);
+        onSaved?.();
+      } else if (isNginxTestError(error) || isRejectedConfigError(error)) {
+        // `nginx -t` failed: the previous file was restored byte for byte.
+        const payload = error.payload;
+        const detail =
+          payloadText(payload, ['details', 'detail', 'output', 'error', 'message']) ??
+          nginxErrorOutput(error, 'nginx -t failed.');
+        const restored =
+          typeof payload.restored === 'boolean' ? payload.restored : true;
+        setSaveError(null);
+        setReview(null);
+        setConfigResult({
+          ok: false,
+          testFailed: true,
+          restored,
+          message: 'nginx -t failed',
+          output: detail,
+          warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
+        });
+        toast.error(
+          'nginx -t failed',
+          restored
+            ? 'previous configuration restored'
+            : 'the previous configuration could not be confirmed restored'
+        );
       } else {
         // A network failure, 5xx or anything else: the write may or may not
         // have landed. Close the review, reload the file from the server and
@@ -210,6 +330,7 @@ export function ConfigEditor({
           ok: false,
           outcomeUnknown: true,
           output: nginxErrorOutput(error, 'The save outcome is unknown.'),
+          warnings: [],
         });
         try {
           const latest = await api.nginx.getConfig(currentReview.filename);
@@ -264,7 +385,9 @@ export function ConfigEditor({
 
   return (
     <div className="space-y-5">
-      <InlineAlert tone="warning" title="Advanced: raw nginx configuration">Edits here are written to nginx directly. Each save is backed up and tested with nginx -t; a failing save is rolled back.</InlineAlert>
+      <InlineAlert tone="warning" title="Advanced: raw nginx configuration">
+        {ADVANCED_WARNING}
+      </InlineAlert>
 
       {elevation && (
         <ElevationCallout info={elevation} onDismiss={() => setElevation(null)} />
@@ -403,7 +526,7 @@ export function ConfigEditor({
         {configResult && (
           <div
             className={cn(
-              'border-t px-4 py-3 sm:px-5',
+              'space-y-2 border-t px-4 py-3 sm:px-5',
               configResult.ok ? 'border-ok/25 bg-ok-soft' : 'border-bad/25 bg-bad-soft'
             )}
           >
@@ -414,17 +537,37 @@ export function ConfigEditor({
               )}
             >
               {configResult.ok
-                ? `Saved — nginx test passed${
-                    configResult.reloaded ? ' and nginx reloaded' : '; reload nginx to apply it'
-                  }`
-                : configResult.outcomeUnknown
-                  ? configResult.reloadedFromServer
-                    ? 'Save outcome unknown — the file was reloaded'
-                    : 'Save outcome unknown — reload the page to see the current file'
-                  : 'Save rejected — the previous file was restored'}
+                ? configResult.message ?? 'Applied'
+                : configResult.testFailed
+                  ? 'nginx -t failed'
+                  : configResult.reloadFailed
+                    ? configResult.message ?? 'nginx reload failed'
+                    : configResult.outcomeUnknown
+                      ? configResult.reloadedFromServer
+                        ? 'Save outcome unknown — the file was reloaded'
+                        : 'Save outcome unknown — reload the page to see the current file'
+                      : 'nginx -t failed'}
             </p>
+            {configResult.testFailed && (
+              <p className="text-2xs text-muted">
+                {configResult.restored === false
+                  ? 'The previous configuration could not be confirmed restored; check the file.'
+                  : 'previous configuration restored'}
+              </p>
+            )}
+            {configResult.reloadFailed && (
+              <p className="text-2xs text-muted">
+                Saved, but not applied yet — the tested file stays on disk and nginx still serves
+                the old configuration. Fix the nginx error, then use Reload nginx.
+              </p>
+            )}
+            {configResult.stopped && (
+              <p className="text-2xs text-muted">
+                The tested file is saved; nginx picks it up the next time it starts.
+              </p>
+            )}
             {configResult.ok && (
-              <p className="mt-1 text-2xs text-muted">
+              <p className="text-2xs text-muted">
                 Backup ID:{' '}
                 <span className="font-mono text-ink">{configResult.backupId ?? 'none'}</span>
                 {' · '}
@@ -432,9 +575,28 @@ export function ConfigEditor({
               </p>
             )}
             {configResult.output && (
-              <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-2xs text-muted">
                 {configResult.output}
               </pre>
+            )}
+            {configResult.warnings.length > 0 && (
+              <InlineAlert
+                tone="warning"
+                title={`nginx accepted the configuration with ${configResult.warnings.length} warning${
+                  configResult.warnings.length === 1 ? '' : 's'
+                }`}
+              >
+                <ul className="mt-1 space-y-0.5">
+                  {configResult.warnings.map((warning, index) => (
+                    <li
+                      key={`${index}:${warning}`}
+                      className="whitespace-pre-wrap break-all font-mono text-2xs"
+                    >
+                      {warning}
+                    </li>
+                  ))}
+                </ul>
+              </InlineAlert>
             )}
           </div>
         )}
@@ -499,8 +661,8 @@ export function ConfigEditor({
               <InlineAlert
                 tone="danger"
                 title={
-                  isRejectedConfigError(saveError)
-                    ? 'nginx rejected this configuration — the previous file was restored'
+                  isNginxTestError(saveError) || isRejectedConfigError(saveError)
+                    ? 'nginx -t failed — the previous file was restored'
                     : 'The save did not complete — the outcome is unknown'
                 }
               >

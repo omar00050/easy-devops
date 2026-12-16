@@ -46,19 +46,25 @@ import {
   seedApps,
   seedCertificates,
   seedChannels,
+  seedConflicts,
   seedDomains,
   seedErrorLog,
+  seedForeignNginxOwner,
   seedHub,
   seedNginxConfigs,
+  seedNginxOwner,
   seedNginxStatus,
   seedPermissions,
   seedProcesses,
   seedService,
   seedSettings,
+  seedUnmanagedCertificates,
+  seedUnsupportedNginxOwner,
   isoDaysFromNow,
 } from './fixtures';
 import type {
   BackgroundServiceEvent,
+  ApplyWarning,
   CertConfigReference,
   Certificate,
   ChannelInput,
@@ -67,15 +73,20 @@ import type {
   HubStatus,
   HubAgentStateEvent,
   NginxBackup,
+  NginxOwner,
   NginxStatus,
   NotificationChannel,
+  PendingApply,
   PermissionMap,
   ProcessAction,
   ProcessesResponse,
+  ServerNameConflict,
   ServiceAction,
+  ServiceOperatorHelper,
   ServiceStatus,
   Settings,
   SslCreateInput,
+  UnmanagedCertificate,
   UpdateElevation,
   UpdatePhase,
   UpdateRun,
@@ -91,8 +102,14 @@ export type MockScenario =
   | 'service-elevation'
   | 'service-pending'
   | 'service-operator-access'
+  | 'service-windows-server'
+  | 'service-helper-not-installed'
+  | 'service-helper-failed'
   | 'nginx-reject-on'
   | 'nginx-reject-conflict'
+  | 'nginx-owner-foreign'
+  | 'nginx-pending'
+  | 'nginx-pending-stopped'
   | 'nginx-elevation'
   | 'update-elevation'
   | 'login'
@@ -109,8 +126,14 @@ const SCENARIOS: MockScenario[] = [
   'service-elevation',
   'service-pending',
   'service-operator-access',
+  'service-windows-server',
+  'service-helper-not-installed',
+  'service-helper-failed',
   'nginx-reject-on',
   'nginx-reject-conflict',
+  'nginx-owner-foreign',
+  'nginx-pending',
+  'nginx-pending-stopped',
   'nginx-elevation',
   'update-elevation',
   'login',
@@ -119,7 +142,7 @@ const SCENARIOS: MockScenario[] = [
   'setupcode-expired',
   'none',
 ];
-const STORAGE_PREFIX = 'ez-mock-state-v6';
+const STORAGE_PREFIX = 'ez-mock-state-v7';
 const SCENARIO_KEY = 'ez-mock-scenario';
 
 interface MockUpdateState {
@@ -150,6 +173,7 @@ interface MockRejectUnknownState {
   hosts: Array<{ host: string; count: number; lastSeen: string }>;
   source: string;
   note: string;
+  challengePath: boolean;
 }
 
 interface MockState {
@@ -177,6 +201,11 @@ interface MockState {
   nginxBackups: Record<string, MockBackup[]>;
   challengeFixed: string[];
   rejectUnknown: MockRejectUnknownState;
+  /** 1.4.11 additive mock state. */
+  nginxOwner: NginxOwner;
+  pendingNginxApply: PendingApply | null;
+  conflicts: ServerNameConflict[];
+  unmanagedCerts: UnmanagedCertificate[];
   /** Whether /etc/sudoers.d/easy-devops is installed and working. */
   permissionsConfigured: boolean;
   hub: HubStatus;
@@ -206,9 +235,83 @@ function readScenario(): MockScenario {
   return 'dashboard';
 }
 
+function runningOperatorHelper(version = '1.4.11'): ServiceOperatorHelper {
+  return {
+    supported: true,
+    installed: true,
+    running: true,
+    state: 'running',
+    version,
+    expectedVersion: version,
+    serviceConnected: true,
+    lastError: null,
+    fix: null,
+    text: `Operator helper: running (v${version})`,
+  };
+}
+
+function notInstalledOperatorHelper(): ServiceOperatorHelper {
+  return {
+    supported: true,
+    installed: false,
+    running: false,
+    state: 'not_installed',
+    version: null,
+    expectedVersion: '1.4.11',
+    serviceConnected: false,
+    lastError: null,
+    fix: 'run ezz operator install from an Administrator PowerShell.',
+    text:
+      'Operator helper: not installed (optional) — install with ezz operator install from an Administrator PowerShell (Settings → Service also offers it).',
+  };
+}
+
+function failedOperatorHelper(): ServiceOperatorHelper {
+  return {
+    supported: true,
+    installed: true,
+    running: false,
+    state: 'failed',
+    version: '1.4.11',
+    expectedVersion: '1.4.11',
+    serviceConnected: false,
+    lastError: 'pipe host exited with code 1',
+    fix: 'run ezz operator start from an Administrator PowerShell.',
+    text:
+      'Operator helper: failed - pipe host exited with code 1. Fix: run ezz operator start from an Administrator PowerShell.',
+  };
+}
+
+function unsupportedOperatorHelper(): ServiceOperatorHelper {
+  return {
+    supported: false,
+    installed: false,
+    running: false,
+    state: 'unsupported',
+    version: null,
+    expectedVersion: null,
+    serviceConnected: false,
+    lastError: null,
+    fix: null,
+    text: 'The operator helper is only for Windows Server installs.',
+  };
+}
+
+const SERVER_SCENARIOS: ReadonlySet<MockScenario> = new Set([
+  'service-windows-server',
+  'service-helper-not-installed',
+  'service-helper-failed',
+  'nginx-owner-foreign',
+  'nginx-pending',
+  'nginx-pending-stopped',
+]);
+
 function serviceForScenario(scenario: MockScenario): ServiceStatus {
   const service = seedService();
   const base = service.backgroundService;
+  service.operatorHelper = unsupportedOperatorHelper();
+  service.nginxOwner = seedUnsupportedNginxOwner();
+  service.pendingNginxApply = null;
   const personalInstall = {
     command: 'ezz service install',
     needsElevation: false,
@@ -361,6 +464,61 @@ function serviceForScenario(scenario: MockScenario): ServiceStatus {
     service.pm2Boot = 'pm2-startup';
   }
 
+  if (SERVER_SCENARIOS.has(scenario)) {
+    service.backgroundService = {
+      ...base,
+      mechanism: 'winsw',
+      mode: 'server',
+      serverMode: true,
+    };
+  }
+
+  if (scenario === 'service-windows-server') {
+    service.operatorHelper = runningOperatorHelper();
+    service.nginxOwner = seedNginxOwner();
+    service.pm2 = { ...service.pm2, via: 'helper' };
+  }
+
+  if (scenario === 'service-helper-not-installed') {
+    service.operatorHelper = notInstalledOperatorHelper();
+    service.nginxOwner = seedForeignNginxOwner();
+  }
+
+  if (scenario === 'service-helper-failed') {
+    service.operatorHelper = failedOperatorHelper();
+    service.nginxOwner = seedForeignNginxOwner();
+  }
+
+  if (scenario === 'nginx-owner-foreign') {
+    service.operatorHelper = notInstalledOperatorHelper();
+    service.nginxOwner = seedForeignNginxOwner();
+  }
+
+  if (scenario === 'nginx-pending') {
+    service.operatorHelper = runningOperatorHelper();
+    service.nginxOwner = seedNginxOwner();
+    service.pendingNginxApply = {
+      pending: true,
+      reason: 'reload_failed',
+      detail:
+        'nginx reload failed: Access is denied (OpenEvent). nginx is owned by OPS\\deploy, not the Easy DevOps service (NT SERVICE\\EasyDevOps), so the service cannot signal it. Fix: turn on "nginx is managed by the service" (Settings → Service) and use the one-click owner fix (ezz nginx owner-fix from an Administrator PowerShell).',
+      files: ['/etc/nginx/conf.d/app.example.com.conf'],
+      at: new Date().toISOString(),
+    };
+  }
+
+  if (scenario === 'nginx-pending-stopped') {
+    service.operatorHelper = runningOperatorHelper();
+    service.nginxOwner = { ...seedNginxOwner(), running: false, pids: [], text: 'nginx is not running.' };
+    service.pendingNginxApply = {
+      pending: true,
+      reason: 'nginx_stopped',
+      detail: null,
+      files: ['/etc/nginx/conf.d/app.example.com.conf'],
+      at: new Date().toISOString(),
+    };
+  }
+
   return service;
 }
 
@@ -379,6 +537,7 @@ function seedRejectUnknown(scenario: MockScenario): MockRejectUnknownState {
       hosts,
       source: '/etc/nginx/logs/easy-devops-unknown.log',
       note: '',
+      challengePath: false,
     };
   }
   if (scenario === 'nginx-reject-conflict') {
@@ -398,6 +557,7 @@ function seedRejectUnknown(scenario: MockScenario): MockRejectUnknownState {
       hosts,
       source: '/var/log/nginx/access.log',
       note: '',
+      challengePath: true,
     };
   }
   return {
@@ -416,6 +576,7 @@ function seedRejectUnknown(scenario: MockScenario): MockRejectUnknownState {
     hosts,
     source: '/var/log/nginx/access.log',
     note: '',
+    challengePath: true,
   };
 }
 
@@ -476,6 +637,11 @@ function createState(scenario: MockScenario): MockState {
   const certs = seedCertificates();
   const configs = seedNginxConfigs();
   const service = serviceForScenario(scenario);
+  const winServer = SERVER_SCENARIOS.has(scenario);
+  const nginxStopped = scenario === 'nginx-pending-stopped';
+  const nginx = nginxStopped
+    ? { ...seedNginxStatus(), running: false, pid: null }
+    : seedNginxStatus();
   service.failingRenewals = certs
     .filter((cert) => cert.renewal?.lastResult === 'failed')
     .map((cert) => ({
@@ -499,7 +665,7 @@ function createState(scenario: MockScenario): MockState {
     domains,
     certs,
     channels: seedChannels(),
-    nginx: seedNginxStatus(),
+    nginx,
     configs,
     errorLog: seedErrorLog(),
     accessLog: seedAccessLog(),
@@ -510,14 +676,30 @@ function createState(scenario: MockScenario): MockState {
       ...settings,
       dashboardAuth: scenario === 'none' ? 'none' : 'password',
       canUseNoPassword: true,
-      platform: (scenario === 'service-operator-access'
+      platform: (scenario === 'service-operator-access' || winServer
         ? 'win32'
         : settings.platform) as Settings['platform'],
+      ...(winServer
+        ? {
+            nginxManagedByService:
+              scenario === 'service-windows-server' ||
+              scenario === 'nginx-pending' ||
+              scenario === 'nginx-pending-stopped',
+            nginxStartWithService:
+              scenario === 'service-windows-server' ||
+              scenario === 'nginx-pending' ||
+              scenario === 'nginx-pending-stopped',
+          }
+        : {}),
     },
     handEditedDomains: ['blog.example.com'],
     nginxBackups: seedMockBackups(configs),
     challengeFixed: [],
     rejectUnknown: seedRejectUnknown(scenario),
+    nginxOwner: service.nginxOwner ?? seedUnsupportedNginxOwner(),
+    pendingNginxApply: service.pendingNginxApply ?? null,
+    conflicts: seedConflicts(),
+    unmanagedCerts: seedUnmanagedCertificates(),
     permissionsConfigured: false,
     hub: seedHub(permissions),
     update: {
@@ -559,7 +741,18 @@ function getState(): MockState {
         parsed.nginxBackups ??= seedMockBackups(parsed.configs ?? {});
         parsed.challengeFixed ??= [];
         parsed.rejectUnknown ??= seedRejectUnknown(scenario);
+        parsed.rejectUnknown.challengePath ??= true;
         parsed.settings.pm2RestoreAfterReboot ??= true;
+        parsed.settings.nginxManagedByService ??= false;
+        parsed.settings.nginxStartWithService ??= false;
+        parsed.service ??= serviceForScenario(scenario);
+        parsed.nginxOwner ??= parsed.service.nginxOwner ?? seedUnsupportedNginxOwner();
+        parsed.pendingNginxApply ??= null;
+        parsed.conflicts ??= seedConflicts();
+        parsed.unmanagedCerts ??= seedUnmanagedCertificates();
+        parsed.service.operatorHelper ??= unsupportedOperatorHelper();
+        parsed.service.nginxOwner ??= parsed.nginxOwner;
+        parsed.service.pendingNginxApply ??= parsed.pendingNginxApply;
         state = parsed;
         return state;
       }
@@ -721,7 +914,7 @@ function upsertCertificate(s: MockState, name: string, days = 90): void {
     daysLeft,
     status: certStatus(daysLeft),
     renewal: { lastResult: 'renewed', lastError: null, failures: 0, lastAttemptAt: Date.now() },
-    served: { notAfter: expiry, fingerprintMatches: true },
+    served: { notAfter: expiry, fingerprintMatches: true, reason: null, servingFile: null },
   });
 }
 
@@ -869,6 +1062,7 @@ function emptyDomain(input: Record<string, unknown>): Domain {
     upstreamType: (input.upstreamType as Domain['upstreamType']) ?? 'http',
     www: Boolean(input.www ?? false),
     wildcard: Boolean(input.wildcard ?? false),
+    behindCloudflare: Boolean(input.behindCloudflare ?? false),
     enabled: true,
     configFile: `/etc/nginx/conf.d/${name}.conf`,
     createdAt: now,
@@ -952,6 +1146,106 @@ function nginxTestOutput(): string {
   return [
     'nginx: the configuration file /etc/nginx/nginx.conf syntax is ok',
     'nginx: configuration file /etc/nginx/nginx.conf test is successful',
+  ].join('\n');
+}
+
+function mockDomainWarnings(domain: Domain): ApplyWarning[] {
+  const warnings: ApplyWarning[] = [];
+  if (domain.behindCloudflare === true && domain.ssl?.redirect === true) {
+    warnings.push({
+      code: 'cloudflare_redirect_loop',
+      message:
+        "This domain is behind Cloudflare with the HTTP → HTTPS redirect on. If Cloudflare's SSL/TLS mode is Flexible the redirect loops.",
+      fix: 'Set Cloudflare SSL/TLS encryption mode to Full (strict).',
+    });
+  }
+  // Real answers can also carry plain nginx warning lines next to structured
+  // warning objects; keep one in the mock to exercise both shapes.
+  if (domain.name === 'api.example.com') {
+    warnings.push(
+      'nginx: [warn] conflicting server name "api.example.com" on 0.0.0.0:80, ignored'
+    );
+  }
+  return warnings;
+}
+
+/**
+ * D.9 applied/pending answer shared by the mock domain writes. `nginx-pending`
+ * simulates a reload failure after nginx -t passed; `nginx-pending-stopped`
+ * simulates a stopped nginx; default answers Applied.
+ */
+function mockApplyOutcome(
+  s: MockState,
+  warnings: ApplyWarning[] = [],
+  files: string[] = []
+): Record<string, unknown> {
+  const reloadFailed = s.scenario === 'nginx-pending';
+  const stopped = s.scenario === 'nginx-pending-stopped' || s.nginx.running === false;
+  if (reloadFailed) {
+    const detail =
+      s.pendingNginxApply?.detail ??
+      'nginx reload failed: Access is denied (OpenEvent). nginx is owned by OPS\\deploy, not the Easy DevOps service (NT SERVICE\\EasyDevOps), so the service cannot signal it. Fix: turn on "nginx is managed by the service" (Settings → Service) and use the one-click owner fix (ezz nginx owner-fix from an Administrator PowerShell).';
+    const pending: PendingApply = {
+      pending: true,
+      reason: 'reload_failed',
+      detail,
+      files,
+      at: new Date().toISOString(),
+    };
+    s.pendingNginxApply = pending;
+    s.service.pendingNginxApply = pending;
+    return {
+      applied: false,
+      saved: true,
+      reloaded: false,
+      nginxRunning: true,
+      code: 'reload_failed',
+      error: detail,
+      pendingApply: { reason: 'reload_failed' },
+      warnings,
+    };
+  }
+  if (stopped) {
+    const pending: PendingApply = {
+      pending: true,
+      reason: 'nginx_stopped',
+      detail: null,
+      files,
+      at: new Date().toISOString(),
+    };
+    s.pendingNginxApply = pending;
+    s.service.pendingNginxApply = pending;
+    return {
+      applied: false,
+      saved: true,
+      reloaded: false,
+      nginxRunning: false,
+      pendingApply: { reason: 'nginx_stopped' },
+      message: 'Saved; nginx is not running, it will use this when it starts',
+      warnings,
+    };
+  }
+  s.pendingNginxApply = null;
+  s.service.pendingNginxApply = null;
+  return {
+    applied: true,
+    saved: true,
+    reloaded: true,
+    nginxRunning: true,
+    pendingApply: null,
+    warnings,
+  };
+}
+
+function mockDomainConfigDiff(name: string): string {
+  return [
+    `--- ${name}.conf`,
+    `+++ ${name}.conf (settings)`,
+    '@@ -2,3 +2,3 @@',
+    ' server {',
+    `-    server_name ${name};`,
+    `+    server_name ${name} www.${name};`,
+    '     listen 80;',
   ].join('\n');
 }
 
@@ -1161,8 +1455,9 @@ function handle(
     const created = emptyDomain(data);
     sslShapeCheck(s, created);
     s.domains.push(created);
+    const outcome = mockApplyOutcome(s, mockDomainWarnings(created), [`/etc/nginx/conf.d/${name}.conf`]);
     persist();
-    return created;
+    return { ...created, ...outcome };
   }
 
   const suggestionMatch = /^\/domains\/([^/]+)\/ssl-suggestion$/.exec(path);
@@ -1198,6 +1493,51 @@ function handle(
     };
   }
 
+  const configStatusMatch = /^\/domains\/([^/]+)\/config-status$/.exec(path);
+  if (configStatusMatch && method === 'GET') {
+    const name = decodeURIComponent(configStatusMatch[1]);
+    const existing = s.domains.find((d) => d.name === name);
+    if (!existing) fail(404, `Domain not found: ${name}`);
+    const matches = existing.configStatus?.matchesSettings !== false;
+    return {
+      file: existing.configFile,
+      exists: true,
+      status: matches ? 'managed' : 'out-of-step',
+      matches: matches ? 'ok' : 'out-of-step',
+      matchesSettings: matches,
+      diff: matches ? '' : `${mockDomainConfigDiff(name)}\n`,
+      reason: matches ? 'the generated config matches the settings' : 'the config file differs from the settings',
+    };
+  }
+
+  const rewriteMatch = /^\/domains\/([^/]+)\/rewrite-config$/.exec(path);
+  if (rewriteMatch && method === 'POST') {
+    const name = decodeURIComponent(rewriteMatch[1]);
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    const existing = s.domains.find((d) => d.name === name);
+    if (!existing) fail(404, `Domain not found: ${name}`);
+    if (s.handEditedDomains.includes(name) && data.overwrite !== true) {
+      fail(409, 'hand_edited', {
+        code: 'hand_edited',
+        message: `The nginx config for ${name} was edited by hand. Overwriting replaces it with the generated config.`,
+        fix: 'Retry with overwrite: true (the manual version is backed up first).',
+      });
+    }
+    if (s.handEditedDomains.includes(name) && data.overwrite === true) {
+      s.handEditedDomains = s.handEditedDomains.filter((entry) => entry !== name);
+      pushMockBackup(s, `${name}.conf`, s.configs[`${name}.conf`] ?? '', 'overwrite-hand-edited');
+    }
+    existing.configStatus = { matches: 'ok', matchesSettings: true };
+    const outcome = mockApplyOutcome(s, [], [`/etc/nginx/conf.d/${name}.conf`]);
+    persist();
+    return {
+      ok: outcome.code === 'reload_failed' ? false : true,
+      domain: name,
+      file: existing.configFile,
+      ...outcome,
+    };
+  }
+
   const domainMatch = /^\/domains\/([^/]+)(\/[a-z]+)?$/.exec(path);
   if (domainMatch) {
     const name = decodeURIComponent(domainMatch[1]);
@@ -1222,8 +1562,9 @@ function handle(
         ? `/etc/nginx/conf.d/${name}.conf`
         : `/etc/nginx/conf.d/${name}.conf.disabled`;
       existing.updatedAt = new Date().toISOString();
+      const outcome = mockApplyOutcome(s, [], [existing.configFile]);
       persist();
-      return { enabled: existing.enabled };
+      return { enabled: existing.enabled, ...outcome };
     }
 
     if (suffix === '/reload' && method === 'POST') {
@@ -1273,9 +1614,11 @@ function handle(
           'overwrite-hand-edited'
         );
       }
+      merged.configStatus = { matches: 'ok', matchesSettings: true };
       s.domains[index] = merged;
+      const outcome = mockApplyOutcome(s, mockDomainWarnings(merged), [`/etc/nginx/conf.d/${name}.conf`]);
       persist();
-      return merged;
+      return { ...merged, ...outcome };
     }
 
     if (!suffix && method === 'DELETE') {
@@ -1283,8 +1626,9 @@ function handle(
       const deleteCert = query?.deleteCert === true || query?.deleteCert === 'true';
       s.domains.splice(index, 1);
       if (deleteCert) s.certs = s.certs.filter((c) => c.domain !== name);
+      const outcome = mockApplyOutcome(s, [], [existing.configFile ?? '']);
       persist();
-      return { deleted: name, certDeleted: Boolean(deleteCert) };
+      return { deleted: name, certDeleted: Boolean(deleteCert), ...outcome };
     }
   }
 
@@ -1293,6 +1637,87 @@ function handle(
 
   if (path === '/ssl/failing-renewals' && method === 'GET') {
     return { failingRenewals: failingFromState(s) };
+  }
+
+  if (path === '/ssl/unmanaged' && method === 'GET') {
+    return { certificates: s.unmanagedCerts };
+  }
+
+  if (path === '/ssl/unmanaged/take-over' && method === 'POST') {
+    if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    const file = typeof data.file === 'string' ? data.file : '';
+    const entry = s.unmanagedCerts.find((cert) => cert.certFile === file);
+    if (!file) fail(400, 'file is required');
+    const domainName =
+      typeof data.domain === 'string' && data.domain.trim()
+        ? data.domain.trim()
+        : entry?.names?.[0]?.replace(/^\*\./, '') ?? '';
+    if (data.confirm !== true) {
+      fail(409, 'needs_confirmation', {
+        ok: false,
+        code: 'needs_confirmation',
+        message: 'Take over the unmanaged certificate with Easy DevOps? The domain config will be backed up, nginx tested and reloaded; an issuance failure changes nothing.',
+        fix: 'Retry with confirm: true (issue a managed certificate and point the nginx file at it).',
+        domain: domainName || null,
+      });
+    }
+    if (!entry) fail(404, `Unmanaged certificate not found: ${file}`);
+    if (!domainName) fail(400, 'No domain name was found for this certificate.');
+    const previousPending = s.pendingNginxApply;
+    const previousServicePending = s.service.pendingNginxApply;
+    const outcome = mockApplyOutcome(s, [], [`/etc/nginx/conf.d/${domainName}.conf`]);
+    if (
+      outcome.code === 'reload_failed' ||
+      outcome.applied !== true ||
+      outcome.pendingApply
+    ) {
+      // Take-over restores the previous nginx file on any failure: no domain or
+      // certificate state changes when the apply did not succeed.
+      const errorText =
+        (typeof outcome.error === 'string' && outcome.error) ||
+        (typeof outcome.message === 'string' && outcome.message) ||
+        'nginx did not accept the updated certificate config.';
+      s.pendingNginxApply = previousPending;
+      s.service.pendingNginxApply = previousServicePending;
+      persist();
+      return {
+        ...outcome,
+        ok: false,
+        code: 'nginx_reload_failed',
+        domain: domainName,
+        certFile: file,
+        restored: true,
+        applied: false,
+        saved: false,
+        reloaded: false,
+        pendingApply: null,
+        error: errorText,
+        fix: 'Fix the nginx error, then try the take-over again.',
+      };
+    }
+    const domain = s.domains.find((d) => d.name === domainName);
+    const base = mockSslBase(s);
+    if (domain) {
+      domain.ssl = {
+        ...domain.ssl,
+        enabled: true,
+        certPath: `${base}/${domainName}/fullchain.pem`,
+        keyPath: `${base}/${domainName}/privkey.pem`,
+      };
+      domain.configStatus = { matches: 'ok', matchesSettings: true };
+    }
+    s.unmanagedCerts = s.unmanagedCerts.filter((cert) => cert.certFile !== file);
+    upsertCertificate(s, domainName, 90);
+    persist();
+    return {
+      ok: true,
+      domain: domainName,
+      certFile: file,
+      managedCertPath: `${base}/${domainName}/fullchain.pem`,
+      keyPath: `${base}/${domainName}/privkey.pem`,
+      backupId: '2026-12-16T12-00-00-000Z-ab12cd',
+      ...outcome,
+    };
   }
 
   if (path === '/ssl/create' && method === 'POST') {
@@ -1429,10 +1854,22 @@ function handle(
   const renewMatch = /^\/ssl\/renew\/([^/]+)$/.exec(path);
   if (renewMatch && method === 'POST') {
     const name = decodeURIComponent(renewMatch[1]);
-    if (!s.certs.some((c) => c.domain === name)) fail(404, `Domain '${name}' not found`);
+    const cert = s.certs.find((c) => c.domain === name);
+    if (!cert) fail(404, `Domain '${name}' not found`);
     const opId = mockOpId(data.opId);
     const startedAt = Date.now();
     if (s.scenario === 'nginx-elevation') mockElevationFailure();
+    const domain = s.domains.find((d) => d.name === name);
+    if (cert.autoRenew === 'unused' || (domain && !domain.ssl.enabled)) {
+      return {
+        ok: true,
+        skipped: 'unused',
+        notUsed: true,
+        domain: name,
+        message: 'not used: SSL is off for this domain (or no file uses it)',
+        opId,
+      };
+    }
     if (name === 'api.example.com' && data.allowStop !== true) {
       mockNeedsStop(name, opId);
     }
@@ -1449,6 +1886,27 @@ function handle(
     ).then(() => {
       upsertCertificate(s, name, 90);
       persist();
+      const reloadFailed = s.scenario === 'nginx-pending';
+      if (reloadFailed) {
+        return {
+          success: true,
+          opId,
+          certPath: `/etc/easy-devops/ssl/${name}/fullchain.pem`,
+          keyPath: `/etc/easy-devops/ssl/${name}/privkey.pem`,
+          mode: 'proxy',
+          fellBack: false,
+          nginxDownMs: 0,
+          staging: false,
+          nginxReloaded: false,
+          applied: false,
+          pendingApply: { reason: 'reload_failed' },
+          code: 'reload_failed',
+          error:
+            'nginx reload failed: Access is denied (OpenEvent). nginx is owned by OPS\\deploy, not the Easy DevOps service (NT SERVICE\\EasyDevOps), so the service cannot signal it.',
+          preflight: mockPreflight(name),
+          summary: 'Renewed over HTTP-01 with nginx serving the challenge.',
+        };
+      }
       return {
         success: true,
         opId,
@@ -1458,6 +1916,9 @@ function handle(
         fellBack: false,
         nginxDownMs: 0,
         staging: false,
+        nginxReloaded: true,
+        applied: true,
+        pendingApply: null,
         preflight: mockPreflight(name),
         summary: 'Renewed over HTTP-01 with nginx serving the challenge.',
       };
@@ -1503,6 +1964,24 @@ function handle(
     return (async () => {
       const results = [];
       for (const cert of expiring) {
+        const certDomainRecord = s.domains.find((d) => d.name === cert.domain);
+        if (cert.autoRenew === 'unused' || (certDomainRecord && !certDomainRecord.ssl.enabled)) {
+          results.push({
+            domain: cert.domain,
+            opId,
+            ok: true,
+            success: true,
+            skipped: 'unused',
+            notUsed: true,
+            message: 'not used: SSL is off for this domain (or no file uses it)',
+            certPath: null,
+            keyPath: null,
+            preflight: mockPreflight(cert.domain),
+            summary:
+              'SSL is off for this domain (or no nginx file uses this certificate), so it was left unchanged.',
+          });
+          continue;
+        }
         if (
           cert.domain === 'legacy.example.com' &&
           !s.challengeFixed.includes(cert.domain)
@@ -1710,7 +2189,131 @@ function handle(
   }
 
   // ── Nginx ─────────────────────────────────────────────────────────────────
-  if (path === '/nginx/status' && method === 'GET') return s.nginx;
+  if (path === '/nginx/status' && method === 'GET') {
+    return { ...s.nginx, owner: s.nginxOwner, pendingApply: s.pendingNginxApply };
+  }
+
+  if (path === '/nginx/owner' && method === 'GET') return s.nginxOwner;
+
+  if (path === '/nginx/owner-fix' && method === 'POST') {
+    if (s.scenario === 'nginx-elevation') {
+      fail(403, 'elevation_required', {
+        code: 'elevation_required',
+        message: 'Moving nginx under the Easy DevOps service needs an Administrator PowerShell. Run: ezz nginx owner-fix --confirm',
+        command: 'ezz nginx owner-fix --confirm',
+        shell: 'Administrator PowerShell',
+        fix: 'Open PowerShell with "Run as administrator" (Administrator PowerShell) and run: ezz nginx owner-fix --confirm',
+      });
+    }
+    if (data.confirm !== true) {
+      fail(409, 'needs_confirmation', {
+        ok: false,
+        code: 'needs_confirmation',
+        message: 'nginx will be stopped for a few seconds while it is moved under the Easy DevOps service.',
+        fix: 'Retry with confirm: true (CLI: ezz nginx owner-fix --confirm).',
+      });
+    }
+    s.nginxOwner = seedNginxOwner();
+    s.service.nginxOwner = s.nginxOwner;
+    s.settings.nginxManagedByService = true;
+    s.settings.nginxStartWithService = true;
+    persist();
+    return {
+      ok: true,
+      enabled: true,
+      owner: s.nginxOwner,
+      message: 'nginx is now owned by the Easy DevOps service.',
+    };
+  }
+
+  if (path === '/nginx/startup-cleanup' && method === 'POST') {
+    if (s.scenario === 'nginx-elevation') {
+      fail(403, 'elevation_required', {
+        code: 'elevation_required',
+        message: 'Cleaning up nginx startup entries needs an Administrator PowerShell. Run: ezz nginx startup-cleanup --confirm',
+        command: 'ezz nginx startup-cleanup --confirm',
+        shell: 'Administrator PowerShell',
+        fix: 'Open PowerShell with "Run as administrator" (Administrator PowerShell) and run: ezz nginx startup-cleanup --confirm',
+      });
+    }
+    if (data.confirm !== true) {
+      fail(409, 'needs_confirmation', {
+        ok: false,
+        code: 'needs_confirmation',
+        message: 'nginx startup entries will be moved to the Easy DevOps backup folder and disabled.',
+        fix: 'Retry with confirm: true (CLI: ezz nginx startup-cleanup --confirm).',
+      });
+    }
+    const entries = Array.isArray(data.entries)
+      ? data.entries
+      : (s.nginxOwner.startupEntries ?? []);
+    const moved = entries.map(
+      (entry, index) =>
+        `C:\\ProgramData\\easy-devops\\nginx-backups\\startup\\2026-12-16\\${
+          typeof entry === 'string'
+            ? entry
+            : (entry as { file?: string; name?: string })?.file ??
+              (entry as { name?: string })?.name ??
+              `entry-${index + 1}`
+        }`
+    );
+    s.nginxOwner = { ...s.nginxOwner, startupEntries: [] };
+    s.service.nginxOwner = s.nginxOwner;
+    persist();
+    return { ok: true, moved, restored: false, error: null, fix: null };
+  }
+
+  if (path === '/nginx/conflicts' && method === 'GET') {
+    return { conflicts: s.conflicts };
+  }
+
+  if (path === '/nginx/conflicts/resolve' && method === 'POST') {
+    const name = String(data.name ?? '');
+    const file = String(data.file ?? '');
+    if (!name || !file) fail(400, 'bad_request', { code: 'bad_request', error: 'name and file are required.' });
+    if (data.confirm !== true) {
+      fail(409, 'needs_confirmation', {
+        code: 'needs_confirmation',
+        message: `Move ${file} to the Easy DevOps backup folder?`,
+      });
+    }
+    const conflict = s.conflicts.find(
+      (entry) =>
+        entry.name === name &&
+        entry.definitions.some((definition) => definition.file === file && !definition.used && definition.legacy)
+    );
+    if (!conflict) {
+      fail(404, 'not_found', {
+        code: 'not_found',
+        error: `${file} is not a non-winning legacy duplicate for ${name}.`,
+      });
+    }
+    const target = conflict.definitions.find((definition) => definition.file === file);
+    if (target && !target.legacy) {
+      fail(400, 'not_legacy', {
+        code: 'not_legacy',
+        error: `${file} is a managed Easy DevOps config, not a legacy duplicate.`,
+      });
+    }
+    s.conflicts = s.conflicts
+      .map((entry) =>
+        entry.name === name
+          ? {
+              ...entry,
+              definitions: entry.definitions.filter((definition) => definition.file !== file),
+              duplicates: entry.duplicates?.filter((definition) => definition.file !== file),
+            }
+          : entry
+      )
+      .filter((entry) => entry.definitions.length > 1);
+    persist();
+    return {
+      ok: true,
+      movedTo: `/etc/nginx/conf/easy-devops-backup/2026-12-16/${file.split('/').pop() ?? file}`,
+      reloaded: true,
+      restored: false,
+    };
+  }
 
   if (path === '/nginx/configs' && method === 'GET') return Object.keys(s.configs);
 
@@ -1753,12 +2356,21 @@ function handle(
     const replacementBackup =
       current === undefined ? null : pushMockBackup(s, filename, current, 'restore');
     s.configs[filename] = backup.content;
+    const stoppedRestore = s.scenario === 'nginx-pending-stopped' || !s.nginx.running;
     persist();
     return {
+      ok: true,
       success: true,
       output: nginxTestOutput(),
       backupId: replacementBackup?.id ?? null,
-      reloaded: true,
+      applied: !stoppedRestore,
+      saved: true,
+      reloaded: !stoppedRestore,
+      pendingApply: stoppedRestore ? { reason: 'nginx_stopped' } : null,
+      ...(stoppedRestore
+        ? { message: 'Saved; nginx is not running, it will use this when it starts' }
+        : {}),
+      warnings: [],
     };
   }
 
@@ -1771,6 +2383,7 @@ function handle(
       mode: state.mode,
       conflicts: state.conflicts,
       nginxVersion: s.nginx.version ? `nginx/${s.nginx.version}` : 'nginx/1.26.2',
+      challengePath: state.challengePath !== false,
       unknownHostsSeen: { hosts: state.hosts, source: state.source, note: state.note },
       hosts: state.hosts,
       source: state.source,
@@ -1783,8 +2396,32 @@ function handle(
     if (s.scenario === 'nginx-elevation') mockElevationFailure();
     const enabled = data.enabled === true;
     const state = s.rejectUnknown;
+    const wasEnabled = state.enabled;
 
     if (enabled) {
+      if (s.scenario === 'nginx-pending') {
+        const detail =
+          'nginx reload failed: Access is denied (OpenEvent). nginx is owned by OPS\\deploy, not the Easy DevOps service (NT SERVICE\\EasyDevOps), so the service cannot signal it. Fix: turn on "nginx is managed by the service" (Settings → Service) and use the one-click owner fix (ezz nginx owner-fix from an Administrator PowerShell).';
+        const pending: PendingApply = {
+          pending: true,
+          reason: 'reload_failed',
+          detail,
+          files: ['/etc/nginx/conf.d/00-easy-devops-catchall.conf'],
+          at: new Date().toISOString(),
+        };
+        s.pendingNginxApply = pending;
+        s.service.pendingNginxApply = pending;
+        persist();
+        fail(500, 'nginx_reload_failed', {
+          code: 'nginx_reload_failed',
+          message: detail,
+          output: detail,
+          fix: 'Fix the nginx problem shown above, then run `ezz nginx reject-unknown on` again.',
+          restored: false,
+          pendingApply: { reason: 'reload_failed' },
+          disabledDistroDefaults: [],
+        });
+      }
       const conflicts = state.conflicts ?? [];
       const nonDistro = conflicts.filter((entry) => !entry.distroDefault);
       if (nonDistro.length > 0) {
@@ -1816,6 +2453,8 @@ function handle(
       state.mode = 'reject_handshake';
       state.conflicts = [];
       state.source = '/etc/nginx/logs/easy-devops-unknown.log';
+      state.challengePath = true;
+      const stopped = s.scenario === 'nginx-pending-stopped' || !s.nginx.running;
       persist();
       return {
         ok: true,
@@ -1823,6 +2462,14 @@ function handle(
         mode: 'reject_handshake',
         file: '/etc/nginx/conf.d/00-easy-devops-catchall.conf',
         logPath: '/etc/nginx/logs/easy-devops-unknown.log',
+        saved: true,
+        applied: !stopped,
+        reloaded: !stopped,
+        pendingApply: stopped ? { reason: 'nginx_stopped' } : null,
+        ...(stopped
+          ? { message: 'Saved; nginx is not running, it will use this when it starts' }
+          : {}),
+        warnings: ['nginx: [warn] protocol options redefined for 0.0.0.0:443'],
         disabledDistroDefaults:
           distroFiles.length > 0
             ? distroFiles.map((file) => ({ file, kind: 'symlink' }))
@@ -1833,8 +2480,26 @@ function handle(
     state.enabled = false;
     state.setting = false;
     state.mode = null;
+    const stoppedOff = s.scenario === 'nginx-pending-stopped' || !s.nginx.running;
     persist();
-    return { ok: true, enabled: false, removed: true, distroDefault: null, note: '' };
+    return {
+      ok: true,
+      enabled: false,
+      removed: wasEnabled,
+      distroDefault: null,
+      note: '',
+      saved: true,
+      applied: wasEnabled && !stoppedOff,
+      reloaded: wasEnabled && !stoppedOff,
+      pendingApply:
+        wasEnabled && stoppedOff ? { reason: 'nginx_stopped' } : null,
+      ...(wasEnabled && stoppedOff
+        ? { message: 'Saved; nginx is not running, it will use this when it starts' }
+        : {}),
+      warnings: wasEnabled
+        ? ['nginx: [warn] protocol options redefined for 0.0.0.0:443']
+        : [],
+    };
   }
 
   const configMatch = /^\/nginx\/config\/([^/]+)$/.exec(path);
@@ -1853,21 +2518,81 @@ function handle(
         : null;
       if (content.includes('definitely-broken')) {
         persist();
-        throw new ApiError(400, {
+        fail(422, 'nginx -t failed', {
+          ok: false,
           success: false,
+          error: 'nginx -t failed',
+          code: 'nginx_test_failed',
+          restored: true,
+          details:
+            `nginx: [emerg] unknown directive "definitely-broken" in /etc/nginx/conf.d/` +
+            filename +
+            ':1\nnginx: configuration file /etc/nginx/nginx.conf test failed',
           output:
             `nginx: [emerg] unknown directive "definitely-broken" in /etc/nginx/conf.d/` +
             filename +
-            ':1\nnginx: configuration file /etc/nginx/nginx.conf test failed\nThe previous file was restored.',
+            ':1\nnginx: configuration file /etc/nginx/nginx.conf test failed',
+          warnings: [],
         });
       }
+      if (content.includes('reload-fail')) {
+        const detail =
+          'nginx reload failed: Access is denied (OpenEvent). nginx is owned by OPS\\deploy, not the Easy DevOps service (NT SERVICE\\EasyDevOps), so the service cannot signal it.';
+        const pending: PendingApply = {
+          pending: true,
+          reason: 'reload_failed',
+          detail,
+          files: [`/etc/nginx/conf.d/${filename}`],
+          at: new Date().toISOString(),
+        };
+        s.pendingNginxApply = pending;
+        s.service.pendingNginxApply = pending;
+        s.configs[filename] = content;
+        persist();
+        return {
+          ok: false,
+          success: false,
+          code: 'reload_failed',
+          saved: true,
+          applied: false,
+          reloaded: false,
+          pendingApply: true,
+          error: detail,
+          output: null,
+          backupId: backup?.id ?? null,
+          warnings: [],
+        };
+      }
+      const stopped = s.scenario === 'nginx-pending-stopped' || !s.nginx.running;
       s.configs[filename] = content;
+      if (stopped) {
+        const pending: PendingApply = {
+          pending: true,
+          reason: 'nginx_stopped',
+          detail: null,
+          files: [`/etc/nginx/conf.d/${filename}`],
+          at: new Date().toISOString(),
+        };
+        s.pendingNginxApply = pending;
+        s.service.pendingNginxApply = pending;
+      } else {
+        s.pendingNginxApply = null;
+        s.service.pendingNginxApply = null;
+      }
       persist();
       return {
+        ok: true,
         success: true,
         output: nginxTestOutput(),
         backupId: backup?.id ?? null,
-        reloaded: true,
+        applied: !stopped,
+        saved: true,
+        reloaded: !stopped,
+        pendingApply: stopped ? { reason: 'nginx_stopped' } : null,
+        ...(stopped
+          ? { message: 'Saved; nginx is not running, it will use this when it starts' }
+          : {}),
+        warnings: [],
       };
     }
   }
@@ -1875,11 +2600,51 @@ function handle(
   const nginxAction = /^\/nginx\/(start|stop|restart|reload|test)$/.exec(path);
   if (nginxAction && method === 'POST') {
     const action = nginxAction[1];
-    if (action === 'start') s.nginx = { ...s.nginx, running: true, pid: s.nginx.pid ?? 1421 };
-    if (action === 'stop') s.nginx = { ...s.nginx, running: false, pid: null };
+    if (action === 'start') {
+      s.nginx = { ...s.nginx, running: true, pid: s.nginx.pid ?? 1421 };
+      s.nginxOwner = { ...s.nginxOwner, running: true, pids: [1421] };
+      s.service.nginxOwner = s.nginxOwner;
+    }
+    if (action === 'stop') {
+      s.nginx = { ...s.nginx, running: false, pid: null };
+      s.nginxOwner = { ...s.nginxOwner, running: false, pids: [] };
+      s.service.nginxOwner = s.nginxOwner;
+    }
+    if (action === 'reload') {
+      if (s.scenario === 'nginx-pending-stopped' && !s.nginx.running) {
+        fail(500, 'reload_failed', {
+          ok: false,
+          success: false,
+          code: 'reload_failed',
+          error: 'nginx is not running.',
+          output: 'nginx is not running.',
+        });
+      }
+      s.pendingNginxApply = null;
+      s.service.pendingNginxApply = null;
+    }
     if (action === 'test') persist();
     if (action !== 'test') persist();
-    return { success: true, output: action === 'test' ? nginxTestOutput() : `nginx ${action}: ok` };
+    if (action === 'reload') {
+      return {
+        ok: true,
+        success: true,
+        output: 'nginx: reloaded',
+        applied: true,
+        pendingApply: null,
+      };
+    }
+    if (action === 'test') {
+      return {
+        success: true,
+        output: nginxTestOutput(),
+        warnings: [
+          'nginx: [warn] conflicting server name "blog.example.com" on 0.0.0.0:443, ignored',
+          'nginx: [warn] protocol options redefined for 0.0.0.0:443',
+        ],
+      };
+    }
+    return { ok: true, success: true, output: `nginx ${action}: ok` };
   }
 
   // ── Processes & service ───────────────────────────────────────────────────
@@ -1887,7 +2652,13 @@ function handle(
 
   if (path === '/service' && method === 'GET') {
     if (s.scenario === 'service-pending' && s.service.probes?.pending) {
-      if (s.pendingUntil !== null && Date.now() < s.pendingUntil) return s.service;
+      if (s.pendingUntil !== null && Date.now() < s.pendingUntil) {
+        return {
+          ...s.service,
+          nginxOwner: s.nginxOwner,
+          pendingNginxApply: s.pendingNginxApply,
+        };
+      }
       // The probes finish: answer with the measured shape from now on, the way
       // the real cache fills in between two reads.
       s.service = {
@@ -1903,7 +2674,73 @@ function handle(
       s.pendingUntil = null;
       persist();
     }
-    return { ...s.service, failingRenewals: failingFromState(s) };
+    return {
+      ...s.service,
+      nginxOwner: s.nginxOwner,
+      pendingNginxApply: s.pendingNginxApply,
+      failingRenewals: failingFromState(s),
+    };
+  }
+
+  const operatorHelperMatch = /^\/service\/operator-helper\/([a-z]+)$/.exec(path);
+  if (operatorHelperMatch && method === 'POST') {
+    const action = operatorHelperMatch[1];
+    if (!['install', 'start', 'stop', 'restart', 'uninstall'].includes(action)) {
+      fail(400, 'unknown_action', {
+        error: `Unknown operator helper action: ${action}`,
+        fix: 'Use one of: install, start, stop, restart, uninstall.',
+      });
+    }
+    if (s.scenario === 'nginx-elevation' || s.scenario === 'service-elevation') {
+      fail(403, 'elevation_required', {
+        code: 'elevation_required',
+        action,
+        message: `The operator helper '${action}' action needs an Administrator PowerShell. Run: ezz operator ${action}`,
+        command: `ezz operator ${action}`,
+        shell: 'Administrator PowerShell',
+        fix: `Open PowerShell with "Run as administrator" (Administrator PowerShell) and run: ezz operator ${action}`,
+      });
+    }
+    const previous = s.service.operatorHelper ?? unsupportedOperatorHelper();
+    let helper: ServiceOperatorHelper = previous;
+    if (action === 'install') helper = runningOperatorHelper();
+    else if (action === 'start' || action === 'restart') {
+      helper = runningOperatorHelper();
+    } else if (action === 'stop') {
+      helper = {
+        ...previous,
+        supported: true,
+        installed: true,
+        running: false,
+        state: 'stopped',
+        serviceConnected: false,
+        fix: 'run ezz operator start from an Administrator PowerShell.',
+        text: 'Operator helper: stopped — run ezz operator start from an Administrator PowerShell.',
+      };
+    } else if (action === 'uninstall') {
+      helper = { ...notInstalledOperatorHelper() };
+    }
+    s.service.operatorHelper = helper;
+    persist();
+    return { ok: true, action, status: helper, text: helper.text };
+  }
+
+  if (path === '/service/operator-helper/logs' && method === 'GET') {
+    const helper = s.service.operatorHelper ?? unsupportedOperatorHelper();
+    if (!helper.installed) {
+      return {
+        lines: [],
+        text: '',
+        note: helper.text || 'The operator helper is not installed.',
+      };
+    }
+    const lines = [
+      '2026-12-16 09:00:01 [operator-helper] pipe host ready',
+      '2026-12-16 09:00:02 [operator-helper] service channel authenticated',
+      '2026-12-16 09:01:12 [operator-helper] exec pm2 jlist ok',
+      '2026-12-16 09:02:30 [operator-helper] heartbeat ok',
+    ];
+    return { lines, text: lines.join('\n') };
   }
 
   const serviceActionMatch = /^\/service\/(start|stop|restart)$/.exec(path);
@@ -2111,6 +2948,18 @@ function handle(
         fail(400, 'pm2RestoreAfterReboot must be true or false');
       }
       next.pm2RestoreAfterReboot = data.pm2RestoreAfterReboot;
+    }
+    if (data.nginxManagedByService !== undefined) {
+      if (typeof data.nginxManagedByService !== 'boolean') {
+        fail(400, 'nginxManagedByService must be true or false');
+      }
+      next.nginxManagedByService = data.nginxManagedByService;
+    }
+    if (data.nginxStartWithService !== undefined) {
+      if (typeof data.nginxStartWithService !== 'boolean') {
+        fail(400, 'nginxStartWithService must be true or false');
+      }
+      next.nginxStartWithService = data.nginxStartWithService;
     }
 
     const nextAuth = next.dashboardAuth;

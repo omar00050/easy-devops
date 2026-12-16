@@ -28,6 +28,9 @@ export function createProcessesRouter(controller = new ProcessesController()) {
   router.post('/service/start', (req, res) => controller.start(req, res));
   router.post('/service/stop', (req, res) => controller.stop(req, res));
   router.post('/service/restart', (req, res) => controller.restart(req, res));
+  // 1.4.11 (Part A): the Windows Server operator helper.
+  router.post('/service/operator-helper/:action', (req, res) => controller.operatorHelperAction(req, res));
+  router.get('/service/operator-helper/logs', (req, res) => controller.operatorHelperLogs(req, res));
 
   // Installing PM2, offered when the first app is created on a machine that
   // does not have it. It is not a process action and names no app, so it is

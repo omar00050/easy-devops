@@ -12,13 +12,16 @@ import type {
   Domain,
   DomainNotifications,
   HubStatus,
+  NginxOwner,
   NginxStatus,
   NotificationChannel,
   PermissionGroup,
   ProcessApp,
   ProcessesResponse,
+  ServerNameConflict,
   ServiceStatus,
   Settings,
+  UnmanagedCertificate,
 } from '../types';
 
 export const isoDaysFromNow = (days: number): string =>
@@ -85,6 +88,7 @@ export function seedDomains(): Domain[] {
       name: 'app.example.com',
       port: 3000,
       www: true,
+      behindCloudflare: true,
       ssl: {
         enabled: true,
         ...sslPaths('app.example.com'),
@@ -94,6 +98,7 @@ export function seedDomains(): Domain[] {
       },
       certExpiry: isoDaysFromNow(95),
       daysLeft: 95,
+      configStatus: { matches: 'ok', matchesSettings: true },
       security: {
         rateLimit: true,
         rateLimitRate: 10,
@@ -115,6 +120,8 @@ export function seedDomains(): Domain[] {
       name: 'api.example.com',
       port: 8080,
       upstreamType: 'https',
+      sslPathWarning: true,
+      configStatus: { matches: 'out-of-step', matchesSettings: false },
       ssl: {
         enabled: true,
         ...sslPaths('api.example.com'),
@@ -184,7 +191,8 @@ export function seedCertificates(): Certificate[] {
       autoRenew: 'auto',
       autoRenewDays: 7,
       renewal: { lastResult: 'renewed', lastError: null, failures: 0, lastAttemptAt: Date.now() - 86_400_000 },
-      served: { notAfter: appExpiry, fingerprintMatches: true },
+      served: { notAfter: appExpiry, fingerprintMatches: true, reason: null, servingFile: null },
+      configStatus: { matches: 'ok', matchesSettings: true },
     },
     {
       domain: 'api.example.com',
@@ -200,7 +208,13 @@ export function seedCertificates(): Certificate[] {
         lastAttemptAt: Date.now() - 5 * 3_600_000,
       },
       // nginx serves an older certificate than the file on disk.
-      served: { notAfter: isoDaysFromNow(5), fingerprintMatches: false },
+      served: {
+        notAfter: isoDaysFromNow(5),
+        fingerprintMatches: false,
+        reason: 'fingerprint-differs',
+        servingFile: '/etc/nginx/conf.d/api.example.com.conf',
+      },
+      configStatus: { matches: 'out-of-step', matchesSettings: false },
     },
     {
       domain: 'legacy.example.com',
@@ -213,7 +227,12 @@ export function seedCertificates(): Certificate[] {
         failures: 4,
         lastAttemptAt: Date.now() - 1_800_000,
       },
-      served: { notAfter: legacyExpiry, fingerprintMatches: true },
+      served: {
+        notAfter: legacyExpiry,
+        fingerprintMatches: false,
+        reason: 'other-file-serves',
+        servingFile: '/etc/nginx/conf.d/default.conf',
+      },
     },
     // The certificate directory exists but no certificate file was ever
     // written: a neutral "Not issued yet" with an Issue action, not an error.
@@ -246,7 +265,158 @@ export function seedCertificates(): Certificate[] {
       autoRenew: 'unused',
       autoRenewDays: 7,
       renewal: { lastResult: null, lastError: null, failures: 0, lastAttemptAt: null },
-      served: { notAfter: blogExpiry, fingerprintMatches: true },
+      served: { notAfter: blogExpiry, fingerprintMatches: true, reason: null, servingFile: null },
+      configStatus: { matches: 'hand-edited', matchesSettings: false },
+    },
+  ];
+}
+
+/** 1.4.11: nginx owner/startup entries for the mock. */
+export function seedNginxOwner(): NginxOwner {
+  return {
+    supported: true,
+    managed: true,
+    startWithService: true,
+    running: true,
+    pids: [1421],
+    owner: 'service',
+    ownerName: 'NT SERVICE\\EasyDevOps',
+    isService: true,
+    startupEntries: [
+      {
+        kind: 'shortcut',
+        file: 'C:\\Users\\ops\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\nginx.lnk',
+        user: 'ops',
+      },
+      {
+        kind: 'task',
+        name: 'LegacyNginxStart',
+        detail: 'Starts nginx at logon',
+      },
+    ],
+    fix: null,
+    text: 'nginx is running as the Easy DevOps service.',
+  };
+}
+
+export function seedForeignNginxOwner(): NginxOwner {
+  return {
+    supported: true,
+    managed: false,
+    startWithService: false,
+    running: true,
+    pids: [3310],
+    owner: 'user',
+    ownerName: 'OPS\\deploy',
+    isService: false,
+    startupEntries: [
+      {
+        kind: 'shortcut',
+        file: 'C:\\Users\\ops\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\nginx.lnk',
+        user: 'ops',
+      },
+      {
+        kind: 'script',
+        file: 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp\\start-nginx.cmd',
+        user: 'all users',
+      },
+      {
+        kind: 'task',
+        name: 'LegacyNginxStart',
+        detail: 'Starts nginx at logon',
+      },
+    ],
+    fix:
+      'nginx is running as OPS\\deploy, not the Easy DevOps service. A renewal reload can fail with Access denied. Fix: turn on "nginx is managed by the service" and run the one-click owner fix (ezz nginx owner-fix, Administrator PowerShell).',
+    text: 'nginx is running as OPS\\deploy, not the Easy DevOps service.',
+  };
+}
+
+export function seedUnsupportedNginxOwner(): NginxOwner {
+  return {
+    supported: false,
+    running: false,
+    owner: 'none',
+    ownerName: null,
+    isService: false,
+    startupEntries: [],
+    fix: null,
+    text: 'nginx is not running.',
+  };
+}
+
+/** 1.4.11 D.6: unmanaged certificates for the mock. */
+export function seedUnmanagedCertificates(): UnmanagedCertificate[] {
+  const near = isoDaysFromNow(9);
+  const expired = isoDaysFromNow(-5);
+  return [
+    {
+      certFile: '/etc/letsencrypt/live/blog.example.com/fullchain.pem',
+      keyFile: '/etc/letsencrypt/live/blog.example.com/privkey.pem',
+      names: ['blog.example.com', 'www.blog.example.com'],
+      notAfter: near,
+      daysLeft: 9,
+      expired: false,
+      nearExpiry: true,
+      usedBy: ['/etc/nginx/conf.d/blog.example.com.conf'],
+    },
+    {
+      certFile: 'C:\\certbot\\live\\old.example.com\\fullchain.pem',
+      keyFile: 'C:\\certbot\\live\\old.example.com\\privkey.pem',
+      names: ['old.example.com'],
+      notAfter: expired,
+      daysLeft: -5,
+      expired: true,
+      nearExpiry: false,
+      usedBy: ['/etc/nginx/conf.d/old.example.com.conf'],
+    },
+  ];
+}
+
+/** 1.4.11 D.3: conflicting server-name definitions for the mock. */
+export function seedConflicts(): ServerNameConflict[] {
+  const appUsed = {
+    file: '/etc/nginx/conf.d/app.example.com.conf',
+    line: 1,
+    managed: true,
+    legacy: false,
+    used: true,
+  };
+  const appLegacy = {
+    file: '/etc/nginx/conf.d/app-legacy.conf',
+    line: 1,
+    managed: false,
+    legacy: true,
+    used: false,
+  };
+  const blogUsed = {
+    file: '/etc/nginx/conf.d/blog.example.com.conf',
+    line: 10,
+    managed: true,
+    legacy: false,
+    used: true,
+  };
+  const blogDuplicate = {
+    file: '/etc/nginx/conf.d/blog-extra.conf',
+    line: 4,
+    managed: true,
+    legacy: false,
+    used: false,
+  };
+  return [
+    {
+      name: 'app.example.com',
+      port: 80,
+      definitions: [appUsed, appLegacy],
+      usedFile: appUsed.file,
+      duplicates: [appLegacy],
+    },
+    {
+      name: 'blog.example.com',
+      port: 443,
+      definitions: [blogUsed, blogDuplicate],
+      usedFile: blogUsed.file,
+      duplicates: [blogDuplicate],
     },
   ];
 }
@@ -493,7 +663,7 @@ export function seedProcesses(): ProcessesResponse {
 /** Mirrors API-CONTRACT.md 2.0.0 `GET /api/service`. */
 export function seedService(): ServiceStatus {
   return {
-    pm2: { installed: true, version: '6.0.14', path: '/usr/local/bin/pm2' },
+    pm2: { installed: true, version: '6.0.14', path: '/usr/local/bin/pm2', via: null },
     dev: false,
     dataDir: '/var/lib/easy-devops',
     backgroundService: {
@@ -561,6 +731,8 @@ export function seedSettings(): Settings {
     sslAutoRenewDaysMin: 1,
     sslAutoRenewDaysMax: 30,
     pm2RestoreAfterReboot: true,
+    nginxManagedByService: false,
+    nginxStartWithService: false,
     deployDir: '/home/ops/.config/easy-devops/ez_deploys',
     deployDirDefault: '/home/ops/.config/easy-devops/ez_deploys',
     deployDirIsDefault: true,

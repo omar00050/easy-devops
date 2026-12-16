@@ -1,8 +1,19 @@
-import fs from 'fs/promises';
 import { run } from '../../core/shell.js';
 import { loadConfig } from '../../core/config.js';
 import { getDomains, saveDomains, findDomain, createDomain, DOMAIN_DEFAULTS } from '../../core/domains-db.js';
-import { writeConfWithTest } from '../../core/nginx-apply.js';
+import {
+  writeConfWithTest,
+  removeConfWithApply,
+  rewriteDomainConfig,
+  confStatusForDomain,
+  nginxRunningNow,
+  describeReloadFailure,
+  markNginxStopped,
+  markReloadFailed,
+  markReloadOk,
+} from '../../core/nginx-apply.js';
+import { runNginxTest, runNginxReload } from '../../core/nginx-service.js';
+import { normalizeDomainCertPaths, domainConfHasBackslashPaths } from '../../core/cert-paths.js';
 import { nginxDomainError } from '../../core/nginx-fields.js';
 import {
   missingCertFiles, CERT_MISSING_HINT,
@@ -10,7 +21,7 @@ import {
 } from '../../core/cert-usage.js';
 import { getCertExpiry } from '../../core/cert-reader.js';
 import { findCertificateForDomain } from '../../core/cert-suggest.js';
-import { isWindows, nginxTestCmd, nginxReloadCmd, isNginxTestOk, hasBackslashPath } from '../../core/platform.js';
+import { isWindows, nginxTestCmd, nginxReloadCmd, isNginxTestOk } from '../../core/platform.js';
 import {
   validateDomainName, validatePort, validateUpstreamType,
   validateMaxBodySize, validateBehindCloudflare,
@@ -30,23 +41,99 @@ function sendHandEdited(res, error) {
 }
 
 /**
+ * D.5: a domain behind Cloudflare with the HTTP → HTTPS redirect on can loop
+ * when Cloudflare's SSL/TLS mode is Flexible. Additive warning only; never
+ * blocks saving.
+ */
+function cloudflareWarnings(domain) {
+  if (domain?.behindCloudflare === true && domain?.ssl?.redirect === true) {
+    return [{
+      code: 'cloudflare_redirect_loop',
+      message: "This domain is behind Cloudflare with the HTTP → HTTPS redirect on. If Cloudflare's SSL/TLS mode is Flexible the redirect loops.",
+      fix: 'Set Cloudflare SSL/TLS encryption mode to Full (strict).',
+    }];
+  }
+  return [];
+}
+
+/**
  * Maps a failed writeConfWithTest() result to an API error body, preserving
  * the Linux permissions hint that the old inline checks surfaced.
- * @param {{ error: string|null, output: string }} applied
+ * @param {{ error: string|null, output: string, testFailed?: boolean,
+ *   restored?: boolean, warnings?: string[] }} applied
  */
 function applyErrorResponse(applied) {
   const output = applied.output || '';
-  if (!isWindows && output.includes('password is required')) {
+  const isTestFailure = applied.testFailed === true
+    || /^nginx -t failed:/i.test(String(applied.error ?? ''));
+  if (!isTestFailure) {
+    if (!isWindows && output.includes('password is required')) {
+      return {
+        error: 'nginx -t failed: Linux permissions not configured. Open Settings → Setup Linux Permissions.',
+        details: applied.error,
+        restored: applied.restored === true,
+        output,
+        warnings: Array.isArray(applied.warnings) ? applied.warnings : [],
+      };
+    }
     return {
-      error: 'Linux permissions not configured. Open Settings → Setup Linux Permissions.',
+      error: applied.error ?? 'nginx config test failed',
+      details: applied.error,
+      restored: applied.restored === true,
       output,
+      warnings: Array.isArray(applied.warnings) ? applied.warnings : [],
     };
   }
-  return { error: 'nginx config test failed', details: applied.error, output };
+  return {
+    error: 'nginx -t failed',
+    details: applied.error,
+    restored: applied.restored === true,
+    output,
+    warnings: Array.isArray(applied.warnings) ? applied.warnings : [],
+  };
 }
 
 function isAppliedAccessDenied(applied) {
   return isAccessDenied({ message: `${applied?.error ?? ''}\n${applied?.output ?? ''}` });
+}
+
+/**
+ * The additive apply fields shared by create, update, rewrite and delete
+ * (D.9). A reload failure is saved: applied is false and code/error say why.
+ */
+function appliedFields(result, domain = null) {
+  const warnings = [
+    ...(Array.isArray(result?.warnings) ? result.warnings : []),
+    ...cloudflareWarnings(domain),
+  ];
+  return {
+    applied: result?.applied === true,
+    saved: result?.saved === true,
+    reloaded: result?.reloaded === true,
+    pendingApply: result?.pendingApply ?? null,
+    warnings,
+    ...(result?.nginxRunning !== undefined ? { nginxRunning: result.nginxRunning } : {}),
+    ...(result?.message ? { message: result.message } : {}),
+    ...(result?.code ? { code: result.code } : {}),
+    ...(result?.error ? { error: result.error } : {}),
+    ...(result?.backupId ? { backupId: result.backupId } : {}),
+  };
+}
+
+function deleteFailureBody(applied) {
+  const output = applied.output || '';
+  const isTestFailure = applied.testFailed === true
+    || /^nginx -t failed:/i.test(String(applied.error ?? ''));
+  return {
+    error: isTestFailure ? 'nginx -t failed' : (applied.error ?? 'Failed to delete conf file'),
+    ...(isTestFailure
+      ? { code: applied.code ?? 'nginx_test_failed' }
+      : (applied.code ? { code: applied.code } : {})),
+    details: applied.error ?? null,
+    restored: applied.restored === true,
+    output,
+    warnings: Array.isArray(applied.warnings) ? applied.warnings : [],
+  };
 }
 
 function certMissingBody({ certPath, keyPath }) {
@@ -76,25 +163,66 @@ function publicCertificateOutcome(result) {
 }
 
 class DomainsController {
+  /**
+   * `deps.applyDeps` is passed through to the nginx apply pipeline (test,
+   * reload, nginxRunning, dataDir) so a suite can exercise the real routes with
+   * fakes and never run nginx. Other keys are injectable seams for tests.
+   */
+  constructor(deps = {}) {
+    this.deps = deps ?? {};
+  }
+
+  fn(name, fallback) {
+    return typeof this.deps[name] === 'function' ? this.deps[name] : fallback;
+  }
+
+  applyOptions(extra = {}) {
+    return {
+      ...extra,
+      ...(this.deps.applyDeps !== undefined ? { deps: this.deps.applyDeps } : {}),
+    };
+  }
+
+  async decorateDomain(domain) {
+    const { expiry, daysLeft } = await this.fn('getCertExpiry', getCertExpiry)(domain.name);
+    const notifications = this.fn('getDomainNotifConfig', getDomainNotifConfig)(domain.name);
+    // D.10: the warning comes from the REAL nginx file, never the stored
+    // settings — a file already using forward slashes has nothing to warn about.
+    const sslPathWarning = await this.fn('domainConfHasBackslashPaths', domainConfHasBackslashPaths)(domain);
+    let configStatus = null;
+    try {
+      const status = this.fn('confStatusForDomain', confStatusForDomain)(domain);
+      if (status && typeof status === 'object') {
+        configStatus = {
+          matches: status.matches,
+          matchesSettings: status.matchesSettings === true,
+        };
+      }
+    } catch {
+      configStatus = null;
+    }
+    return { ...domain, certExpiry: expiry, daysLeft, notifications, sslPathWarning, configStatus };
+  }
+
   async list(req, res, next) {
     try {
       const domains = getDomains();
-      const result = await Promise.all(
-        domains.map(async (domain) => {
-          const { expiry, daysLeft } = await getCertExpiry(domain.name);
-          const notifications = getDomainNotifConfig(domain.name);
-          // Report-only: existing configs are never rewritten automatically.
-          // Saving the domain regenerates it through the shared apply, which
-          // writes forward-slash paths and clears the warning.
-          const sslPathWarning = Boolean(
-            isWindows &&
-              domain.ssl?.enabled &&
-              (hasBackslashPath(domain.ssl.certPath) || hasBackslashPath(domain.ssl.keyPath))
-          );
-          return { ...domain, certExpiry: expiry, daysLeft, notifications, sslPathWarning };
-        })
-      );
+      const result = await Promise.all(domains.map((domain) => this.decorateDomain(domain)));
       res.json(result);
+    } catch (error) {
+      if (sendAccessDenied(error, res)) return;
+      next(error);
+    }
+  }
+
+  /** GET /api/domains/:name — the same shape as one list item. */
+  async get(req, res, next) {
+    try {
+      const domain = findDomain(req.params.name);
+      if (!domain) {
+        return res.status(404).json({ error: `Domain not found: ${req.params.name}` });
+      }
+      res.json(await this.decorateDomain(domain));
     } catch (error) {
       if (sendAccessDenied(error, res)) return;
       next(error);
@@ -103,7 +231,8 @@ class DomainsController {
 
   async create(req, res, next) {
     try {
-      const body = req.body ?? {};
+      // D.10: normalise the cert paths before validation and storage.
+      const body = normalizeDomainCertPaths(req.body ?? {});
 
       // Validate required fields
       const fieldError = nginxDomainError(body);
@@ -146,7 +275,7 @@ class DomainsController {
         }
 
         // Build domain object with defaults
-        const domain = createDomain({
+        const domain = normalizeDomainCertPaths(createDomain({
           name: body.name,
           port: backendIsUrl && body.port == null ? null : Number(body.port),
           backendHost: body.backendHost ?? DOMAIN_DEFAULTS.backendHost,
@@ -183,7 +312,7 @@ class DomainsController {
           wildcard: body.wildcard ?? false,
           behindCloudflare: body.behindCloudflare ?? false,
           enabled: true,
-        });
+        }));
 
         // Cert existence check (FR-001): prevent saving a config that references non-existent cert files
         const missingCert = await missingCertFiles(domain);
@@ -191,10 +320,14 @@ class DomainsController {
           return res.status(422).json(certMissingBody(missingCert));
         }
 
-        // Shared core apply: writes, tests via isNginxTestOk(), and on Windows
-        // retries once with escaped backslash cert paths before rolling back.
-        const applied = await writeConfWithTest(domain);
-        if (!applied.ok) {
+        // Shared core apply (D.9): writes, tests, reloads and tracks pending.
+        const applied = await this.fn('writeConfWithTest', writeConfWithTest)(
+          domain,
+          this.applyOptions(),
+        );
+        const savedOk = applied.ok === true
+          || (applied.saved === true && applied.code === 'reload_failed');
+        if (!savedOk) {
           if (isAppliedAccessDenied(applied)) {
             return sendAccessDenied(
               new Error(applied.output || applied.error || 'EACCES: permission denied'),
@@ -215,7 +348,11 @@ class DomainsController {
           } catch { /* ignore validation errors — fall back to defaults */ }
         }
 
-        return res.status(201).json({ ...domain, notifications: getDomainNotifConfig(domain.name) });
+        return res.status(201).json({
+          ...domain,
+          notifications: getDomainNotifConfig(domain.name),
+          ...appliedFields(applied, domain),
+        });
       });
     } catch (error) {
       if (error?.code === 'hand_edited') return sendHandEdited(res, error);
@@ -232,7 +369,7 @@ class DomainsController {
         return res.status(404).json({ error: `Domain not found: ${name}` });
       }
 
-      const body = req.body ?? {};
+      const body = normalizeDomainCertPaths(req.body ?? {});
 
       // Validate port if provided (skip when backendHost is a full external URL)
       const fieldError = nginxDomainError({ ...body, backendHost: body.backendHost ?? existing.backendHost, name: existing.name });
@@ -275,7 +412,7 @@ class DomainsController {
         const allowOverwrite = overwrite === true;
 
         // Deep merge nested objects
-        const updatedDomain = {
+        const updatedDomain = normalizeDomainCertPaths({
           ...current,
           ...updates,
           ssl: { ...current.ssl, ...updates.ssl },
@@ -284,7 +421,7 @@ class DomainsController {
           advanced: { ...current.advanced, ...updates.advanced },
           wildcard: updates.wildcard ?? current.wildcard ?? false,
           updatedAt: new Date().toISOString(),
-        };
+        });
 
         // An update must not point nginx at certificate files that are not on disk.
         const mergedError = nginxDomainError(updatedDomain);
@@ -294,10 +431,15 @@ class DomainsController {
           return res.status(422).json(certMissingBody(missingCert));
         }
 
-        // Shared core apply — snapshots the current file and restores it exactly
-        // if every attempt fails, so no .bak juggling is needed here.
-        const applied = await writeConfWithTest(updatedDomain, { overwrite: allowOverwrite });
-        if (!applied.ok) {
+        // Shared core apply (D.9) — snapshots the current file and restores it exactly
+        // if nginx -t fails; a reload failure keeps the tested file pending.
+        const applied = await this.fn('writeConfWithTest', writeConfWithTest)(
+          updatedDomain,
+          this.applyOptions({ overwrite: allowOverwrite }),
+        );
+        const savedOk = applied.ok === true
+          || (applied.saved === true && applied.code === 'reload_failed');
+        if (!savedOk) {
           if (isAppliedAccessDenied(applied)) {
             return sendAccessDenied(
               new Error(applied.output || applied.error || 'EACCES: permission denied'),
@@ -319,7 +461,11 @@ class DomainsController {
           } catch { /* ignore validation errors — keep existing config */ }
         }
 
-        return res.json({ ...updatedDomain, notifications: getDomainNotifConfig(name) });
+        return res.json({
+          ...updatedDomain,
+          notifications: getDomainNotifConfig(name),
+          ...appliedFields(applied, updatedDomain),
+        });
       });
     } catch (error) {
       if (error?.code === 'hand_edited') return sendHandEdited(res, error);
@@ -338,16 +484,23 @@ class DomainsController {
           return res.status(404).json({ error: `Domain not found: ${name}` });
         }
 
-        // Remove the nginx reference before asking the shared certificate
-        // deletion path whether anything else still uses the key material.
+        // D.9: removing the nginx file goes through the shared apply pipeline
+        // while the certificate lifecycle lock is held. A failed test restores
+        // the file byte for byte and keeps the domain record.
+        let applied = null;
         if (domain.configFile) {
-          try {
-            await fs.unlink(domain.configFile);
-          } catch (err) {
-            if (err.code !== 'ENOENT') {
-              if (sendAccessDenied(err, res)) return;
-              return res.status(500).json({ error: 'Failed to delete conf file', details: err.message });
+          applied = await this.fn('removeConfWithApply', removeConfWithApply)(
+            domain.configFile,
+            this.applyOptions(),
+          );
+          if (!applied.ok && applied.code !== 'reload_failed') {
+            if (isAppliedAccessDenied(applied)) {
+              return sendAccessDenied(
+                new Error(applied.output || applied.error || 'EACCES: permission denied'),
+                res,
+              );
             }
+            return res.status(500).json(deleteFailureBody(applied));
           }
         }
 
@@ -359,10 +512,30 @@ class DomainsController {
           certificate = publicCertificateOutcome(result);
         }
 
+        const fields = applied
+          ? {
+            applied: applied.applied === true,
+            saved: applied.saved === true,
+            reloaded: applied.reloaded === true,
+            pendingApply: applied.pendingApply ?? null,
+            warnings: Array.isArray(applied.warnings) ? applied.warnings : [],
+            ...(applied.message ? { message: applied.message } : {}),
+            ...(applied.code ? { code: applied.code } : {}),
+            ...(applied.error ? { error: applied.error } : {}),
+          }
+          : {
+            applied: true,
+            saved: true,
+            reloaded: false,
+            pendingApply: null,
+            warnings: [],
+          };
+
         return res.json({
           deleted: name,
           certDeleted: certificate?.certDeleted ?? false,
           ...(certificate?.certRetained ? certificate : {}),
+          ...fields,
         });
       });
     } catch (error) {
@@ -392,57 +565,197 @@ class DomainsController {
       const enabledPath = basePath;
       const disabledPath = `${basePath}.disabled`;
 
-      if (isEnabled) {
-        // Disable: rename .conf → .conf.disabled, then reload nginx
-        try {
-          await renameWithRetryAsync(enabledPath, disabledPath);
-        } catch (err) {
-          if (sendAccessDenied(err, res)) return;
-          return res.status(500).json({ error: 'Failed to rename config file', details: err.message });
-        }
+      const dataDir = this.deps.applyDeps?.dataDir;
+      const markOptions = (files, extra = {}) => ({
+        ...extra,
+        files,
+        ...(dataDir !== undefined ? { dataDir } : {}),
+      });
+      const applyDeps = this.deps.applyDeps ?? {};
 
-        const domains = getDomains();
-        const idx = domains.findIndex(d => d.name === name);
-        domains[idx] = { ...domain, enabled: false, configFile: disabledPath, updatedAt: new Date().toISOString() };
-        saveDomains(domains);
-
-        // Reload so nginx stops serving this domain
-        await run(isWindows ? nginxReloadCmd(nginxDir) : 'sudo -n /usr/bin/systemctl reload nginx', { cwd: nginxDir });
-
-        return res.json({ enabled: false });
-      } else {
-        // Enable: rename .conf.disabled → .conf, test, reload
-        try {
-          await renameWithRetryAsync(disabledPath, enabledPath);
-        } catch (err) {
-          if (sendAccessDenied(err, res)) return;
-          return res.status(500).json({ error: 'Failed to rename config file', details: err.message });
-        }
-
-        const testCmd = isWindows ? nginxTestCmd(nginxDir) : 'nginx -t';
-        const testResult = await run(testCmd, { cwd: nginxDir });
-        if (!isNginxTestOk(testResult)) {
-          // Roll back rename
-          await renameWithRetryAsync(enabledPath, disabledPath).catch(() => {});
-          const output = testResult.stderr || testResult.stdout;
-          if (isAccessDenied({ message: output })) {
-            return sendAccessDenied(new Error(output), res);
-          }
-          const error = !isWindows && output.includes('password is required')
-            ? 'Linux permissions not configured. Open Settings → Setup Linux Permissions.'
-            : 'nginx config test failed';
-          return res.status(500).json({ error, output });
-        }
-
-        const domains = getDomains();
-        const idx = domains.findIndex(d => d.name === name);
-        domains[idx] = { ...domain, enabled: true, configFile: enabledPath, updatedAt: new Date().toISOString() };
-        saveDomains(domains);
-
-        await run(isWindows ? nginxReloadCmd(nginxDir) : 'sudo -n /usr/bin/systemctl reload nginx', { cwd: nginxDir });
-
-        return res.json({ enabled: true });
+      // One rename, one nginx -t, one reload (D.9): the same test applies to
+      // enabling and disabling. A failed test rolls the rename back.
+      const from = isEnabled ? enabledPath : disabledPath;
+      const to = isEnabled ? disabledPath : enabledPath;
+      const targetEnabled = !isEnabled;
+      try {
+        await renameWithRetryAsync(from, to);
+      } catch (err) {
+        if (sendAccessDenied(err, res)) return;
+        return res.status(500).json({ error: 'Failed to rename config file', details: err.message });
       }
+
+      const tested = await this.fn('runNginxTest', runNginxTest)(nginxDir, applyDeps);
+      if (!tested.ok) {
+        await renameWithRetryAsync(to, from).catch(() => {});
+        const output = tested.output || '';
+        if (isAccessDenied({ message: output })) {
+          return sendAccessDenied(new Error(output), res);
+        }
+        return res.status(500).json({
+          error: 'nginx -t failed',
+          code: 'nginx_test_failed',
+          details: output,
+          output,
+          restored: true,
+          warnings: Array.isArray(tested.warnings) ? tested.warnings : [],
+        });
+      }
+
+      const warnings = Array.isArray(tested.warnings) ? tested.warnings : [];
+      const domains = getDomains();
+      const idx = domains.findIndex((d) => d.name === name);
+      domains[idx] = {
+        ...domain,
+        enabled: targetEnabled,
+        configFile: to,
+        updatedAt: new Date().toISOString(),
+      };
+      saveDomains(domains);
+
+      const running = await this.fn('nginxRunningNow', nginxRunningNow)(applyDeps);
+      if (!running) {
+        this.fn('markNginxStopped', markNginxStopped)(markOptions([to]));
+        return res.json({
+          enabled: targetEnabled,
+          applied: false,
+          saved: true,
+          reloaded: false,
+          nginxRunning: false,
+          pendingApply: { reason: 'nginx_stopped' },
+          warnings,
+          message: 'Saved; nginx is not running, it will use this when it starts',
+        });
+      }
+
+      const reloaded = await this.fn('runNginxReload', runNginxReload)(nginxDir, applyDeps);
+      if (!reloaded.ok) {
+        const reloadOutput = String(reloaded.output ?? '');
+        const describeFailure = this.fn('describeReloadFailure', describeReloadFailure);
+        const reloadError = describeFailure(reloadOutput);
+        this.fn('markReloadFailed', markReloadFailed)(
+          markOptions([to], { detail: reloadOutput }),
+        );
+        return res.json({
+          enabled: targetEnabled,
+          applied: false,
+          saved: true,
+          reloaded: false,
+          nginxRunning: true,
+          code: 'reload_failed',
+          error: reloadError,
+          pendingApply: { reason: 'reload_failed' },
+          warnings,
+        });
+      }
+
+      this.fn('markReloadOk', markReloadOk)(
+        dataDir !== undefined ? { dataDir } : {},
+      );
+      return res.json({
+        enabled: targetEnabled,
+        applied: true,
+        saved: true,
+        reloaded: true,
+        nginxRunning: true,
+        pendingApply: null,
+        warnings,
+      });
+    } catch (error) {
+      if (sendAccessDenied(error, res)) return;
+      next(error);
+    }
+  }
+
+  /**
+   * POST /api/domains/:name/rewrite-config { overwrite? }
+   * D.4: regenerate a managed file from the stored settings through the shared
+   * apply pipeline; a hand-edited file needs overwrite: true (409 otherwise).
+   */
+  async rewriteConfig(req, res, next) {
+    try {
+      const { name } = req.params;
+      const overwrite = req.body?.overwrite === true;
+      const result = await this.fn('rewriteDomainConfig', rewriteDomainConfig)(
+        name,
+        this.applyOptions({ overwrite }),
+      );
+
+      if (result?.code === 'not_found') {
+        return res.status(404).json({
+          ok: false,
+          code: 'not_found',
+          error: result.error ?? `Domain not found: ${name}`,
+          fix: result.fix ?? 'Save the domain first, then rewrite its nginx config.',
+        });
+      }
+
+      const domain = findDomain(name) ?? null;
+      const file = result?.file ?? result?.confPath ?? null;
+      const extra = {
+        diff: result?.diff ?? null,
+        ...(file ? { file } : {}),
+        ...(result?.backupId !== undefined ? { backupId: result.backupId } : {}),
+        ...(result?.style !== undefined ? { style: result.style } : {}),
+      };
+
+      if (result?.ok === true) {
+        return res.json({
+          ok: true,
+          domain: name,
+          ...appliedFields(result, domain),
+          ...extra,
+          ...(result.output !== undefined ? { output: result.output } : {}),
+        });
+      }
+      if (result?.saved === true && result?.code === 'reload_failed') {
+        return res.json({
+          ok: false,
+          domain: name,
+          ...appliedFields(result, domain),
+          ...extra,
+        });
+      }
+      if (result?.testFailed === true
+        || /^nginx -t failed:/i.test(String(result?.error ?? ''))) {
+        return res.status(500).json({
+          error: 'nginx -t failed',
+          code: 'nginx_test_failed',
+          details: result.error,
+          restored: result.restored === true,
+          output: result.output ?? '',
+          warnings: Array.isArray(result.warnings) ? result.warnings : [],
+        });
+      }
+      if (isAccessDenied({ message: `${result?.error ?? ''}\n${result?.output ?? ''}` })) {
+        return sendAccessDenied(
+          new Error(result.output || result.error || 'EACCES: permission denied'),
+          res,
+        );
+      }
+      return res.status(500).json({
+        ok: false,
+        error: result?.error ?? 'Could not rewrite the nginx config.',
+        code: result?.code ?? 'rewrite_failed',
+        restored: result?.restored === true,
+        warnings: Array.isArray(result?.warnings) ? result.warnings : [],
+      });
+    } catch (error) {
+      if (error?.code === 'hand_edited') return sendHandEdited(res, error);
+      if (sendAccessDenied(error, res)) return;
+      next(error);
+    }
+  }
+
+  /** GET /api/domains/:name/config-status — settings vs nginx file (D.4). */
+  async configStatus(req, res, next) {
+    try {
+      const { name } = req.params;
+      const domain = findDomain(name);
+      if (!domain) {
+        return res.status(404).json({ error: `Domain not found: ${name}` });
+      }
+      res.json(this.fn('confStatusForDomain', confStatusForDomain)(domain));
     } catch (error) {
       if (sendAccessDenied(error, res)) return;
       next(error);

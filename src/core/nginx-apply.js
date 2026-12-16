@@ -23,10 +23,13 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
 import { loadConfig } from './config.js';
+import { run } from './shell.js';
 import {
   isWindows,
   isCertPathErrorFor,
   parseNginxErrorFiles,
+  nginxIsRunningCmd,
+  isNginxRunning,
 } from './platform.js';
 import {
   generateConf,
@@ -47,6 +50,14 @@ import {
   runNginxTest,
   runNginxReload,
 } from './nginx-service.js';
+import {
+  readPendingApply,
+  setPendingApply,
+  clearPendingApply,
+  reloadFailureMeansNginxStopped,
+} from './nginx-pending.js';
+
+export { reloadFailureMeansNginxStopped };
 
 /**
  * Builds the error message for a failed apply, naming the file nginx blamed.
@@ -93,6 +104,75 @@ function backupOptions(reason, deps = {}) {
   if (deps?.fsApi !== undefined) options.fsApi = deps.fsApi;
   if (deps?.now !== undefined) options.now = deps.now;
   return options;
+}
+
+/**
+ * True when nginx is currently running, for the apply pipeline (D.9).
+ *
+ * `deps.nginxRunning` may be a boolean or an async function. Otherwise the
+ * platform probe runs through `deps.run` (or the real shell runner). On any
+ * error we assume nginx is running: the reload is then attempted and its exact
+ * error is reported instead of wrongly saying nginx is stopped.
+ *
+ * @param {Object} [deps]
+ * @returns {Promise<boolean>}
+ */
+export async function nginxRunningNow(deps = {}) {
+  const source = deps?.nginxRunning;
+  if (typeof source === 'function') {
+    try {
+      const value = await source(deps);
+      if (value === undefined || value === null) return true;
+      return Boolean(value);
+    } catch {
+      return true;
+    }
+  }
+  if (source !== undefined && source !== null) return Boolean(source);
+  try {
+    const runner = typeof deps?.run === 'function' ? deps.run : run;
+    const result = await runner(nginxIsRunningCmd());
+    return Boolean(isNginxRunning(result));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The exact reload-failure message (D.9). A failed reload keeps the tested
+ * configuration on disk; the operator gets the real output and, for the
+ * Windows access-denied case, the cause and the one-click owner fix.
+ *
+ * @param {string} output
+ * @returns {string}
+ */
+export function describeReloadFailure(output) {
+  const raw = output || '(no output)';
+  const accessDenied = /Access is denied|OpenEvent\(.*\) failed/i.test(raw);
+  const cause = accessDenied
+    ? [
+      'Access denied: nginx is running as another account than the Easy DevOps service, '
+        + 'so it cannot be signalled (it must be started by the service).',
+      raw,
+      'Turn on "nginx is managed by the service" and use the one-click owner fix '
+        + '(ezz nginx owner-fix), or run the reload from the account that started nginx.',
+    ].join('\n')
+    : raw;
+  return `Saved, but nginx did not take it — reload failed: ${cause}`;
+}
+
+
+/** Thin wrappers other nginx writers use to record the apply state (D.9). */
+export function markReloadFailed({ detail = null, files = [], dataDir } = {}) {
+  return setPendingApply({ reason: 'reload_failed', detail, files, dataDir });
+}
+
+export function markNginxStopped({ files = [], dataDir } = {}) {
+  return setPendingApply({ reason: 'nginx_stopped', files, dataDir });
+}
+
+export function markReloadOk({ dataDir } = {}) {
+  return clearPendingApply({ dataDir });
 }
 
 function confOptions(domain, config) {
@@ -238,7 +318,16 @@ export function confServes443Challenge(text, { require443 = false } = {}) {
 
 /**
  * Classifies a domain's config file synchronously.
- * @returns {{ file: string, exists: boolean, status: string, reason: string }}
+ *
+ * D.4 additions: a managed-unmodified file is compared with the config built
+ * from the stored settings. `matches` says 'ok', 'out-of-step', 'hand-edited'
+ * or 'missing'; `matchesSettings` is the boolean and `diff` is the unified diff
+ * when out-of-step (else null). `status` keeps its 1.4.10 values
+ * ('managed', 'hand-edited', 'missing') so existing callers are unchanged.
+ *
+ * @returns {{ file: string|null, exists: boolean, status: string, reason: string,
+ *   matches: 'ok'|'out-of-step'|'hand-edited'|'missing', matchesSettings: boolean,
+ *   diff: string|null, certPathStyle?: string }}
  */
 export function confStatusForDomain(domain) {
   const config = loadConfig();
@@ -249,6 +338,9 @@ export function confStatusForDomain(domain) {
       exists: false,
       status: 'missing',
       reason: 'no domain name was given',
+      matches: 'missing',
+      matchesSettings: false,
+      diff: null,
     };
   }
   const file = path.join(getConfDDir(config.nginxDir), `${name}.conf`);
@@ -257,18 +349,65 @@ export function confStatusForDomain(domain) {
     text = fsSync.readFileSync(file, 'utf8');
   } catch (err) {
     if (err.code === 'ENOENT') {
-      return { file, exists: false, status: 'missing', reason: 'the config file does not exist' };
+      return {
+        file,
+        exists: false,
+        status: 'missing',
+        reason: 'the config file does not exist',
+        matches: 'missing',
+        matchesSettings: false,
+        diff: null,
+      };
     }
     return {
       file,
       exists: true,
       status: 'hand-edited',
       reason: `could not read the config file (${err.code ?? err.message})`,
+      matches: 'hand-edited',
+      matchesSettings: false,
+      diff: null,
     };
   }
   const domainObj = typeof domain === 'object' && domain ? domain : { name };
   const verdict = classifyConfText(text, domainObj, config);
-  return { file, exists: true, status: verdict.status, reason: verdict.reason };
+  const base = {
+    file,
+    exists: true,
+    status: verdict.status,
+    reason: verdict.reason,
+    ...(verdict.certPathStyle ? { certPathStyle: verdict.certPathStyle } : {}),
+  };
+
+  if (verdict.status !== 'managed') {
+    return { ...base, matches: 'hand-edited', matchesSettings: false, diff: null };
+  }
+
+  let expected = null;
+  if (typeof domain === 'object' && domain) {
+    try {
+      expected = withManagedHeader(buildConf(domainObj, config.nginxDir, config.sslDir, {
+        ...confOptions(domainObj, config),
+        certPathStyle: verdict.certPathStyle ?? CERT_PATH_STYLES.FORWARD,
+      }));
+    } catch {
+      expected = null;
+    }
+  }
+
+  if (expected === null) {
+    return { ...base, matches: 'ok', matchesSettings: true, diff: null };
+  }
+  if (text === expected) {
+    return { ...base, matches: 'ok', matchesSettings: true, diff: null };
+  }
+  return {
+    ...base,
+    status: 'managed',
+    matches: 'out-of-step',
+    matchesSettings: false,
+    diff: unifiedDiff(text, expected, { oldName: `${name}.conf`, newName: `${name}.conf` }),
+  };
 }
 
 // ─── Write / test / restore a domain config ──────────────────────────────────
@@ -285,10 +424,16 @@ export function confStatusForDomain(domain) {
  * config's certificates, the config is rewritten once with escaped backslash
  * paths and tested again.
  *
+ * Part D.9: the whole pipeline lives here — backup, write, `nginx -t`,
+ * reload, confirm. A failed test restores byte for byte and never reloads.
+ * A passed test saves; when nginx is stopped no reload runs and a pending
+ * marker is written; when the reload fails the tested file stays and the
+ * pending marker records the exact reload output.
+ *
  * @param {Object} domain Domain object (v2 schema); its configFile/updatedAt are set on success
- * @param {{ overwrite?: boolean, deps?: Object }} [options]
+ * @param {{ overwrite?: boolean, reload?: boolean, deps?: Object }} [options]
  */
-export async function writeConfWithTest(domain, { overwrite = false, deps = {} } = {}) {
+export async function writeConfWithTest(domain, { overwrite = false, reload: shouldReload = true, deps = {} } = {}) {
   const config = loadConfig();
   const { nginxDir } = config;
 
@@ -323,6 +468,7 @@ export async function writeConfWithTest(domain, { overwrite = false, deps = {} }
       return {
         ok: false, confPath: null, style: null, output: '',
         error: `${err.message} The domain config was not changed.`, restored: false, existed,
+        saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
       };
     }
   }
@@ -333,6 +479,7 @@ export async function writeConfWithTest(domain, { overwrite = false, deps = {} }
     : [CERT_PATH_STYLES.FORWARD];
 
   const attempts = [];
+  let lastTested = null;
 
   for (let i = 0; i < styles.length; i++) {
     const style = styles[i];
@@ -342,7 +489,11 @@ export async function writeConfWithTest(domain, { overwrite = false, deps = {} }
     } catch (err) {
       // Field validation runs before the generator writes anything.
       if (err instanceof NginxFieldError && i === 0) {
-        return { ok: false, confPath: null, style: null, output: '', error: err.message, restored: false, existed };
+        return {
+          ok: false, confPath: null, style: null, output: '', error: err.message,
+          restored: false, existed, saved: false, applied: false, reloaded: false,
+          warnings: [], testFailed: false,
+        };
       }
       const restored = snapshotTool.restore();
       return {
@@ -353,10 +504,13 @@ export async function writeConfWithTest(domain, { overwrite = false, deps = {} }
         error: `Failed to write ${confPath}: ${err.message}`,
         restored: restored.ok,
         existed,
+        saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
       };
     }
 
-    const { ok, output } = await runNginxTest(nginxDir, deps);
+    lastTested = await runNginxTest(nginxDir, deps);
+    const { ok, output } = lastTested;
+    const warnings = lastTested?.warnings ?? [];
     attempts.push({ style, output });
 
     if (ok) {
@@ -375,7 +529,8 @@ export async function writeConfWithTest(domain, { overwrite = false, deps = {} }
           }
         } catch { /* optional: never fail the domain write */ }
       }
-      return {
+
+      const base = {
         ok: true,
         confPath,
         style,
@@ -384,6 +539,69 @@ export async function writeConfWithTest(domain, { overwrite = false, deps = {} }
         restored: false,
         existed,
         ...(backupId ? { backupId } : {}),
+        saved: true,
+        applied: false,
+        reloaded: false,
+        nginxRunning: null,
+        warnings,
+        pendingApply: null,
+        applyError: null,
+      };
+
+      if (shouldReload === false) {
+        return base;
+      }
+
+      const running = await nginxRunningNow(deps);
+      if (!running) {
+        markNginxStopped({ files: [confPath], dataDir: deps?.dataDir });
+        return {
+          ...base,
+          applied: false,
+          reloaded: false,
+          nginxRunning: false,
+          pendingApply: { reason: 'nginx_stopped' },
+          message: 'Saved; nginx is not running, it will use this when it starts',
+        };
+      }
+
+      const reloaded = await runNginxReload(nginxDir, deps);
+      if (!reloaded.ok) {
+        const reloadOutput = String(reloaded.output ?? '');
+        if (reloadFailureMeansNginxStopped(reloadOutput)) {
+          markNginxStopped({ files: [confPath], dataDir: deps?.dataDir });
+          return {
+            ...base,
+            nginxRunning: false,
+            pendingApply: { reason: 'nginx_stopped' },
+            message: 'Saved; nginx is not running, it will use this when it starts',
+          };
+        }
+        const reloadError = describeReloadFailure(reloadOutput);
+        markReloadFailed({ detail: reloadOutput, files: [confPath], dataDir: deps?.dataDir });
+        return {
+          ...base,
+          ok: false,
+          code: 'reload_failed',
+          output: reloadOutput,
+          error: reloadError,
+          saved: true,
+          applied: false,
+          reloaded: false,
+          nginxRunning: true,
+          pendingApply: { reason: 'reload_failed' },
+          applyError: reloadError,
+        };
+      }
+
+      markReloadOk({ dataDir: deps?.dataDir });
+      return {
+        ...base,
+        applied: true,
+        reloaded: true,
+        nginxRunning: true,
+        pendingApply: null,
+        applyError: null,
       };
     }
 
@@ -394,14 +612,22 @@ export async function writeConfWithTest(domain, { overwrite = false, deps = {} }
   }
 
   const restored = snapshotTool.restore();
+  const failureText = describeFailure(confPath, attempts);
+  const testError = `nginx -t failed: ${failureText}`;
   return {
     ok: false,
     confPath,
     style: null,
     output: attempts[attempts.length - 1]?.output ?? '',
-    error: describeFailure(confPath, attempts),
+    error: testError,
     restored: restored.ok,
     existed,
+    saved: false,
+    applied: false,
+    reloaded: false,
+    warnings: lastTested?.warnings ?? [],
+    testFailed: true,
+    applyError: testError,
   };
 }
 
@@ -439,6 +665,7 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
         unchanged: [],
         restored: false,
         error: `Could not read the stored domains: ${err.message}`,
+        saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
       };
     }
   }
@@ -462,6 +689,7 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
         unchanged,
         restored: false,
         error: `Could not read ${file}: ${err.message}`,
+        saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
       };
     }
     const text = bytes.toString('utf8');
@@ -491,6 +719,7 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
   }
 
   if (plan.length === 0) {
+    const pending = readPendingApply({ dataDir: deps?.dataDir });
     return {
       ok: true,
       regenerated: [],
@@ -498,6 +727,11 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
       unchanged,
       restored: false,
       error: null,
+      saved: false,
+      applied: false,
+      reloaded: false,
+      warnings: [],
+      pendingApply: pending.pending ? pending : null,
     };
   }
 
@@ -517,6 +751,7 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
       unchanged,
       restored: false,
       error: `${err.message} Nothing was changed.`,
+      saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
     };
   }
 
@@ -534,6 +769,7 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
       unchanged,
       restored: restored.ok,
       error: `Could not write the regenerated configuration: ${err.message}`,
+      saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
     };
   }
 
@@ -546,36 +782,82 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
       skippedHandEdited,
       unchanged,
       restored: restored.ok,
-      error: tested.output || 'nginx rejected the regenerated configuration.',
+      error: `nginx -t failed: ${tested.output || 'nginx rejected the regenerated configuration.'}`,
+      saved: false,
+      applied: false,
+      reloaded: false,
+      warnings: tested?.warnings ?? [],
+      testFailed: true,
+      pendingApply: null,
+    };
+  }
+
+  const warnings = tested?.warnings ?? [];
+  const running = await nginxRunningNow(deps);
+  if (!running) {
+    markNginxStopped({ files, dataDir: deps?.dataDir });
+    return {
+      ok: true,
+      regenerated: files,
+      skippedHandEdited,
+      unchanged,
+      restored: false,
+      error: null,
+      saved: true,
+      applied: false,
+      reloaded: false,
+      nginxRunning: false,
+      pendingApply: { reason: 'nginx_stopped' },
+      warnings,
+      message: 'Saved; nginx is not running, it will use this when it starts',
     };
   }
 
   const reloaded = await runNginxReload(nginxDir, deps);
   if (!reloaded.ok) {
-    const restored = snapshot.restore();
-    const recheck = await runNginxTest(nginxDir, deps);
-    const again = await runNginxReload(nginxDir, deps);
-    const error = [
-      'nginx rejected the reload after regenerating the configuration.',
-      restored.ok
-        ? 'Every changed file was restored to its previous bytes, tested and reloaded again.'
-        : 'WARNING: not every changed file could be restored; check the configs by hand.',
-      `Configuration test output:\n${tested.output || '(no output)'}`,
-      `Reload failure:\n${reloaded.output || '(no output)'}`,
-      `Config test after restoring: ${recheck.ok ? 'ok' : 'FAILED'}${recheck.output ? `\n${recheck.output}` : ''}`,
-      `Reload after restoring: ${again.ok ? 'ok' : 'FAILED'}${again.output ? `\n${again.output}` : ''}`,
-      'Check nginx, run `nginx -t`, then reload nginx again.',
-    ].join('\n');
+    const reloadOutput = String(reloaded.output ?? '');
+    if (reloadFailureMeansNginxStopped(reloadOutput)) {
+      markNginxStopped({ files, dataDir: deps?.dataDir });
+      return {
+        ok: true,
+        regenerated: files,
+        skippedHandEdited,
+        unchanged,
+        restored: false,
+        error: null,
+        saved: true,
+        applied: false,
+        reloaded: false,
+        nginxRunning: false,
+        pendingApply: { reason: 'nginx_stopped' },
+        warnings,
+        message: 'Saved; nginx is not running, it will use this when it starts',
+      };
+    }
+    // D.9 supersedes the 1.4.10 restore-on-reload-failure here: the config
+    // passed `nginx -t`, so it stays on disk and the marker tracks it.
+    const reloadError = describeReloadFailure(reloadOutput);
+    markReloadFailed({ detail: reloadOutput, files, dataDir: deps?.dataDir });
     return {
       ok: false,
-      regenerated: [],
+      code: 'reload_failed',
+      regenerated: files,
       skippedHandEdited,
       unchanged,
-      restored: restored.ok,
-      error,
+      restored: false,
+      saved: true,
+      applied: false,
+      reloaded: false,
+      nginxRunning: true,
+      pendingApply: { reason: 'reload_failed' },
+      error: reloadError,
+      applyError: reloadError,
+      output: reloadOutput,
+      warnings,
     };
   }
 
+  markReloadOk({ dataDir: deps?.dataDir });
   return {
     ok: true,
     regenerated: files,
@@ -583,6 +865,13 @@ export async function regenerateManagedConfs({ reason = 'regenerate', domains, d
     unchanged,
     restored: false,
     error: null,
+    saved: true,
+    applied: true,
+    reloaded: true,
+    nginxRunning: true,
+    pendingApply: null,
+    warnings,
+    applyError: null,
   };
 }
 
@@ -662,7 +951,7 @@ export async function addChallengeLocation(domainName, { confirm = false, deps =
   }
 
   if (!changed) {
-    return { ok: true, diff: '', file, backupId: null, error: null };
+    return { ok: true, diff: '', file, backupId: null, error: null, saved: false, applied: false, reloaded: false, warnings: [], pendingApply: null };
   }
 
   let backupId = null;
@@ -679,6 +968,7 @@ export async function addChallengeLocation(domainName, { confirm = false, deps =
       file,
       backupId: null,
       error: `${err.message} Nothing was changed.`,
+      saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
     };
   }
 
@@ -693,44 +983,284 @@ export async function addChallengeLocation(domainName, { confirm = false, deps =
       diff,
       file,
       backupId,
+      restored: restored.ok,
       error: `Could not write ${file}: ${err.message}${restored.ok ? ' The previous file was restored.' : ''}`,
+      saved: false, applied: false, reloaded: false, warnings: [], testFailed: false,
     };
   }
 
   const tested = await runNginxTest(nginxDir, deps);
   if (!tested.ok) {
+    // D.9: a failed test restores byte for byte and never reloads nginx.
     const restored = snapshot.restore();
-    const reloaded = await runNginxReload(nginxDir, deps);
     const error = [
-      tested.output || `nginx rejected the configuration for ${domainName}.`,
+      `nginx -t failed: ${tested.output || `nginx rejected the configuration for ${domainName}.`}`,
       restored.ok
         ? 'The previous configuration was restored.'
         : 'WARNING: the previous configuration could not be restored; check the file by hand.',
-      `Reload after restoring: ${reloaded.ok ? 'ok' : `FAILED${reloaded.output ? `\n${reloaded.output}` : ''}`}`,
       'Fix the config or choose a different fix, then try again.',
     ].join('\n');
-    return { ok: false, diff, file, backupId, error };
+    return {
+      ok: false,
+      diff,
+      file,
+      backupId,
+      restored: restored.ok,
+      error,
+      saved: false,
+      applied: false,
+      reloaded: false,
+      warnings: tested?.warnings ?? [],
+      testFailed: true,
+      pendingApply: null,
+    };
+  }
+
+  const warnings = tested?.warnings ?? [];
+  const running = await nginxRunningNow(deps);
+  if (!running) {
+    markNginxStopped({ files: [file], dataDir: deps?.dataDir });
+    return {
+      ok: true,
+      diff,
+      file,
+      backupId,
+      error: null,
+      restored: false,
+      saved: true,
+      applied: false,
+      reloaded: false,
+      nginxRunning: false,
+      pendingApply: { reason: 'nginx_stopped' },
+      warnings,
+      message: 'Saved; nginx is not running, it will use this when it starts',
+    };
   }
 
   const reloaded = await runNginxReload(nginxDir, deps);
   if (!reloaded.ok) {
-    const restored = snapshot.restore();
-    const recheck = await runNginxTest(nginxDir, deps);
-    const again = await runNginxReload(nginxDir, deps);
-    const error = [
-      `nginx accepted the configuration in ${file} but the reload failed.`,
-      restored.ok
-        ? 'The previous configuration was restored, tested and reloaded again.'
-        : 'WARNING: the previous configuration could not be fully restored; check the file by hand.',
-      `Reload failure:\n${reloaded.output || '(no output)'}`,
-      `Config test after restoring: ${recheck.ok ? 'ok' : 'FAILED'}${recheck.output ? `\n${recheck.output}` : ''}`,
-      `Reload after restoring: ${again.ok ? 'ok' : 'FAILED'}${again.output ? `\n${again.output}` : ''}`,
-      'Check nginx, run `nginx -t`, then reload nginx again.',
-    ].join('\n');
-    return { ok: false, diff, file, backupId, error };
+    const reloadOutput = String(reloaded.output ?? '');
+    if (reloadFailureMeansNginxStopped(reloadOutput)) {
+      markNginxStopped({ files: [file], dataDir: deps?.dataDir });
+      return {
+        ok: true,
+        diff,
+        file,
+        backupId,
+        error: null,
+        restored: false,
+        saved: true,
+        applied: false,
+        reloaded: false,
+        nginxRunning: false,
+        pendingApply: { reason: 'nginx_stopped' },
+        warnings,
+        message: 'Saved; nginx is not running, it will use this when it starts',
+      };
+    }
+    // D.9: the tested file stays; the exact reload error is reported and the
+    // pending marker tracks that nginx still serves the previous config.
+    const reloadError = describeReloadFailure(reloadOutput);
+    markReloadFailed({ detail: reloadOutput, files: [file], dataDir: deps?.dataDir });
+    return {
+      ok: false,
+      code: 'reload_failed',
+      diff,
+      file,
+      backupId,
+      restored: false,
+      saved: true,
+      applied: false,
+      reloaded: false,
+      nginxRunning: true,
+      pendingApply: { reason: 'reload_failed' },
+      error: reloadError,
+      applyError: reloadError,
+      output: reloadOutput,
+      warnings,
+    };
   }
 
-  return { ok: true, diff, file, backupId, error: null };
+  markReloadOk({ dataDir: deps?.dataDir });
+  return {
+    ok: true,
+    diff,
+    file,
+    backupId,
+    error: null,
+    restored: false,
+    saved: true,
+    applied: true,
+    reloaded: true,
+    nginxRunning: true,
+    pendingApply: null,
+    warnings,
+    applyError: null,
+  };
+}
+
+/**
+ * "Rewrite from settings" (D.4): loads the stored domain, reports the
+ * out-of-step diff before writing, then runs the shared write/test/reload
+ * pipeline. Hand-edited files are still refused unless `overwrite: true`.
+ *
+ * @param {string} domainName
+ * @param {{ overwrite?: boolean, deps?: Object }} [options]
+ */
+export async function rewriteDomainConfig(domainName, { overwrite = false, deps = {} } = {}) {
+  let domain = null;
+  try {
+    const db = await import('./domains-db.js');
+    domain = db.findDomain(domainName) ?? null;
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'not_found',
+      error: `Could not read the stored domain ${domainName}: ${err.message}. Check the database, then try again.`,
+      diff: null,
+    };
+  }
+  if (!domain) {
+    return {
+      ok: false,
+      code: 'not_found',
+      error: `No stored domain named ${domainName}. Save the domain first, then rewrite its nginx config.`,
+      diff: null,
+    };
+  }
+  const before = confStatusForDomain(domain);
+  const diff = before.matches === 'out-of-step' ? before.diff : null;
+  const result = await writeConfWithTest(domain, { overwrite, reload: true, deps });
+  return { ...result, diff };
+}
+
+/**
+ * Removes a config file through the same apply pipeline (D.9): backup, remove,
+ * `nginx -t`, reload. A failed test restores the file byte for byte; a stopped
+ * nginx or failed reload keeps the tested removal and writes the marker.
+ *
+ * @param {string} confPath
+ * @param {{ reason?: string, deps?: Object }} [options]
+ */
+export async function removeConfWithApply(confPath, { reason = 'domain-delete', deps = {} } = {}) {
+  const config = loadConfig();
+  const { nginxDir } = config;
+
+  const snapshot = snapshotFiles([confPath], { fsApi: deps?.fsApi });
+  const existed = snapshot.entries[0]?.bytes !== null;
+
+  try {
+    backupFile(confPath, backupOptions(reason, deps));
+  } catch (err) {
+    return {
+      ok: false,
+      saved: false,
+      applied: false,
+      reloaded: false,
+      restored: false,
+      error: `${err.message} Nothing was changed.`,
+      warnings: [],
+    };
+  }
+
+  try {
+    if (existed) await fs.unlink(confPath);
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      const restored = snapshot.restore();
+      return {
+        ok: false,
+        saved: false,
+        applied: false,
+        reloaded: false,
+        restored: restored.ok,
+        error: `Could not remove ${confPath}: ${err.message}${restored.ok ? ' The previous file was restored.' : ''}`,
+        warnings: [],
+      };
+    }
+  }
+
+  const tested = await runNginxTest(nginxDir, deps);
+  if (!tested.ok) {
+    const restored = snapshot.restore();
+    return {
+      ok: false,
+      saved: false,
+      applied: false,
+      reloaded: false,
+      restored: restored.ok,
+      testFailed: true,
+      error: `nginx -t failed: ${tested.output || `nginx rejected the removal of ${confPath}.`}`,
+      warnings: tested?.warnings ?? [],
+      pendingApply: null,
+    };
+  }
+
+  const warnings = tested?.warnings ?? [];
+  const running = await nginxRunningNow(deps);
+  if (!running) {
+    markNginxStopped({ files: [confPath], dataDir: deps?.dataDir });
+    return {
+      ok: true,
+      saved: true,
+      applied: false,
+      reloaded: false,
+      nginxRunning: false,
+      pendingApply: { reason: 'nginx_stopped' },
+      warnings,
+      error: null,
+      message: 'Saved; nginx is not running, it will use this when it starts',
+    };
+  }
+
+  const reloaded = await runNginxReload(nginxDir, deps);
+  if (!reloaded.ok) {
+    const reloadOutput = String(reloaded.output ?? '');
+    if (reloadFailureMeansNginxStopped(reloadOutput)) {
+      markNginxStopped({ files: [confPath], dataDir: deps?.dataDir });
+      return {
+        ok: true,
+        saved: true,
+        applied: false,
+        reloaded: false,
+        nginxRunning: false,
+        pendingApply: { reason: 'nginx_stopped' },
+        warnings,
+        error: null,
+        message: 'Saved; nginx is not running, it will use this when it starts',
+      };
+    }
+    const reloadError = describeReloadFailure(reloadOutput);
+    markReloadFailed({ detail: reloadOutput, files: [confPath], dataDir: deps?.dataDir });
+    return {
+      ok: false,
+      code: 'reload_failed',
+      saved: true,
+      applied: false,
+      reloaded: false,
+      restored: false,
+      nginxRunning: true,
+      pendingApply: { reason: 'reload_failed' },
+      error: reloadError,
+      applyError: reloadError,
+      output: reloadOutput,
+      warnings,
+    };
+  }
+
+  markReloadOk({ dataDir: deps?.dataDir });
+  return {
+    ok: true,
+    saved: true,
+    applied: true,
+    reloaded: true,
+    nginxRunning: true,
+    pendingApply: null,
+    warnings,
+    restored: false,
+    error: null,
+    applyError: null,
+  };
 }
 
 /**

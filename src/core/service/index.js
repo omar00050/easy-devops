@@ -56,6 +56,12 @@ import { inspect as inspectLock, HEARTBEAT_INTERVAL_MS } from '../daemon/lock.js
 import { requestStop, clearStopRequest, readStopRequest } from '../daemon/stopRequest.js';
 import { inspect as inspectOwner } from '../jobs/owner.js';
 import { probe, invalidate } from '../probeCache.js';
+import {
+  detectNginxOwner,
+  nginxOwnerStatusText,
+  serviceManagedNginx,
+  startNginxWithService,
+} from '../nginx-owner.js';
 // The pinned pm2 locator, for the operator record only (which PM2 the installing
 // user runs). It spawns one `where.exe pm2` when the record is written, and
 // nothing else in this module calls it.
@@ -79,6 +85,13 @@ import {
   UNINSTALL_STAGE_TIMEOUT_MS,
   runUninstallStage,
 } from './stageTimeout.js';
+import {
+  helperStatus as defaultHelperStatus,
+  refreshOperatorHelper,
+  operatorHelperServiceState,
+  recordOperatorHelper,
+} from './operatorHelper.js';
+import { migrateCertPathStorage } from './postUpdate.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2195,6 +2208,12 @@ export const PROBE_KEYS = Object.freeze({
   // status call serial (the 1.4.8 speed regression).
   registration: 'service:registration',
   edition: 'service:edition',
+  // Operator helper status: queries schtasks and reads status.json. Cached
+  // like the other subprocess probes; refreshed on install/repair/uninstall.
+  operatorHelper: 'service:operatorHelper',
+  // Who owns nginx on Windows Server (Part B). A PowerShell process query on
+  // the cold path, cached like the other subprocess probes.
+  nginxOwner: 'service:nginxOwner',
 });
 
 /**
@@ -2225,6 +2244,12 @@ export const PROBE_TTL_MS = Object.freeze({
   // A Windows edition (Server vs client) does not change while the machine is
   // up. Long enough that the registry is not re-read on every poll.
   [PROBE_KEYS.edition]: 3_600_000,
+  // The helper's own heartbeat is fresh for 30 s, so a minute is a reasonable
+  // cache for the status page; every operator command invalidates probes.
+  [PROBE_KEYS.operatorHelper]: 60_000,
+  // nginx ownership changes only when someone fixes it; a minute is a
+  // reasonable backstop and owner-fix invalidates probes explicitly.
+  [PROBE_KEYS.nginxOwner]: 60_000,
 });
 
 /** Drops every cached probe. See the note in core/probeCache.js. */
@@ -2391,6 +2416,117 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
 
   const legacyProbe = () => (deps.detectLegacy ?? legacy.detectLegacy)(deps.legacy ?? {});
 
+  const operatorHelperProbe = async () => {
+    const statusProbe = deps.operatorHelperStatus ?? defaultHelperStatus;
+    try {
+      if (!isWindows) {
+        return operatorHelperServiceState({ supported: false, installed: false, state: 'unsupported' });
+      }
+      const value = await statusProbe({
+        dataDir,
+        deps: deps.operatorHelperDeps ?? {},
+      });
+      return operatorHelperServiceState(value ?? { supported: false, installed: false, state: 'unsupported' });
+    } catch (error) {
+      return operatorHelperServiceState({
+        supported: isWindows,
+        installed: false,
+        state: 'unsupported',
+        lastError: error?.message ?? String(error),
+      });
+    }
+  };
+
+  const nginxOwnerProbe = async () => {
+    const windows = deps.isWindows ?? isWindows;
+    if (!windows) return { supported: false };
+    const injectedProbe = typeof deps.nginxOwnerStatus === 'function';
+    const hasOwnerInjection = injectedProbe
+      || typeof deps.nginxOwnerDeps?.queryProcesses === 'function'
+      || Array.isArray(deps.nginxOwnerDeps?.queryProcesses)
+      || typeof deps.nginxOwnerDeps?.queryStartupTasks === 'function';
+    let serverMode = false;
+    if (typeof deps.isServerMode === 'boolean') serverMode = deps.isServerMode;
+    else if (typeof deps.isServerMode === 'function') serverMode = Boolean(deps.isServerMode());
+    else if (deps.serverMode !== undefined) serverMode = Boolean(deps.serverMode);
+    else serverMode = isServerMode();
+    if (!serverMode && !hasOwnerInjection && deps.isServerMode !== true && deps.nginxOwnerDeps?.isServerMode !== true) {
+      return { supported: false };
+    }
+    const config = loadConfig();
+    const ownerDeps = {
+      ...(deps.nginxOwnerDeps ?? {}),
+      ...(deps.isWindows !== undefined ? { isWindows: deps.isWindows } : {}),
+      ...(deps.isServerMode !== undefined
+        ? { isServerMode: deps.isServerMode }
+        : (hasOwnerInjection ? { isServerMode: () => true } : {})),
+    };
+    for (const key of ['queryProcesses', 'queryStartupTasks', 'startupFolders', 'startupEntries', 'fs', 'programData', 'usersRoot']) {
+      if (deps[key] !== undefined && ownerDeps[key] === undefined) ownerDeps[key] = deps[key];
+    }
+    let raw = null;
+    try {
+      if (injectedProbe) {
+        raw = await deps.nginxOwnerStatus({
+          dataDir,
+          config,
+          deps: deps.nginxOwnerDeps ?? {},
+        });
+      } else {
+        raw = await detectNginxOwner({ deps: ownerDeps });
+        raw = {
+          ...raw,
+          managed: serviceManagedNginx(config, ownerDeps),
+          startWithService: startNginxWithService(config, ownerDeps),
+        };
+      }
+    } catch (error) {
+      return {
+        supported: true,
+        managed: false,
+        startWithService: false,
+        running: false,
+        owner: 'none',
+        ownerName: null,
+        isService: false,
+        startupEntries: [],
+        text: 'Nginx owner: unknown',
+        fix: null,
+        error: error?.message ?? String(error),
+      };
+    }
+    if (!raw || typeof raw !== 'object') raw = { running: false, owner: 'none', ownerName: null, startupEntries: [] };
+    const detection = {
+      supported: raw.supported !== false,
+      running: raw.running === undefined ? raw.owner && raw.owner !== 'none' : Boolean(raw.running),
+      owner: raw.owner ?? (raw.isService ? 'service' : 'none'),
+      ownerName: raw.ownerName ?? null,
+      isService: raw.isService === undefined ? raw.owner === 'service' : Boolean(raw.isService),
+      startupEntries: Array.isArray(raw.startupEntries) ? raw.startupEntries : [],
+      fix: raw.fix ?? null,
+    };
+    const managed = raw.managed === undefined ? serviceManagedNginx(config, ownerDeps) : Boolean(raw.managed);
+    const startWith = raw.startWithService === undefined
+      ? startNginxWithService(config, ownerDeps)
+      : Boolean(raw.startWithService);
+    const text = typeof raw.text === 'string' && raw.text
+      ? raw.text
+      : nginxOwnerStatusText(detection);
+    return {
+      supported: true,
+      managed,
+      startWithService: startWith,
+      running: detection.running,
+      owner: detection.owner,
+      ownerName: detection.ownerName,
+      isService: detection.isService,
+      startupEntries: detection.startupEntries,
+      text,
+      fix: detection.fix,
+      ...(raw.error ? { error: raw.error } : {}),
+    };
+  };
+
   const read = async (key, producer) => {
     try {
       if (!cache) return { value: await producer(), ageMs: 0, fresh: true, pending: false, refreshing: false };
@@ -2410,12 +2546,22 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     }
   };
 
-  const [managerRead, registrationRead, editionRead, runtimeRead, legacyRead] = await Promise.all([
+  const [
+    managerRead,
+    registrationRead,
+    editionRead,
+    runtimeRead,
+    legacyRead,
+    operatorHelperRead,
+    nginxOwnerRead,
+  ] = await Promise.all([
     read(PROBE_KEYS.manager, managerProducer(cheapMech)),
     read(PROBE_KEYS.registration, registrationProbe),
     read(PROBE_KEYS.edition, editionProbe),
     read(PROBE_KEYS.runtime, runtimeProbe),
     read(PROBE_KEYS.legacy, legacyProbe),
+    read(PROBE_KEYS.operatorHelper, operatorHelperProbe),
+    read(PROBE_KEYS.nginxOwner, nginxOwnerProbe),
   ]);
 
   // Fold what the live probes learned into the synchronous facts, then decide
@@ -2460,6 +2606,17 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
   }
   out.runtime = runtimeRead.value ?? null;
   out.legacy = legacyRead.value?.items ?? [];
+  out.operatorHelper = operatorHelperRead.value
+    ?? operatorHelperServiceState({ supported: false, installed: false, state: 'unsupported' });
+  out.nginxOwner = nginxOwnerRead.value ?? { supported: false };
+  if (out.nginxOwner?.supported !== false
+    && out.nginxOwner?.running === true
+    && out.nginxOwner?.owner !== 'service'
+    && out.nginxOwner?.isService !== true
+    && typeof out.nginxOwner?.fix === 'string'
+    && out.nginxOwner.fix.trim()) {
+    out.warnings.push(out.nginxOwner.fix);
+  }
 
   // ── Registration: the service manager's answer, not the files ────────────
   //
@@ -2615,13 +2772,16 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
       editionRead.ageMs ?? 0,
       runtimeRead.ageMs ?? 0,
       legacyRead.ageMs ?? 0,
+      operatorHelperRead.ageMs ?? 0,
+      nginxOwnerRead.ageMs ?? 0,
     ),
     fresh: manager.fresh && registrationRead.fresh && editionRead.fresh
-      && runtimeRead.fresh && legacyRead.fresh,
+      && runtimeRead.fresh && legacyRead.fresh && operatorHelperRead.fresh && nginxOwnerRead.fresh,
     pending: manager.pending || registrationRead.pending || editionRead.pending
-      || runtimeRead.pending || legacyRead.pending,
+      || runtimeRead.pending || legacyRead.pending || operatorHelperRead.pending || nginxOwnerRead.pending,
     refreshing: manager.refreshing || registrationRead.refreshing || editionRead.refreshing
-      || runtimeRead.refreshing || legacyRead.refreshing,
+      || runtimeRead.refreshing || legacyRead.refreshing || operatorHelperRead.refreshing
+      || nginxOwnerRead.refreshing,
   };
 
   if (out.service.crashLooping) {
@@ -2819,7 +2979,73 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
         };
       }
     }
-    return operatorConfigAccess ? { ...result, mechanism, operatorConfigAccess } : { ...result, mechanism };
+    // 1.4.11: keep an ALREADY-INSTALLED operator helper current after repair
+    // and recover. Never installs it and never fails the repair: any failure is
+    // a warning naming the next command.
+    let operatorHelper = null;
+    if (result.ok && mechanism === 'winsw') {
+      try {
+        const refresh = await (deps.refreshOperatorHelper ?? refreshOperatorHelper)({
+          dataDir: getDataDir(),
+          log,
+          ...(deps.operatorHelperDeps ? { deps: deps.operatorHelperDeps } : {}),
+        });
+        operatorHelper = refresh ?? null;
+        if (refresh && refresh.ok === false) {
+          const reason = refresh.reason ?? 'unknown error';
+          const next = /ezz operator install/i.test(reason)
+            ? ''
+            : ' Run ezz operator install from an Administrator PowerShell.';
+          log(`warning: the operator helper could not be refreshed: ${reason}${next}`);
+        }
+      } catch (error) {
+        const reason = error?.message ?? String(error);
+        operatorHelper = { ok: false, reason };
+        log(`warning: the operator helper could not be refreshed: ${reason} Run ezz operator install from an Administrator PowerShell.`);
+      }
+    }
+    // 1.4.11 D.10: Windows stored certificate paths are normalised to forward
+    // slashes (settings only) and managed nginx files that really contain
+    // backslash certificate directives are converted through the shared apply
+    // pipeline. Best effort: a failure is only a warning, never a repair fail.
+    let certPathMigration = null;
+    const windowsMechanism = mechanism === 'winsw' || mechanism === 'startup-supervisor';
+    if (result.ok && windowsMechanism) {
+      try {
+        certPathMigration = await (deps.migrateCertPathStorage ?? migrateCertPathStorage)({
+          log,
+          deps: {
+            ...(deps.certPathDeps ? { certPathDeps: deps.certPathDeps } : {}),
+            isWindows: true,
+          },
+        });
+        if (certPathMigration && certPathMigration.ok === false) {
+          log(`warning: the stored certificate paths could not be migrated: ${certPathMigration.error ?? 'unknown error'}`);
+        } else {
+          const normalized = certPathMigration?.normalized;
+          if (normalized?.changed > 0) {
+            log(`Stored certificate paths normalised to forward slashes (${normalized.changed} domain(s)).`);
+          }
+          const converted = certPathMigration?.converted;
+          if (converted && converted.ok === false) {
+            log(`warning: nginx configs with backslash certificate paths were not converted: ${converted.error ?? 'unknown error'}`);
+          } else if (converted?.converted?.length) {
+            log(`Nginx configs with backslash certificate paths converted: ${converted.converted.length}.`);
+          }
+        }
+      } catch (error) {
+        certPathMigration = { ok: false, error: error?.message ?? String(error) };
+        log(`warning: the stored certificate paths could not be migrated: ${certPathMigration.error}`);
+      }
+    }
+    const extras = {
+      ...(operatorConfigAccess ? { operatorConfigAccess } : {}),
+      ...(operatorHelper ? { operatorHelper } : {}),
+      ...(certPathMigration ? { certPathMigration } : {}),
+    };
+    return Object.keys(extras).length > 0
+      ? { ...result, mechanism, ...extras }
+      : { ...result, mechanism };
   }
 
   if (!isWindows) {
@@ -2933,4 +3159,4 @@ export function recordRuntime({ nodeExe }) {
   dbSet(STATE_KEY, { ...existing, nodeExe, runtimeUpdatedAt: new Date().toISOString() });
 }
 
-export { legacy, runtimeNodePath, describeOriginal };
+export { legacy, runtimeNodePath, describeOriginal, recordOperatorHelper };

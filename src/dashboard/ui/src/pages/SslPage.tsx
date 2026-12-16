@@ -2,6 +2,7 @@ import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   CheckCircle2,
+  Info,
   Loader2,
   Plus,
   RefreshCw,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import { useRealtime } from '../app/RealtimeProvider';
+import { useService } from '../app/ServiceProvider';
 import { useSslProgress } from '../hooks/useSslProgress';
 import {
   SSL_ISSUANCE_STAGES,
@@ -20,6 +22,7 @@ import {
   newSslOpId,
   preflightFrom,
   servedCertificateDiffers,
+  servedMismatchText,
   sslFailureFrom,
 } from '../lib/sslProgress';
 import type {
@@ -30,6 +33,8 @@ import type {
   FailingRenewalsResponse,
   IssuanceSuccess,
   RenewAllResult,
+  RenewResult,
+  RenewSkippedResult,
 } from '../lib/types';
 import { formatDate, formatDaysLeft, pluralize } from '../lib/format';
 import { cn } from '../lib/cn';
@@ -68,6 +73,11 @@ import { IssueCertificateModal } from '../components/ssl/IssueCertificateModal';
 import { PreflightResult } from '../components/ssl/PreflightResult';
 import { StageList } from '../components/ssl/StageList';
 import { StopNginxDialog, type StopNginxRequest } from '../components/ssl/StopNginxDialog';
+import { UnmanagedCertsSection } from '../components/ssl/UnmanagedCertsSection';
+import { ConfigMismatchDialog } from '../components/domains/ConfigMismatchDialog';
+import { PendingApplyBanner } from '../components/nginx/PendingApplyBanner';
+
+const CONFIG_MISMATCH_TEXT = "The nginx file does not match this domain's settings";
 
 const CERT_STATUS: Record<CertStatus, { label: string; tone: Tone }> = {
   valid: { label: 'Valid', tone: 'ok' },
@@ -130,7 +140,13 @@ interface RenewRun {
   domain: string;
   done: boolean;
   result?: IssuanceSuccess;
+  /** D.8: renewing an unused certificate is a neutral info note, not a failure. */
+  skipped?: string;
   error?: unknown;
+}
+
+function isRenewSkipped(result: RenewResult): result is RenewSkippedResult {
+  return 'skipped' in result && result.skipped === 'unused';
 }
 
 interface RenewAllRun {
@@ -152,6 +168,7 @@ export function SslPage() {
   const confirm = useConfirm();
   const navigate = useNavigate();
   const { connected } = useRealtime();
+  const { service, reload: reloadService } = useService();
   const resource = useResource<Certificate[]>((signal) => api.ssl.list(signal));
   const failingResource = useResource<FailingRenewalsResponse>((signal) =>
     api.ssl.failingRenewals(signal)
@@ -179,12 +196,15 @@ export function SslPage() {
   const [stopRequest, setStopRequest] = useState<PendingStop | null>(null);
   const [stopBusy, setStopBusy] = useState(false);
   const [fixDomain, setFixDomain] = useState<string | null>(null);
+  const [mismatchDomain, setMismatchDomain] = useState<string | null>(null);
   const [elevation, setElevation] = useState<ElevationInfo | null>(null);
+  const [unmanagedToken, setUnmanagedToken] = useState(0);
   const renewAllCarried = useRef<RenewAllResult[]>([]);
 
   const reloadAll = () => {
     resource.reload();
     failingResource.reload();
+    setUnmanagedToken((value) => value + 1);
   };
 
   useRefreshOnVisible(reloadAll);
@@ -233,8 +253,35 @@ export function SslPage() {
     setRenewRun({ domain: cert.domain, done: false });
     try {
       const result = await api.ssl.renew(cert.domain, opId, allowStop === true ? true : undefined);
+      if (isRenewSkipped(result)) {
+        const message =
+          result.message || 'not used: SSL is off for this domain (or no file uses it)';
+        setRenewRun({ domain: cert.domain, done: true, skipped: message });
+        toast.info('Not used — nothing to renew', message);
+        reloadAll();
+        return;
+      }
       setRenewRun({ domain: cert.domain, done: true, result });
-      toast.success(`${cert.domain} renewed`, renewalSummary(result));
+      const reloadFailed =
+        result.code === 'reload_failed' ||
+        result.pendingApply?.reason === 'reload_failed' ||
+        (typeof result.error === 'string' && result.error.length > 0);
+      const stopped = result.pendingApply?.reason === 'nginx_stopped';
+      if (reloadFailed) {
+        toast.error(
+          `${cert.domain} renewed, but nginx did not reload`,
+          result.error || 'Saved, but not applied yet — use Reload nginx once the error is fixed.'
+        );
+      } else if (stopped) {
+        toast.info('Saved; nginx is not running, it will use this when it starts');
+      } else if (result.applied === false || result.nginxReloaded === false) {
+        toast.warning(
+          `${cert.domain} renewed, but nginx has not taken it yet`,
+          'Use Reload nginx once nginx is reachable.'
+        );
+      } else {
+        toast.success(`${cert.domain} renewed`, renewalSummary(result));
+      }
       reloadAll();
     } catch (error) {
       if (
@@ -372,20 +419,39 @@ export function SslPage() {
       setRenewAllRun({ domains: runDomains, done: true, results: merged });
       renewAllCarried.current = merged;
       const failed = merged.filter((entry) => !entry.success).length;
+      const unused = merged.filter(
+        (entry) => entry.skipped === 'unused' || entry.notUsed === true
+      ).length;
+      const renewed = merged.filter(
+        (entry) => entry.success && entry.skipped !== 'unused' && entry.notUsed !== true
+      ).length;
       if (merged.length === 0) {
         toast.info('Nothing to renew', 'No certificate expires within 30 days.');
       } else if (failed === 0) {
-        toast.success(
-          `${pluralize(merged.length, 'certificate')} renewed`,
-          'The new certificates are already on disk.'
-        );
+        if (renewed === 0 && unused > 0) {
+          toast.info(
+            'Nothing was renewed',
+            `${pluralize(unused, 'certificate')} not used: SSL is off for this domain (or no file uses it).`
+          );
+        } else if (unused > 0) {
+          toast.success(
+            `${pluralize(renewed, 'certificate')} renewed`,
+            `${unused} not used and left unchanged.`
+          );
+        } else {
+          toast.success(
+            `${pluralize(renewed, 'certificate')} renewed`,
+            'The new certificates are already on disk.'
+          );
+        }
       } else {
         toast.warning(
           'Some certificates were not renewed',
-          `${merged.length - failed} renewed, ${failed} failed.`
+          `${renewed} renewed, ${failed} failed.`
         );
       }
       reloadAll();
+      reloadService();
     } catch (error) {
       if (
         !allowStop &&
@@ -561,6 +627,14 @@ export function SslPage() {
                 className="mb-4"
               />
             )}
+            <PendingApplyBanner
+              pending={service?.pendingNginxApply ?? null}
+              onReloaded={() => {
+                reloadAll();
+                reloadService();
+              }}
+              className="mb-4"
+            />
             <FailingRenewalsBanner
               items={failingRenewals}
               certs={certs}
@@ -628,7 +702,8 @@ export function SslPage() {
                       const notIssued = cert.status === 'not_issued';
                       const servedDiffers = servedCertificateDiffers(cert);
                       const servedWarning =
-                        servedDiffers && cert.served?.fingerprintMatches === false;
+                        servedDiffers || cert.served?.fingerprintMatches === false;
+                      const servedReason = servedMismatchText(cert.served);
                       return (
                         <li
                           key={cert.domain}
@@ -652,26 +727,33 @@ export function SslPage() {
                                 ) : (
                                   <>
                                     <span>Expires {formatDate(cert.expiry)}</span>
-                                    {servedDiffers && cert.served?.notAfter && (
+                                    {servedWarning && (
                                       <>
                                         <span className="text-faint" aria-hidden="true">
                                           ·
                                         </span>
-                                        <span
-                                          className={cn(servedWarning && 'font-medium text-warn')}
-                                          title={
-                                            servedWarning
-                                              ? 'nginx is serving a different certificate than the file on disk.'
-                                              : 'nginx is serving this certificate.'
-                                          }
-                                        >
-                                          Served certificate expires on{' '}
-                                          {formatDate(cert.served.notAfter)}
-                                        </span>
-                                        {servedWarning && (
-                                          <Badge tone="warn">
-                                            Different from the certificate on disk
-                                          </Badge>
+                                        {cert.served?.notAfter && (
+                                          <span
+                                            className={cn(
+                                              servedWarning && 'font-medium text-warn'
+                                            )}
+                                            title={
+                                              servedWarning
+                                                ? 'nginx is serving a different certificate than the file on disk.'
+                                                : 'nginx is serving this certificate.'
+                                            }
+                                          >
+                                            Served certificate expires on{' '}
+                                            {formatDate(cert.served.notAfter)}
+                                          </span>
+                                        )}
+                                        <Badge tone="warn">
+                                          Different from the certificate on disk
+                                        </Badge>
+                                        {servedReason && (
+                                          <span className="break-words font-medium text-warn">
+                                            {servedReason}
+                                          </span>
                                         )}
                                       </>
                                     )}
@@ -713,6 +795,18 @@ export function SslPage() {
                                   </>
                                 )}
                               </div>
+                              {cert.configStatus?.matchesSettings === false && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-2xs text-warn">
+                                  <span role="status">{CONFIG_MISMATCH_TEXT}</span>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => setMismatchDomain(cert.domain)}
+                                  >
+                                    Rewrite from settings
+                                  </Button>
+                                </div>
+                              )}
                             </div>
                           </div>
 
@@ -763,6 +857,14 @@ export function SslPage() {
                 </Card>
               </div>
             )}
+            <UnmanagedCertsSection
+              refreshToken={unmanagedToken}
+              onChanged={() => {
+                reloadAll();
+                reloadService();
+              }}
+              className="mt-5"
+            />
           </>
         )}
       </ContentTransition>
@@ -784,9 +886,11 @@ export function SslPage() {
           renewRun
             ? renewRun.done && renewRun.error
               ? `${renewRun.domain} was not renewed`
-              : renewRun.done
-                ? `${renewRun.domain} renewed`
-                : `Renewing ${renewRun.domain}`
+              : renewRun.done && renewRun.skipped
+                ? `${renewRun.domain}: not used`
+                : renewRun.done
+                  ? `${renewRun.domain} renewed`
+                  : `Renewing ${renewRun.domain}`
             : 'Renewing'
         }
         description={
@@ -843,7 +947,13 @@ export function SslPage() {
 
             {renewRunElevation && <ElevationCallout info={renewRunElevation} />}
 
-            {renewRun.done &&
+            {renewRun.done && renewRun.skipped && (
+              <InlineAlert tone="info" title="Not used">
+                <p className="break-words">{renewRun.skipped}</p>
+              </InlineAlert>
+            )}
+
+            {renewRun.done && !renewRun.skipped &&
               (renewRun.error ? (
                 !renewRunElevation &&
                 !heardFor(renewRun.domain) && (
@@ -880,7 +990,12 @@ export function SslPage() {
         description={
           renewAllRun
             ? renewAllRun.results
-              ? `${renewAllRun.results.filter((entry) => entry.success).length} of ${renewAllRun.results.length} certificates renewed.`
+              ? `${
+                  renewAllRun.results.filter(
+                    (entry) =>
+                      entry.success && entry.skipped !== 'unused' && entry.notUsed !== true
+                  ).length
+                } of ${renewAllRun.results.length} certificates renewed.`
               : `${pluralize(renewAllRun.domains.length, 'certificate')} queued, one at a time.`
             : undefined
         }
@@ -906,6 +1021,7 @@ export function SslPage() {
           <ul className="space-y-2.5">
             {renewAllDomains.map((domain) => {
               const entry = renewAllRun?.results?.find((item) => item.domain === domain) ?? null;
+              const isUnused = entry?.skipped === 'unused' || entry?.notUsed === true;
               const domainStages = stagesFor(domain);
               const heard = heardFor(domain);
               const running = connected && Object.values(domainStages).some((state) => state.status === 'running');
@@ -918,7 +1034,10 @@ export function SslPage() {
               const expanded = !collapsedRows[domain];
               const summary = entry
                 ? entry.success
-                  ? renewalSummary(entry)
+                  ? isUnused
+                    ? entry.message ??
+                      'not used: SSL is off for this domain (or no file uses it)'
+                    : renewalSummary(entry)
                   : failure?.message ?? 'Not renewed'
                 : running
                   ? 'Renewing…'
@@ -941,7 +1060,11 @@ export function SslPage() {
                       <span className="shrink-0">
                         {entry ? (
                           entry.success ? (
-                            <CheckCircle2 className="size-4 text-ok" aria-hidden="true" />
+                            isUnused ? (
+                              <Info className="size-4 text-info" aria-hidden="true" />
+                            ) : (
+                              <CheckCircle2 className="size-4 text-ok" aria-hidden="true" />
+                            )
                           ) : (
                             <XCircle className="size-4 text-bad" aria-hidden="true" />
                           )
@@ -958,8 +1081,8 @@ export function SslPage() {
                           {domain}
                         </span>
                         {entry && (
-                          <Badge tone={entry.success ? 'ok' : 'bad'}>
-                            {entry.success ? 'Renewed' : 'Failed'}
+                          <Badge tone={entry.success ? (isUnused ? 'info' : 'ok') : 'bad'}>
+                            {entry.success ? (isUnused ? 'Not used' : 'Renewed') : 'Failed'}
                           </Badge>
                         )}
                       </span>
@@ -977,7 +1100,12 @@ export function SslPage() {
                         />
                       ) : entry ? (
                         entry.success ? (
-                          <p className="text-xs text-muted">{renewalSummary(entry)}</p>
+                          <p className="text-xs text-muted">
+                            {isUnused
+                              ? entry.message ??
+                                'not used: SSL is off for this domain (or no file uses it)'
+                              : renewalSummary(entry)}
+                          </p>
                         ) : null
                       ) : renewAllRun && !renewAllRun.done ? (
                         <BusyLine>
@@ -1015,6 +1143,26 @@ export function SslPage() {
                         </div>
                       )}
 
+                      {entry && entry.success && entry.pendingApply?.reason === 'reload_failed' && (
+                        <div className="mt-2.5">
+                          <InlineAlert tone="danger" title="Saved, but nginx did not reload">
+                            <p>
+                              Saved changes are not applied yet; use Reload nginx once the
+                              problem is fixed.
+                            </p>
+                          </InlineAlert>
+                        </div>
+                      )}
+                      {entry && entry.success && entry.pendingApply?.reason === 'nginx_stopped' && (
+                        <div className="mt-2.5">
+                          <InlineAlert
+                            tone="info"
+                            title="Saved; nginx is not running, it will use this when it starts"
+                          >
+                            <p>The certificate is on disk and nginx picks it up when it starts.</p>
+                          </InlineAlert>
+                        </div>
+                      )}
                       {entry?.success && entry.configRegenerated && (
                         <p className="mt-2 text-2xs text-faint">
                           The nginx config was regenerated so it can answer the ACME challenge.
@@ -1059,6 +1207,15 @@ export function SslPage() {
         domain={fixDomain}
         onClose={() => setFixDomain(null)}
         onApplied={reloadAll}
+      />
+
+      <ConfigMismatchDialog
+        domain={mismatchDomain}
+        onClose={() => setMismatchDomain(null)}
+        onRewritten={() => {
+          reloadAll();
+          reloadService();
+        }}
       />
     </>
   );

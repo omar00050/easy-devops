@@ -79,6 +79,8 @@ interface GeneralDraft {
   autoRenew: boolean;
   autoRenewDays: string;
   pm2Restore: boolean;
+  nginxManaged: boolean;
+  nginxStartWithService: boolean;
   deployDir: string;
   ui: DashboardUi;
 }
@@ -102,6 +104,8 @@ function toGeneralDraft(settings: Settings): GeneralDraft {
     autoRenew: settings.sslAutoRenew ?? true,
     autoRenewDays: String(settings.sslAutoRenewDays ?? AUTO_RENEW_FALLBACK.days),
     pm2Restore: settings.pm2RestoreAfterReboot ?? true,
+    nginxManaged: settings.nginxManagedByService ?? false,
+    nginxStartWithService: settings.nginxStartWithService ?? false,
     deployDir: settings.deployDir ?? '',
     ui: settings.dashboardUi ?? 'classic',
   };
@@ -213,6 +217,11 @@ export function SettingsPage() {
   const autoRenewSupported = settings.data?.sslAutoRenew !== undefined;
   const pm2RestoreSupported = settings.data?.pm2RestoreAfterReboot !== undefined;
   const pm2RestoreServerMode = service?.backgroundService.mode === 'server';
+  const nginxServiceSettingsSupported =
+    settings.data?.nginxManagedByService !== undefined ||
+    settings.data?.nginxStartWithService !== undefined;
+  const windowsServerMode =
+    service?.backgroundService.mode === 'server' || service?.backgroundService.serverMode === true;
   const uiSupported = settings.data?.dashboardUi !== undefined;
   const autoRenewMin = settings.data?.sslAutoRenewDaysMin ?? AUTO_RENEW_FALLBACK.min;
   const autoRenewMax = settings.data?.sslAutoRenewDaysMax ?? AUTO_RENEW_FALLBACK.max;
@@ -243,7 +252,11 @@ export function SettingsPage() {
                 (settings.data.sslAutoRenewDays ?? AUTO_RENEW_FALLBACK.days)))) ||
         (pm2RestoreSupported &&
           !pm2RestoreServerMode &&
-          general.pm2Restore !== (settings.data.pm2RestoreAfterReboot ?? true)))
+          general.pm2Restore !== (settings.data.pm2RestoreAfterReboot ?? true)) ||
+        (nginxServiceSettingsSupported &&
+          (general.nginxManaged !== (settings.data.nginxManagedByService ?? false) ||
+            general.nginxStartWithService !==
+              (settings.data.nginxStartWithService ?? false))))
   );
 
   const accessDirty = Boolean(
@@ -281,6 +294,12 @@ export function SettingsPage() {
           : {}),
         ...(pm2RestoreSupported && !pm2RestoreServerMode
           ? { pm2RestoreAfterReboot: general.pm2Restore }
+          : {}),
+        ...(nginxServiceSettingsSupported
+          ? {
+              nginxManagedByService: general.nginxManaged,
+              nginxStartWithService: general.nginxStartWithService,
+            }
           : {}),
       });
       setNeedsRestart(result.needsRestart);
@@ -667,10 +686,52 @@ export function SettingsPage() {
                     label="Restore PM2 apps after a server reboot"
                     description={
                       pm2RestoreServerMode
-                        ? 'Not used in Windows Server mode: the service account cannot reach your PM2; planned for 1.4.11 with the operator helper.'
+                        ? 'On Windows Server, restoring PM2 apps works when the operator helper is installed and connected; check the Operator helper panel below.'
                         : 'Brings your saved PM2 apps back on the first start of the Easy DevOps daemon after the server boots. Later restarts never restore, so apps you stopped stay stopped.'
                     }
                   />
+                </div>
+              )}
+              {nginxServiceSettingsSupported && (
+                <div className="space-y-4 border-t border-line pt-5">
+                  <div>
+                    <h3 className="text-sm font-medium text-ink">Nginx service ownership</h3>
+                    <p className="mt-0.5 text-xs text-muted">
+                      {windowsServerMode
+                        ? 'Let the background service run and control nginx instead of your user account.'
+                        : 'Only available on Windows Server installs. Linux and Windows Personal run nginx under your own account.'}
+                    </p>
+                  </div>
+                  <Switch
+                    checked={general.nginxManaged}
+                    onChange={(checked) =>
+                      setGeneral({ ...general, nginxManaged: checked })
+                    }
+                    disabled={!windowsServerMode}
+                    label="nginx is managed by the service"
+                    description={
+                      windowsServerMode
+                        ? 'The background service owns nginx, so reloads and renewals keep working without an Access is denied error.'
+                        : 'Only available in Windows Server mode; this install does not run nginx from the background service.'
+                    }
+                  />
+                  <div className="border-t border-line pt-4">
+                    <Switch
+                      checked={general.nginxStartWithService}
+                      onChange={(checked) =>
+                        setGeneral({ ...general, nginxStartWithService: checked })
+                      }
+                      disabled={!windowsServerMode || !general.nginxManaged}
+                      label="Start nginx with the service"
+                      description={
+                        !windowsServerMode
+                          ? 'Only available in Windows Server mode.'
+                          : !general.nginxManaged
+                            ? 'Turn on "nginx is managed by the service" first.'
+                            : 'Starts nginx when the background service starts; effective only while the service manages nginx.'
+                      }
+                    />
+                  </div>
                 </div>
               )}
             </CardBody>

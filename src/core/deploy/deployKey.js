@@ -27,6 +27,7 @@ import fs from 'fs';
 import path from 'path';
 
 import { run as shellRun } from '../shell.js';
+import { neutralCwd } from '../platform.js';
 import { getApp, isSshUrl, setDeployKeyRecord } from './apps.js';
 import { renameWithRetry } from '../atomicState.js';
 import { appPaths, ensureAppDirs } from './store.js';
@@ -315,6 +316,7 @@ export async function testDeployKey(id, { run = shellRun } = {}) {
 
   const result = await run(`git ls-remote --heads "${app.repoUrl}"`, {
     timeout: LS_REMOTE_TIMEOUT_MS,
+    cwd: neutralCwd(),
     env: { GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: sshCmd },
     // A repository with thousands of branches exceeds the default 64 KiB
     // tail. A tail drops the first lines, so an existing branch reported

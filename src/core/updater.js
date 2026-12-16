@@ -57,7 +57,7 @@ import path from 'path';
 import { createRequire } from 'module';
 
 import { runFile } from './shell.js';
-import { getDataDir, isWindows } from './platform.js';
+import { getDataDir, isWindows, neutralCwd } from './platform.js';
 import { closeDb, initDb } from './db.js';
 import { detectInstallSource, describeUnmanaged } from './installSource.js';
 import { inspect as inspectLock } from './daemon/lock.js';
@@ -69,6 +69,11 @@ import {
   commitUpdateState,
   restoreUpdateState,
 } from './service/updateTransaction.js';
+import {
+  detectPackageFolderHolders,
+  npmInstalledVersionOnDisk,
+  PM2_FIX,
+} from './updateBlockers.js';
 
 const require = createRequire(import.meta.url);
 
@@ -128,10 +133,61 @@ export function serviceCheckCommand(mechanism) {
  * The lines a failed update ends with: the step, the error, the state of the
  * service, and the exact command to run next.
  */
-function failureLines({ step, reason, mechanism, untouched, attemptedStop, restored, reinstallFailed, check = null }) {
+export function blockerReportLines(blockingProcesses = [], { includePm2 = false } = {}) {
+  const lines = [];
+  const list = Array.isArray(blockingProcesses) ? blockingProcesses : [];
+  if (list.length) {
+    lines.push('Blocking processes:');
+    for (const entry of list) {
+      const label = `${entry?.name || 'unknown'} (pid ${entry?.pid ?? 'unknown'})`;
+      const reasons = Array.isArray(entry?.reasons) && entry.reasons.length
+        ? ` - ${entry.reasons.join(', ')}`
+        : '';
+      lines.push(`  - ${label}${reasons}: ${entry?.fix ?? ''}`);
+    }
+  }
+  if (includePm2 && !list.some((entry) => String(entry?.fix ?? '').includes('pm2 save'))) {
+    lines.push(`If PM2 is holding the package folder: ${PM2_FIX}`);
+  }
+  return lines;
+}
+
+function isEbusyResult(result = {}) {
+  const text = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}\n${result?.error ?? ''}`;
+  return /EBUSY|errno\s*-4082|resource busy/i.test(text);
+}
+
+function failureLines({
+  step,
+  reason,
+  mechanism,
+  untouched,
+  attemptedStop,
+  restored,
+  reinstallFailed,
+  unchanged = false,
+  from = null,
+  to = null,
+  blockingProcesses = [],
+  logPath = null,
+  check = null,
+}) {
   const lines = [`Failed at: ${step}`];
   for (const line of String(reason ?? '').split('\n')) lines.push(line);
   const checkCommand = check ?? serviceCheckCommand(mechanism);
+  if (unchanged === true) {
+    lines.push(`Nothing changed: ${PACKAGE}@${from} is intact.`);
+    lines.push(restored === true
+      ? 'The service is running again.'
+      : 'The service is NOT confirmed running.');
+    const blockers = blockerReportLines(blockingProcesses);
+    if (blockers.length) lines.push(...blockers);
+    lines.push('Manual steps:');
+    lines.push(`  1. Close any process listed above (if any), then run: npm install -g ${PACKAGE}@${to} in a terminal.`);
+    lines.push('  2. If the service is not running: ezz service repair');
+    lines.push(`Log: ${logPath ?? 'the update log'}`);
+    return lines;
+  }
   if (untouched) {
     lines.push('Nothing was changed.');
     if (attemptedStop) {
@@ -166,6 +222,54 @@ function failureLines({ step, reason, mechanism, untouched, attemptedStop, resto
   return lines;
 }
 
+function createFailureBuilder({ from, version, state, logPath = null }) {
+  return (fields = {}) => {
+    const serverNotRegistered = state?.serverNotRegistered === true;
+    const untouched = fields.untouched === true;
+    const alive = fields.restored === true;
+    const confirmed = alive && fields.rollbackVersionConfirmed !== false;
+    const unchanged = fields.unchanged === true;
+    let next = fields.next;
+    if (!next && unchanged) next = `npm install -g ${PACKAGE}@${version}`;
+    if (!next && serverNotRegistered) next = 'ezz service status';
+    if (!next) {
+      if (untouched) {
+        next = fields.attemptedStop && fields.restored !== true && fields.rollbackVersionConfirmed !== true
+          ? 'ezz service start'
+          : serviceCheckCommand(state?.mechanism);
+      } else if (fields.reinstallFailed === true) next = `npm install -g ${PACKAGE}@${from}`;
+      else if (confirmed) next = serviceCheckCommand(state?.mechanism);
+      else next = 'ezz service recover';
+    }
+    return {
+      ok: false,
+      from,
+      to: version,
+      ...fields,
+      // The advice is in `reason` too, not only in `next`: every caller that
+      // exists today prints the reason, and a failure nobody can act on is the
+      // bug this path was rewritten for.
+      reason: fields.reason ? `${fields.reason}\nNext: ${next}` : `Next: ${next}`,
+      next,
+      lines: fields.lines ?? failureLines({
+        step: fields.step,
+        reason: fields.reason,
+        mechanism: state?.mechanism,
+        untouched,
+        attemptedStop: fields.attemptedStop === true,
+        restored: confirmed,
+        reinstallFailed: fields.reinstallFailed === true,
+        unchanged,
+        from,
+        to: version,
+        blockingProcesses: fields.blockingProcesses ?? [],
+        logPath: fields.logPath ?? logPath,
+        check: serverNotRegistered ? 'ezz service status' : null,
+      }),
+    };
+  };
+}
+
 /** This package's version, read fresh so a post-update read is accurate. */
 export function currentVersion() {
   return String(require('../../package.json').version);
@@ -175,19 +279,33 @@ export function isUpdateVersion(value) {
   return typeof value === 'string' && /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(value);
 }
 
-function runNpm(args, options, exec = runFile) {
-  if (process.env.EZ_TEST === '1' && exec === runFile) {
-    throw new Error('Updater tests must supply an npm runner.');
-  }
-  if (!isWindows) return exec('npm', args, options);
-
+function locateNpmCli() {
   // Windows npm launchers are shell scripts. Run npm's JS entry with Node
   // directly, including when the launcher's directory is separate from Node.
   const dirs = [path.dirname(process.execPath), ...(process.env.PATH ?? '').split(path.delimiter)];
   for (const dir of dirs.filter((item) => path.isAbsolute(item))) {
     const cli = path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    if (fs.existsSync(cli)) return exec(process.execPath, [cli, ...args], options);
+    if (fs.existsSync(cli)) return cli;
   }
+  return null;
+}
+
+/** The npm-cli.js the updater will run on Windows, or null when it is missing. */
+export function findNpmCli() {
+  return isWindows ? locateNpmCli() : null;
+}
+
+export async function runNpm(args, options = {}, exec = runFile) {
+  if (process.env.EZ_TEST === '1' && exec === runFile) {
+    throw new Error('Updater tests must supply an npm runner.');
+  }
+  // Part C.1: every npm spawn uses a neutral working directory, never the
+  // package folder or the service runtime copy.
+  const spawnOptions = { ...options, cwd: neutralCwd() };
+  if (!isWindows) return exec('npm', args, spawnOptions);
+
+  const cli = locateNpmCli();
+  if (cli) return exec(process.execPath, [cli, ...args], spawnOptions);
   return { success: false, stderr: 'Could not locate npm-cli.js. Install npm alongside Node and retry.' };
 }
 
@@ -263,19 +381,17 @@ export async function checkForUpdate({ deps = {} } = {}) {
 }
 
 /**
- * Updates the package, restarts the service, verifies it, and rolls back if it
- * did not come up.
+ * The pre-npm half of an update: version and source checks, service status,
+ * the Windows Server elevation gate, stopping the service and capturing the
+ * service artifacts. Nothing is replaced here.
  *
- * The dashboard is NOT handled here: a detached dashboard is a CLI concern
- * (cli/menus/dashboard.js owns starting and stopping it) and core must not
- * import from cli/. The caller stops and restarts it around this call.
+ * On Windows the CLI uses this before spawning the detached worker; the worker
+ * continues with finishUpdate(). On Linux (and as the in-process fallback)
+ * performUpdate() calls both halves in this process.
  *
- * @param {Object} opts
- * @param {string} opts.version Target version
- * @param {(line: string) => void} [opts.log]
- * @returns {Promise<Object>}
+ * @returns {Promise<{ ok: true, plan: Object } | { ok: false, failure: Object }>}
  */
-export async function performUpdate({
+export async function prepareUpdate({
   version,
   dataDir = getDataDir(),
   log = () => {},
@@ -284,151 +400,106 @@ export async function performUpdate({
   const service = deps.service ?? (await import('./service/index.js'));
   const source = (deps.detectInstallSource ?? detectInstallSource)();
   const from = deps.currentVersion ? deps.currentVersion() : currentVersion();
-  const exec = deps.runFile ?? runFile;
-  // Every wait here is bounded. `Infinity`, a zero or a value derived from an
-  // undefined deadline becomes the default rather than a setTimeout overflow
-  // (1.4.7 finding C7).
   const verifyMs = finiteMs(deps.verifyMs, VERIFY_MS);
+  const state = {
+    mechanism: null,
+    serverNotRegistered: false,
+    serviceSteps: false,
+  };
+  const fail = createFailureBuilder({ from, version, state });
 
   let installed = null;
-  let mechanism = null;
   let recorded = {};
-  // A Windows Server edition with no registered service: the package update
-  // proceeds, the service steps are skipped, and this is never a failure.
-  let serverNotRegistered = false;
-
-  /**
-   * Every failure leaves through here, so none of them can be silent: the
-   * result carries the step, the error, the state of the service, and the
-   * exact command that checks or repairs it on this machine.
-   */
-  const fail = (fields) => {
-    const untouched = fields.untouched === true;
-    const alive = fields.restored === true;
-    const confirmed = alive && fields.rollbackVersionConfirmed !== false;
-    let next = fields.next;
-    if (!next && serverNotRegistered) {
-      // No service exists here, so neither "start" nor "recover" applies; the
-      // package itself is what still needs attention.
-      next = 'ezz service status';
-    }
-    if (!next) {
-      if (untouched) {
-        next = fields.attemptedStop && fields.restored !== true && fields.rollbackVersionConfirmed !== true
-          ? 'ezz service start'
-          : serviceCheckCommand(mechanism);
-      } else if (fields.reinstallFailed === true) next = `npm install -g ${PACKAGE}@${from}`;
-      else if (confirmed) next = serviceCheckCommand(mechanism);
-      else next = 'ezz service recover';
-    }
-    return {
-      ok: false,
-      from,
-      to: version,
-      ...fields,
-      // The advice is in `reason` too, not only in `next`: every caller that
-      // exists today prints the reason, and a failure nobody can act on is the
-      // bug this path was rewritten for.
-      reason: fields.reason ? `${fields.reason}\nNext: ${next}` : `Next: ${next}`,
-      next,
-      lines: fields.lines ?? failureLines({
-        step: fields.step,
-        reason: fields.reason,
-        mechanism,
-        untouched,
-        attemptedStop: fields.attemptedStop === true,
-        restored: confirmed,
-        reinstallFailed: fields.reinstallFailed === true,
-        check: serverNotRegistered ? 'ezz service status' : null,
-      }),
-    };
-  };
 
   if (!isUpdateVersion(version) || !isUpdateVersion(from)) {
-    return fail({
-      step: 'version',
-      reason: 'Use a valid release or prerelease version.',
-      untouched: true,
-    });
+    return {
+      ok: false,
+      failure: fail({
+        step: 'version',
+        reason: 'Use a valid release or prerelease version.',
+        untouched: true,
+      }),
+    };
   }
 
   // 1. Can npm update THIS copy at all?
   if (!source.npmUpdatable) {
-    return fail({
-      step: 'source',
-      source,
-      // Not an error the caller has to phrase: the module that knows why also
-      // knows what to run instead.
-      lines: describeUnmanaged(source, 'update'),
-      next: source.howToUpdate?.[0] ?? 'npm install -g easy-devops',
-      reason: `this copy is ${source.reason}, which npm does not update in place`,
-      untouched: true,
-    });
+    return {
+      ok: false,
+      failure: fail({
+        step: 'source',
+        source,
+        // Not an error the caller has to phrase: the module that knows why also
+        // knows what to run instead.
+        lines: describeUnmanaged(source, 'update'),
+        next: source.howToUpdate?.[0] ?? 'npm install -g easy-devops',
+        reason: `this copy is ${source.reason}, which npm does not update in place`,
+        untouched: true,
+      }),
+    };
   }
 
   // 2. What is installed, decided BEFORE the files are replaced.
   try {
     installed = await service.status();
   } catch (error) {
-    return fail({
-      step: 'status',
-      reason: `the current service state could not be read, so nothing was changed: ${error.message}`,
-      untouched: true,
-    });
+    return {
+      ok: false,
+      failure: fail({
+        step: 'status',
+        reason: `the current service state could not be read, so nothing was changed: ${error.message}`,
+        untouched: true,
+      }),
+    };
   }
   const serviceInstalled = Boolean(installed?.service?.installed);
   const serverMode = installed?.mode === MODES.SERVER;
   // A Server-mode service is always WinSW, so the check command is exact even
   // for an older status shape that does not report the mechanism.
-  mechanism = installed?.mechanism ?? (serverMode ? 'winsw' : null);
+  state.mechanism = installed?.mechanism ?? (serverMode ? 'winsw' : null);
   try { recorded = service.recordedState?.() ?? {}; } catch { /* optional metadata */ }
 
   // 2a. Windows Server edition with no service registered.
-  //
-  // 1.4.7's repair fell back to the Personal Startup launcher here; an update
-  // must never do that. The edition is what makes the difference, and it is
-  // read once from the service module (or an injected probe in tests) rather
-  // than guessed from a status shape that may belong to the previous release.
   if (isWindows) {
-    let state = null;
+    let installState = null;
     try {
       if (deps.serviceInstallState) {
-        state = await deps.serviceInstallState({});
+        installState = await deps.serviceInstallState({});
       } else if (!serviceInstalled || serverMode) {
         const probe = typeof service.serviceInstallState === 'function'
           ? () => service.serviceInstallState()
           : null;
-        state = probe ? await probe() : null;
+        installState = probe ? await probe() : null;
       }
     } catch { /* an unreadable state does not change the package update */ }
-    serverNotRegistered = state?.registered === false && state?.edition === 'server';
+    state.serverNotRegistered = installState?.registered === false && installState?.edition === 'server';
   }
   // What is left for the service steps. A stale status that still says
   // "installed" does not override the edition probe.
-  let serviceSteps = serviceInstalled && !serverNotRegistered;
+  state.serviceSteps = serviceInstalled && !state.serverNotRegistered;
 
-  // 2b. Windows Server mode: the service runs from a copy under ProgramData
-  // that only administrators may replace, and that is deliberate (replacing
-  // node.exe would run code as the service account). Asked of Windows before
-  // anything is stopped, so a normal terminal changes nothing at all.
-  if (isWindows && serverMode && serviceSteps) {
+  // 2b. Windows Server mode: ask for elevation before anything is stopped.
+  if (isWindows && serverMode && state.serviceSteps) {
     const elevated = await (deps.isElevated ?? isElevated)({});
     if (elevated === false) {
-      return fail({
-        step: 'elevation',
-        needsElevation: true,
-        untouched: true,
-        command: 'ezz update',
-        next: 'ezz update',
-        reason: 'Updating a Windows Server-mode install replaces the runtime copy the service runs, which only '
-          + 'administrators can change. Run `ezz update` from PowerShell opened with "Run as administrator".',
-      });
+      return {
+        ok: false,
+        failure: fail({
+          step: 'elevation',
+          needsElevation: true,
+          untouched: true,
+          command: 'ezz update',
+          next: 'ezz update',
+          reason: 'Updating a Windows Server-mode install replaces the runtime copy the service runs, which only '
+            + 'administrators can change. Run `ezz update` from PowerShell opened with "Run as administrator".',
+        }),
+      };
     }
   }
 
   // 3. Stop the service. Its files are the ones npm is about to replace, and
   // on Windows an open handle makes the install fail rather than wait.
-  if (serviceSteps) {
+  if (state.serviceSteps) {
     log('Stopping the background service...');
     let stopped;
     try {
@@ -439,8 +510,8 @@ export async function performUpdate({
     if (!stopped.ok && stopped.code === 'not_installed') {
       // The status was stale: on this Windows Server there is no service to
       // stop. That is not an error, and it is never a rollback.
-      serviceSteps = false;
-      serverNotRegistered = true;
+      state.serviceSteps = false;
+      state.serverNotRegistered = true;
       log(NOT_INSTALLED_SERVER_LINE);
     } else if (!stopped.ok && !stopped.alreadyStopped) {
       // A stop that fails may still have stopped it. Put it back either way,
@@ -453,18 +524,21 @@ export async function performUpdate({
         from,
         log,
       });
-      return fail({
-        step: 'stop',
-        reason: [stopped.reason, back.reason].filter(Boolean).join(' '),
-        needsElevation: stopped.needsElevation ?? false,
-        untouched: true,
-        attemptedStop: true,
-        restarted: back.started,
-        restored: back.started,
-        rollbackVersionConfirmed: back.versionConfirmed,
-      });
+      return {
+        ok: false,
+        failure: fail({
+          step: 'stop',
+          reason: [stopped.reason, back.reason].filter(Boolean).join(' '),
+          needsElevation: stopped.needsElevation ?? false,
+          untouched: true,
+          attemptedStop: true,
+          restarted: back.started,
+          restored: back.started,
+          rollbackVersionConfirmed: back.versionConfirmed,
+        }),
+      };
     }
-  } else if (serverNotRegistered) {
+  } else if (state.serverNotRegistered) {
     log(NOT_INSTALLED_SERVER_LINE);
   } else {
     log('No background service is installed; updating the package only.');
@@ -474,12 +548,12 @@ export async function performUpdate({
   // runtime copy are not. Put a restorable copy aside after the service has
   // stopped, before npm or the new post-update command can change them.
   let transaction = { ok: true, root: null };
-  if (serviceSteps) {
+  if (state.serviceSteps) {
     try {
       transaction = await (deps.captureUpdateState ?? captureUpdateState)({
         dataDir,
         mode: installed?.mode ?? null,
-        mechanism,
+        mechanism: state.mechanism,
       });
     } catch (error) {
       transaction = { ok: false, reason: error.message };
@@ -494,21 +568,110 @@ export async function performUpdate({
         from,
         log,
       });
-      return fail({
-        step: 'snapshot',
-        reason: `the current service files could not be preserved, so nothing was replaced: ${transaction.reason}`,
-        restarted: back.started,
-        restored: back.ok,
-        rollbackReason: back.reason,
-      });
+      return {
+        ok: false,
+        failure: fail({
+          step: 'snapshot',
+          reason: `the current service files could not be preserved, so nothing was replaced: ${transaction.reason}`,
+          restarted: back.started,
+          restored: back.ok,
+          rollbackReason: back.reason,
+        }),
+      };
     }
   }
+
+  const plan = {
+    version,
+    dataDir,
+    from,
+    source,
+    service,
+    exec: deps.runFile ?? runFile,
+    verifyMs,
+    installed,
+    mechanism: state.mechanism,
+    recorded,
+    serverNotRegistered: state.serverNotRegistered,
+    serviceSteps: state.serviceSteps,
+    transaction,
+    log,
+    deps,
+  };
+  return { ok: true, plan };
+}
+
+/**
+ * The post-prep half of an update: npm install, reopening the database,
+ * post-update hand-off, start + heartbeat verification, rollback and failure
+ * reporting. Shared by performUpdate() and the detached Windows worker.
+ *
+ * @returns {Promise<Object>} the same result shape performUpdate() returns
+ */
+export async function finishUpdate({ plan, dataDir, log, deps } = {}) {
+  if (!plan) throw new Error('finishUpdate requires a prepared update plan.');
+  const finalDataDir = plan.dataDir ?? dataDir ?? getDataDir();
+  const finalLog = log ?? plan.log ?? (() => {});
+  const finalDeps = { ...(plan.deps ?? {}), ...(deps ?? {}) };
+  const service = plan.service ?? finalDeps.service ?? (await import('./service/index.js'));
+  const source = plan.source ?? (finalDeps.detectInstallSource ?? detectInstallSource)();
+  const from = plan.from;
+  const version = plan.version;
+  const exec = plan.exec ?? finalDeps.runFile ?? runFile;
+  const verifyMs = finiteMs(plan.verifyMs ?? finalDeps.verifyMs, VERIFY_MS);
+  const installed = plan.installed ?? null;
+  const recorded = plan.recorded ?? {};
+  const transaction = plan.transaction ?? { ok: true, root: null };
+  const state = {
+    mechanism: plan.mechanism ?? null,
+    serverNotRegistered: plan.serverNotRegistered === true,
+    serviceSteps: plan.serviceSteps === true,
+  };
+  const fail = createFailureBuilder({
+    from,
+    version,
+    state,
+    logPath: plan.logPath ?? finalDeps.logPath ?? null,
+  });
+  const updateLog = finalLog;
+
+  /**
+   * The package changed and there is no service to prepare or start. Not a
+   * failure: on a machine with no registered service this IS the update, and
+   * on a Windows Server edition it prints the command that installs one.
+   */
+  const finishWithoutService = async () => {
+    const warnings = [];
+    if (transaction?.ok && (transaction.root || transaction.runtimeBackup || transaction.journal)) {
+      try {
+        const committed = await (finalDeps.commitUpdateState ?? commitUpdateState)(transaction, { log: updateLog });
+        warnings.push(...(committed?.warnings ?? []));
+      } catch (error) {
+        warnings.push(`could not remove the update snapshot: ${error.message}`);
+        updateLog(`warning: ${warnings[warnings.length - 1]}`);
+      }
+    }
+    return {
+      ok: true,
+      from,
+      to: version,
+      serviceInstalled: false,
+      serviceNotInstalled: state.serverNotRegistered,
+      ...(state.serverNotRegistered ? {
+        notInstalledLine: NOT_INSTALLED_SERVER_LINE,
+        lines: [NOT_INSTALLED_SERVER_LINE],
+      } : {}),
+      refreshedCopy: installed?.mode === MODES.SERVER || installed?.mechanism === 'winsw',
+      cleanupWarnings: warnings,
+      source,
+    };
+  };
 
   // 4. Replace the package. The SQLite handle is closed first: on Windows an
   // open database file cannot be renamed, and npm renames the whole directory.
   closeDb();
 
-  log(`Installing ${PACKAGE}@${version}...`);
+  updateLog(`Installing ${PACKAGE}@${version}...`);
   let install;
   try {
     install = await runNpm(['install', '-g', `${PACKAGE}@${version}`], { timeout: 600_000 }, exec);
@@ -520,29 +683,91 @@ export async function performUpdate({
   try { initDb(); } catch (error) { dbError = error; }
 
   if (!install.success || dbError) {
+    const npmFailed = !install.success;
+    let unchanged = false;
+    let installedVersionOnDisk = null;
+    let blockingProcesses = [];
+    if (npmFailed) {
+      try {
+        const probe = finalDeps.npmInstalledVersionOnDisk ?? ((opts) => npmInstalledVersionOnDisk(opts));
+        installedVersionOnDisk = await probe({
+          sourceRoot: source.root,
+          dataDir: finalDataDir,
+          deps: finalDeps.blockerDeps ?? { readFile: finalDeps.readFile },
+        });
+        unchanged = sameVersion(installedVersionOnDisk, from);
+      } catch {
+        installedVersionOnDisk = null;
+        unchanged = false;
+      }
+      if (isEbusyResult(install)) {
+        try {
+          const detect = finalDeps.detectPackageFolderHolders ?? ((opts) => detectPackageFolderHolders(opts));
+          const found = await detect({
+            packageFolder: source.root,
+            deps: finalDeps.blockerDeps ?? {
+              query: finalDeps.query,
+              runFile: finalDeps.blockerRunFile,
+            },
+          });
+          blockingProcesses = Array.isArray(found) ? found : [];
+        } catch {
+          blockingProcesses = [];
+        }
+      }
+    }
+
     const back = await rollback({
       version: from,
       service,
       exec,
-      serviceInstalled: serviceSteps,
+      serviceInstalled: state.serviceSteps,
       transaction,
-      dataDir,
+      dataDir: finalDataDir,
       verifyMs,
-      inspectLockFn: deps.inspectLock,
-      restoreUpdateStateFn: deps.restoreUpdateState,
-      log,
+      inspectLockFn: finalDeps.inspectLock,
+      restoreUpdateStateFn: finalDeps.restoreUpdateState,
+      log: updateLog,
+      skipReinstall: unchanged,
     });
+    const ebusy = isEbusyResult(install);
+    const blockerLines = ebusy ? blockerReportLines(blockingProcesses, { includePm2: true }) : [];
+    const baseReason = dbError
+      ? `the package was installed but its database could not be reopened: ${dbError.message}`
+      : `npm install -g ${PACKAGE}@${version} failed:\n${trim(install)}`;
+
+    if (unchanged) {
+      const parts = [baseReason];
+      if (blockerLines.length) parts.push(blockerLines.join('\n'));
+      if (back.reason) parts.push(back.reason);
+      return fail({
+        step: 'install',
+        serviceInstalled: state.serviceSteps,
+        reason: parts.filter(Boolean).join('\n'),
+        rolledBack: back.ok,
+        reinstallFailed: false,
+        unchanged: true,
+        installedVersionOnDisk,
+        blockingProcesses,
+        logPath: path.join(finalDataDir, 'logs', 'update.log'),
+        restarted: back.started,
+        restored: back.started,
+        rollbackVersionConfirmed: back.versionConfirmed,
+        rollbackReason: back.reason,
+      });
+    }
+
+    const reasonParts = [baseReason];
+    if (blockerLines.length) reasonParts.push(blockerLines.join('\n'));
+    if (back.reason) reasonParts.push(back.reason);
     return fail({
       step: 'install',
-      serviceInstalled: serviceSteps,
-      reason: [
-        dbError
-          ? `the package was installed but its database could not be reopened: ${dbError.message}`
-          : `npm install -g ${PACKAGE}@${version} failed:\n${trim(install)}`,
-        back.reason,
-      ].filter(Boolean).join(' '),
+      serviceInstalled: state.serviceSteps,
+      reason: reasonParts.filter(Boolean).join(' '),
       rolledBack: back.ok,
       reinstallFailed: back.reinstallFailed === true,
+      installedVersionOnDisk,
+      blockingProcesses,
       restarted: back.started,
       restored: back.started,
       rollbackVersionConfirmed: back.versionConfirmed,
@@ -550,42 +775,8 @@ export async function performUpdate({
     });
   }
 
-  /**
-   * The package changed and there is no service to prepare or start. Not a
-   * failure: on a machine with no registered service this IS the update, and
-   * on a Windows Server edition it prints the command that installs one.
-   * Anything captured for a status that turned out to be stale is committed,
-   * so no journal is left behind for the next run to "recover".
-   */
-  const finishWithoutService = async () => {
-    const warnings = [];
-    if (transaction?.ok && (transaction.root || transaction.runtimeBackup || transaction.journal)) {
-      try {
-        const committed = await (deps.commitUpdateState ?? commitUpdateState)(transaction, { log });
-        warnings.push(...(committed?.warnings ?? []));
-      } catch (error) {
-        warnings.push(`could not remove the update snapshot: ${error.message}`);
-        log(`warning: ${warnings[warnings.length - 1]}`);
-      }
-    }
-    return {
-      ok: true,
-      from,
-      to: version,
-      serviceInstalled: false,
-      serviceNotInstalled: serverNotRegistered,
-      ...(serverNotRegistered ? {
-        notInstalledLine: NOT_INSTALLED_SERVER_LINE,
-        lines: [NOT_INSTALLED_SERVER_LINE],
-      } : {}),
-      refreshedCopy: installed?.mode === MODES.SERVER || installed?.mechanism === 'winsw',
-      cleanupWarnings: warnings,
-      source,
-    };
-  };
-
   // 5. No service means there is nothing for post-update to prepare.
-  if (!serviceSteps) {
+  if (!state.serviceSteps) {
     return finishWithoutService();
   }
 
@@ -594,17 +785,15 @@ export async function performUpdate({
   // is preparing, before any service start.
   let postUpdate;
   try {
-    postUpdate = await (deps.runPostUpdate ?? runPostUpdateHandoff)({
+    postUpdate = await (finalDeps.runPostUpdate ?? runPostUpdateHandoff)({
       sourceRoot: source.root,
       version,
-      dataDir,
+      dataDir: finalDataDir,
       mode: installed?.mode ?? null,
-      mechanism,
+      mechanism: state.mechanism,
       nodeExe: transaction.runtimeNodeExe || recorded.nodeExe || process.execPath,
       runFile: exec,
-      // The child's own progress lines (a 10,700-file runtime takes a while)
-      // reach the operator through this log instead of being swallowed.
-      log,
+      log: updateLog,
     });
   } catch (error) {
     postUpdate = { ok: false, step: 'post-update', reason: error.message };
@@ -615,14 +804,14 @@ export async function performUpdate({
   // logic prepares the service, which is what every release before the
   // hand-off did.
   if (postUpdate.ok && postUpdate.fallback) {
-    log(postUpdate.reason || 'The installed version has no post-update step; using this version\'s service repair.');
+    updateLog(postUpdate.reason || 'The installed version has no post-update step; using this version\'s service repair.');
     let repaired;
     try {
-      const repair = deps.runRepair ?? (typeof service.repair === 'function'
+      const repair = finalDeps.runRepair ?? (typeof service.repair === 'function'
         ? (options) => service.repair(options)
         : null);
       if (!repair) throw new Error('this copy has no service repair step to fall back to');
-      repaired = await repair({ log });
+      repaired = await repair({ log: updateLog });
     } catch (error) {
       repaired = { ok: false, reason: error.message };
     }
@@ -630,8 +819,8 @@ export async function performUpdate({
       // A Windows Server with no registered service has nothing to repair.
       // That is not a failed update, and it is never a reason to roll back.
       if (repaired?.code === 'not_installed') {
-        serverNotRegistered = true;
-        log(NOT_INSTALLED_SERVER_LINE);
+        state.serverNotRegistered = true;
+        updateLog(NOT_INSTALLED_SERVER_LINE);
         return finishWithoutService();
       }
       postUpdate = {
@@ -644,8 +833,8 @@ export async function performUpdate({
   }
 
   if (!postUpdate.ok && postUpdate.code === 'not_installed') {
-    serverNotRegistered = true;
-    log(NOT_INSTALLED_SERVER_LINE);
+    state.serverNotRegistered = true;
+    updateLog(NOT_INSTALLED_SERVER_LINE);
     return finishWithoutService();
   }
 
@@ -654,17 +843,17 @@ export async function performUpdate({
       version: from,
       service,
       exec,
-      serviceInstalled: serviceSteps,
+      serviceInstalled: state.serviceSteps,
       transaction,
-      dataDir,
+      dataDir: finalDataDir,
       verifyMs,
-      inspectLockFn: deps.inspectLock,
-      restoreUpdateStateFn: deps.restoreUpdateState,
-      log,
+      inspectLockFn: finalDeps.inspectLock,
+      restoreUpdateStateFn: finalDeps.restoreUpdateState,
+      log: updateLog,
     });
     return fail({
       step: postUpdate.step || 'post-update',
-      serviceInstalled: serviceSteps,
+      serviceInstalled: state.serviceSteps,
       reason: [
         postUpdate.reason || 'the newly installed post-update step failed',
         rolled.reason,
@@ -680,10 +869,10 @@ export async function performUpdate({
 
   // 7. Start, wait for the daemon's own heartbeat, and require the heartbeat
   // to report the target version. A matching package on disk is not proof.
-  log('Starting the service on the new version...');
+  updateLog('Starting the service on the new version...');
   let started;
   try {
-    started = await service.start({ log });
+    started = await service.start({ log: updateLog });
   } catch (error) {
     started = { ok: false, reason: error.message };
   }
@@ -691,14 +880,14 @@ export async function performUpdate({
     // Between the status read and here the service turned out not to exist on
     // this Windows Server. The package is installed; say which command adds
     // the service, and never roll back for it.
-    serverNotRegistered = true;
-    log(NOT_INSTALLED_SERVER_LINE);
+    state.serverNotRegistered = true;
+    updateLog(NOT_INSTALLED_SERVER_LINE);
     return finishWithoutService();
   }
   let alive;
   try {
     alive = started.ok
-      ? await service.waitForDaemon({ dataDir, timeoutMs: verifyMs })
+      ? await service.waitForDaemon({ dataDir: finalDataDir, timeoutMs: verifyMs })
       : { alive: false, waitedMs: 0 };
   } catch (error) {
     alive = { alive: false, waitedMs: 0, reason: error.message };
@@ -706,7 +895,7 @@ export async function performUpdate({
   let running = alive.alive ? (alive.lock?.version ?? null) : null;
   if (alive.alive && !running) {
     try {
-      running = (deps.inspectLock ?? inspectLock)({ dataDir }).lock?.version ?? null;
+      running = (finalDeps.inspectLock ?? inspectLock)({ dataDir: finalDataDir }).lock?.version ?? null;
     } catch { /* reported as an unverified heartbeat below */ }
   }
   const versionConfirmed = sameVersion(running, version);
@@ -714,10 +903,10 @@ export async function performUpdate({
   if (started.ok && alive.alive && versionConfirmed) {
     let committed;
     try {
-      committed = await (deps.commitUpdateState ?? commitUpdateState)(transaction, { log });
+      committed = await (finalDeps.commitUpdateState ?? commitUpdateState)(transaction, { log: updateLog });
     } catch (error) {
       committed = { warnings: [`could not remove the update snapshot: ${error.message}`] };
-      log(`warning: ${committed.warnings[0]}`);
+      updateLog(`warning: ${committed.warnings[0]}`);
     }
     return {
       ok: true,
@@ -741,23 +930,23 @@ export async function performUpdate({
       : `it started but the daemon did not report in within ${Math.round(verifyMs / 1000)}s`
     : `the service could not be started: ${started.reason}`;
 
-  log(`The new version did not come up (${why}). Rolling back to v${from}...`);
+  updateLog(`The new version did not come up (${why}). Rolling back to v${from}...`);
   const rolled = await rollback({
     version: from,
     service,
     exec,
-    serviceInstalled: serviceSteps,
+    serviceInstalled: state.serviceSteps,
     transaction,
-    dataDir,
+    dataDir: finalDataDir,
     verifyMs,
-    inspectLockFn: deps.inspectLock,
-    restoreUpdateStateFn: deps.restoreUpdateState,
-    log,
+    inspectLockFn: finalDeps.inspectLock,
+    restoreUpdateStateFn: finalDeps.restoreUpdateState,
+    log: updateLog,
   });
 
   return fail({
     step: 'verify',
-    serviceInstalled: serviceSteps,
+    serviceInstalled: state.serviceSteps,
     reason: [why, rolled.reason].filter(Boolean).join(' '),
     rolledBack: rolled.ok,
     reinstallFailed: rolled.reinstallFailed === true,
@@ -766,6 +955,30 @@ export async function performUpdate({
     rollbackVersionConfirmed: rolled.versionConfirmed,
     rollbackReason: rolled.reason,
   });
+}
+
+/**
+ * Updates the package, restarts the service, verifies it, and rolls back if it
+ * did not come up.
+ *
+ * The dashboard is NOT handled here: a detached dashboard is a CLI concern
+ * (cli/menus/dashboard.js owns starting and stopping it) and core must not
+ * import from cli/. The caller stops and restarts it around this call.
+ *
+ * @param {Object} opts
+ * @param {string} opts.version Target version
+ * @param {(line: string) => void} [opts.log]
+ * @returns {Promise<Object>}
+ */
+export async function performUpdate({
+  version,
+  dataDir = getDataDir(),
+  log = () => {},
+  deps = {},
+} = {}) {
+  const prepared = await prepareUpdate({ version, dataDir, log, deps });
+  if (!prepared.ok) return prepared.failure;
+  return finishUpdate({ plan: prepared.plan });
 }
 
 /**
@@ -1019,7 +1232,36 @@ async function rollback({
   inspectLockFn,
   restoreUpdateStateFn,
   log,
+  skipReinstall = false,
 }) {
+  // Part C.4: when npm failed and the copy on disk is still exactly `version`
+  // (`from`), nothing was replaced. Re-running npm for the old version would
+  // only hit the same EBUSY again; restore the service artifacts and leave the
+  // intact package alone.
+  if (skipReinstall) {
+    if (!serviceInstalled) {
+      return {
+        ok: true,
+        started: false,
+        stateRestored: false,
+        versionConfirmed: false,
+        reason: null,
+        skippedReinstall: true,
+      };
+    }
+    const restored = await restoreStoppedService({
+      service,
+      dataDir,
+      verifyMs,
+      inspectLockFn,
+      restoreUpdateStateFn,
+      transaction,
+      from: version,
+      log,
+    });
+    return { ...restored, skippedReinstall: true };
+  }
+
   let stopped;
   try {
     stopped = serviceInstalled ? await service.stop({ log }) : { ok: true };

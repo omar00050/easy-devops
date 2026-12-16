@@ -12,6 +12,7 @@ import { io } from 'socket.io-client';
 import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
+import path from 'path';
 import { dbGet } from '../db.js';
 import { loadConfig } from '../config.js';
 import { run } from '../shell.js';
@@ -36,6 +37,11 @@ import {
   disableCatchAll,
   unknownHostsSeen,
 } from '../nginx-catchall.js';
+import { getConfDDir } from '../nginx-conf-generator.js';
+import { markReloadFailed, markReloadOk } from '../nginx-apply.js';
+import { readPendingApply } from '../nginx-pending.js';
+import { listUnmanagedCertificates } from '../unmanaged-certs.js';
+import { helperStatus as defaultHelperStatus } from '../service/operatorHelper.js';
 import {
   actionLogPath,
   readActionsSince,
@@ -191,6 +197,162 @@ async function defaultUnknownHostsSeen() {
   return value;
 }
 
+// ─── 1.4.11 slow probes (cached 60 s; injectable for tests) ───────────────────
+
+const SLOW_PROBE_CACHE_MS = 60_000;
+let nginxOwnerDetectionCache = { at: 0, value: null };
+let operatorHelperCache = { key: null, at: 0, value: null };
+
+/**
+ * Adds the derived fields the Hub renders beside a detectNginxOwner() answer.
+ * When the nginx-owner module is absent (or fails) every derived field stays
+ * unknown/null rather than claiming the wrong owner.
+ */
+async function enrichNginxOwner(raw, mod = null) {
+  const out = { ...raw };
+  if (typeof out.managed !== 'boolean' && mod && typeof mod.serviceManagedNginx === 'function') {
+    try { out.managed = mod.serviceManagedNginx() === true; } catch { /* leave undefined */ }
+  }
+  if (typeof out.startWithService !== 'boolean') {
+    try {
+      const config = loadConfig();
+      if (mod && typeof mod.startNginxWithService === 'function') {
+        out.startWithService = mod.startNginxWithService(config) === true;
+      } else {
+        out.startWithService = out.managed === true && config?.nginxStartWithService === true;
+      }
+    } catch { /* leave undefined */ }
+  }
+  if (typeof out.text !== 'string' && mod && typeof mod.nginxOwnerStatusText === 'function') {
+    try {
+      const text = mod.nginxOwnerStatusText(out);
+      if (typeof text === 'string') out.text = text;
+    } catch { /* optional helper */ }
+  }
+  return out;
+}
+
+/**
+ * Reads the nginx owner report. `deps[injectKey]` may be an object or a
+ * function returning one (sync or async); otherwise detectNginxOwner() is
+ * cached per process for 60 s so a 5 s status push does not run it every time.
+ * Under EZ_TEST an un-injected probe is skipped so tests never spawn anything.
+ */
+async function readNginxOwnerRaw({ deps = {}, injectKey, depsKey }) {
+  if (deps[injectKey] !== undefined) {
+    try {
+      const source = deps[injectKey];
+      const value = typeof source === 'function'
+        ? await source({ deps: deps[depsKey] ?? {} })
+        : await source;
+      if (!value || typeof value !== 'object') return null;
+      return await enrichNginxOwner(value, null);
+    } catch {
+      return null;
+    }
+  }
+  const now = Date.now();
+  if (nginxOwnerDetectionCache.value
+    && now - nginxOwnerDetectionCache.at < SLOW_PROBE_CACHE_MS) {
+    return nginxOwnerDetectionCache.value;
+  }
+  try {
+    const mod = await import('../nginx-owner.js');
+    if (!mod || typeof mod.detectNginxOwner !== 'function') return null;
+    const raw = await mod.detectNginxOwner({ deps: deps[depsKey] ?? {} });
+    if (!raw || typeof raw !== 'object') return null;
+    const value = await enrichNginxOwner(raw, mod);
+    nginxOwnerDetectionCache = { at: now, value };
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function projectNginxStatusOwner(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    owner: raw.owner ?? null,
+    ownerName: raw.ownerName ?? null,
+    isService: raw.isService === true,
+    running: raw.running === true,
+    startupEntries: Array.isArray(raw.startupEntries) ? raw.startupEntries : [],
+    fix: raw.fix ?? null,
+    managed: raw.managed === true,
+  };
+}
+
+function projectServiceNginxOwner(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    managed: raw.managed === true,
+    startWithService: raw.startWithService === true,
+    running: raw.running === true,
+    owner: raw.owner ?? null,
+    ownerName: raw.ownerName ?? null,
+    isService: raw.isService === true,
+    startupEntries: Array.isArray(raw.startupEntries) ? raw.startupEntries : [],
+    fix: raw.fix ?? null,
+    text: typeof raw.text === 'string' ? raw.text : null,
+  };
+}
+
+/** helperStatus({dataDir}), cached 60 s per data directory; failure → null. */
+async function readOperatorHelperStatus({ deps = {}, dataDir }) {
+  if (deps.helperStatus !== undefined) {
+    try {
+      const source = deps.helperStatus;
+      const value = typeof source === 'function' ? await source({ dataDir }) : await source;
+      return value && typeof value === 'object' ? value : null;
+    } catch {
+      return null;
+    }
+  }
+  const now = Date.now();
+  if (operatorHelperCache.value !== null
+    && operatorHelperCache.key === dataDir
+    && now - operatorHelperCache.at < SLOW_PROBE_CACHE_MS) {
+    return operatorHelperCache.value;
+  }
+  try {
+    const value = await defaultHelperStatus({
+      dataDir,
+      deps: deps.helperStatusDeps ?? {},
+    });
+    const out = value && typeof value === 'object' ? value : null;
+    operatorHelperCache = { key: dataDir, at: now, value: out };
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function readPendingApplyForState({ deps = {}, dataDir }) {
+  try {
+    const reader = typeof deps.readPendingApply === 'function' ? deps.readPendingApply : readPendingApply;
+    const value = await reader({ dataDir });
+    return value && typeof value === 'object' ? value : { pending: false };
+  } catch {
+    return { pending: false };
+  }
+}
+
+/** 'helper' when runner.pm2Access({deps}) is ok via the helper, else null. */
+async function resolvePm2Via({ deps = {} } = {}) {
+  try {
+    const pm2Runner = deps.runner ?? runner;
+    const accessFn = typeof deps.pm2Access === 'function'
+      ? deps.pm2Access
+      : (typeof pm2Runner?.pm2Access === 'function' ? pm2Runner.pm2Access : runner.pm2Access);
+    if (typeof accessFn !== 'function') return null;
+    const accessDeps = deps.pm2AccessDeps ?? deps.pm2Deps ?? {};
+    const access = await accessFn({ deps: accessDeps });
+    return access && access.ok === true && access.via === 'helper' ? 'helper' : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function pushNginxStatus({ target = socket, deps = {} } = {}) {
   if (!target?.connected) return;
   try {
@@ -211,6 +373,12 @@ export async function pushNginxStatus({ target = socket, deps = {} } = {}) {
         : await defaultUnknownHostsSeen();
     } catch { unknownHosts = null; }
 
+    const owner = projectNginxStatusOwner(await readNginxOwnerRaw({
+      deps,
+      injectKey: 'nginxOwnerStatus',
+      depsKey: 'nginxOwnerDeps',
+    }));
+
     if (!target.connected) return;
     target.emit('nginx:status', {
       running: status.running,
@@ -219,7 +387,16 @@ export async function pushNginxStatus({ target = socket, deps = {} } = {}) {
       rejectUnknown: {
         ...(catchAll && typeof catchAll === 'object' ? catchAll : {}),
         unknownHosts,
+        // Additive 1.4.11 field (D.11): literal true once this agent supports
+        // changing the setting, and whether the catch-all carries the ACME
+        // challenge location.
+        capabilities: {
+          manage: true,
+          challengePath: Boolean(catchAll?.challengePath),
+        },
       },
+      // Additive 1.4.11 field (Part B): who owns nginx and its startup entries.
+      owner,
     });
   } catch { /* non-fatal */ }
 }
@@ -391,25 +568,28 @@ function appsFromListing(text) {
 }
 
 /**
- * The operator helper that lets the Hub control the operator's PM2 is planned
- * for 1.4.11. Every service-account refusal (and the `pm2.fix` record shown
- * beside it) says so, with the same sentence in both Hub commands.
+ * The operator helper is optional and installed with `ezz operator install`
+ * (1.4.11). Every Windows Server service-account refusal (and the `pm2.fix`
+ * record shown beside it) says so, with the same sentence in both Hub commands.
  */
-export const PM2_HELPER_PLANNED_NOTE = ' The operator helper that lets the Hub control PM2 is planned for 1.4.11.';
+export const PM2_HELPER_INSTALL_NOTE = ' Install the operator helper: ezz operator install from an Administrator PowerShell (optional; see the docs).';
+export const PM2_HELPER_PLANNED_NOTE = PM2_HELPER_INSTALL_NOTE;
 
 export function withPm2HelperNote(fix, reason) {
   if (reason !== 'service_account' || typeof fix !== 'string' || !fix.trim()) return fix ?? null;
-  return fix.includes('1.4.11') ? fix : `${fix}${PM2_HELPER_PLANNED_NOTE}`;
+  if (fix.includes(PM2_HELPER_INSTALL_NOTE.trim())) return fix;
+  return `${fix}${PM2_HELPER_INSTALL_NOTE}`;
 }
 
 /** The contract's PM2 record: exactly the fields the Hub renders. */
-function pm2Record(state) {
+function pm2Record(state, via = null) {
   return {
     state: typeof state?.state === 'string' ? state.state : 'unavailable',
     reason: state?.reason ?? null,
     message: state?.message ?? null,
     fix: withPm2HelperNote(state?.fix, state?.reason),
     user: state?.user ?? null,
+    via: via === 'helper' ? 'helper' : null,
   };
 }
 
@@ -418,13 +598,13 @@ function pm2Record(state) {
  * `list_failed`, with the reason and the next step. A payload must never be an
  * empty list with nothing to explain it.
  */
-function pm2ReadFailure(error) {
+function pm2ReadFailure(error, via = null) {
   return pm2Record({
     state: 'unavailable',
     reason: 'list_failed',
     message: `PM2 did not answer: ${error?.message ?? 'unknown error'}`,
     fix: 'Run pm2 list on the server.',
-  });
+  }, via);
 }
 
 /**
@@ -467,8 +647,9 @@ async function readPm2({ deps = {} } = {}) {
   const shellRun = deps.run ?? run;
   const tap = tapListing(shellRun);
 
+  const via = await resolvePm2Via({ deps });
   const state = await readState({ deps: { ...baseDeps, run: tap.run } });
-  const pm2 = pm2Record(state);
+  const pm2 = pm2Record(state, via);
 
   let apps = [];
   if (pm2.state === 'available' || pm2.state === 'empty') {
@@ -530,7 +711,7 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
     try {
       ({ pm2 } = await readPm2({ deps }));
     } catch (error) {
-      pm2 = pm2ReadFailure(error);
+      pm2 = pm2ReadFailure(error, await resolvePm2Via({ deps }));
     }
 
     let installed = s.installed ?? null;
@@ -580,6 +761,25 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
     const operatorConfigAccess = projectOperatorConfigAccess(serviceRecord?.operatorConfigAccess);
     const pm2Boot = typeof serviceRecord?.pm2Boot === 'string' ? serviceRecord.pm2Boot : null;
 
+    // ── 1.4.11 additions (additive; every failure is null/unknown) ────────
+    let dataDir = deps.dataDir ?? null;
+    if (dataDir === null) {
+      try { dataDir = s.dataDir ?? getDataDir(); } catch { dataDir = null; }
+    }
+    let operatorHelper = null;
+    let nginxOwner = null;
+    try {
+      [operatorHelper, nginxOwner] = await Promise.all([
+        readOperatorHelperStatus({ deps, dataDir }),
+        readNginxOwnerRaw({ deps, injectKey: 'nginxOwner', depsKey: 'nginxOwnerDeps' })
+          .then((raw) => projectServiceNginxOwner(raw)),
+      ]);
+    } catch {
+      operatorHelper = null;
+      nginxOwner = null;
+    }
+    const pendingNginxApply = await readPendingApplyForState({ deps, dataDir });
+
     if (!target.connected) return;
     target.emit('service:state', {
       // ── pre-1.4.9 fields, unchanged names and types ──────────────────────
@@ -612,6 +812,10 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
       failingRenewals: renewals,
       operatorConfigAccess,
       pm2Boot,
+      // ── 1.4.11 ───────────────────────────────────────────────────────────
+      operatorHelper,
+      nginxOwner,
+      pendingNginxApply,
     });
   } catch { /* non-fatal */ }
 }
@@ -668,7 +872,7 @@ export async function pushProcesses({ target = socket, deps = {} } = {}) {
     target.emit('processes:list', {
       daemonRunning: null,
       apps: [],
-      pm2: pm2ReadFailure(error),
+      pm2: pm2ReadFailure(error, await resolvePm2Via({ deps })),
     });
   }
 }
@@ -715,8 +919,25 @@ export async function pushCertExpiry({ target = socket, deps = {} } = {}) {
       };
     }));
 
+    let unmanaged = null;
+    try {
+      let config = {};
+      try { config = loadConfig() ?? {}; } catch { config = {}; }
+      const lister = deps.listUnmanaged ?? deps.listUnmanagedCertificates ?? listUnmanagedCertificates;
+      const listed = await lister({ nginxDir: config.nginxDir, sslDir: config.sslDir });
+      unmanaged = Array.isArray(listed) ? listed : null;
+    } catch { unmanaged = null; }
+
     if (!target.connected) return;
+    // Keep the array payload byte-for-byte compatible for old Hubs; the new
+    // additive ssl:certs event carries the same rows plus the unmanaged list.
+    try {
+      Object.defineProperty(rows, 'unmanaged', {
+        value: unmanaged, enumerable: false, configurable: true, writable: true,
+      });
+    } catch { /* property is best-effort on frozen test arrays */ }
     target.emit('cert:expiry', rows);
+    target.emit('ssl:certs', { certs: rows, unmanaged });
   } catch { /* non-fatal */ }
 }
 
@@ -1143,6 +1364,42 @@ export async function handleNginxAction(
       if (typeof body?.enabled !== 'boolean') {
         throw new Error('enabled must be true or false (turn reject unknown domains on or off).');
       }
+      const hasExpected = body?.expectedEnabled !== undefined && body?.expectedEnabled !== null;
+      if (hasExpected && typeof body.expectedEnabled !== 'boolean') {
+        throw new Error('expectedEnabled must be true, false or null.');
+      }
+      if (hasExpected) {
+        const readCatchAll = catchAll?.status ?? catchAllStatus;
+        let current;
+        try {
+          current = await readCatchAll();
+        } catch (error) {
+          throw refusalError({
+            ok: false,
+            code: 'status_unavailable',
+            error: `Could not read the current "Reject unknown domains" state: ${error?.message ?? String(error)}`,
+            fix: 'Refresh the server status and try again.',
+          }, 'Could not read the current "Reject unknown domains" state.');
+        }
+        const currentEnabled = current?.enabled === true;
+        if (currentEnabled !== body.expectedEnabled) {
+          const currentView = {
+            enabled: currentEnabled,
+            setting: current?.setting === true,
+            notice: current?.notice === true,
+            mode: current?.mode ?? null,
+            nginxVersion: current?.nginxVersion ?? null,
+          };
+          const message = 'The "Reject unknown domains" setting changed on the server since it was last read. Refresh and confirm again.';
+          throw refusalError({
+            ok: false,
+            code: 'state_changed',
+            current: currentView,
+            error: message,
+            fix: 'Refresh the server status, then confirm the change again.',
+          }, message);
+        }
+      }
       const enable = catchAll?.enable ?? enableCatchAll;
       const disable = catchAll?.disable ?? disableCatchAll;
       const r = body.enabled
@@ -1228,6 +1485,29 @@ export function resolveSaveConfigReload(payload, permissions) {
   };
 }
 
+function resolveAgentDataDir(override = null) {
+  try { return override ?? getDataDir(); } catch { return override; }
+}
+
+function configFilePathFor(filename) {
+  try {
+    const config = loadConfig();
+    if (config?.nginxDir) return path.join(getConfDDir(config.nginxDir), filename);
+  } catch { /* fall back to the bare filename */ }
+  return filename;
+}
+
+function warningLinesFrom(...texts) {
+  const seen = [];
+  for (const text of texts) {
+    for (const line of String(text ?? '').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (/\[warn\]/i.test(trimmed) && !seen.includes(trimmed)) seen.push(trimmed);
+    }
+  }
+  return seen;
+}
+
 export async function handleSaveConfig(
   payload,
   ack,
@@ -1240,6 +1520,7 @@ export async function handleSaveConfig(
     pushStatus = (t) => pushNginxStatus({ target: t }),
     pushConfigs = (t) => pushDomainConfigs({ target: t }),
     notify = notifyLocalDashboard,
+    dataDir = null,
   } = {},
 ) {
   return runCommand('hub:saveConfig', payload, async (body, stillAllowed) => {
@@ -1263,14 +1544,69 @@ export async function handleSaveConfig(
     // Decided BEFORE the write, so the answer cannot depend on anything the
     // save itself changes.
     const wanted = resolveSaveConfigReload(body, permissions());
+    const markerDataDir = resolveAgentDataDir(dataDir);
+    const confPath = configFilePathFor(filename);
 
     // saveConfig() validates the filename, keeps the write inside the nginx
     // config directory, tests with isNginxTestOk() and restores the previous
     // bytes when nginx rejects the result. `reload: false` is deliberate:
     // reloading is a separate capability, checked here, so the Hub's
     // nginx.reload permission can never be bypassed by the save.
-    const r = await save(filename, content, { reload: false });
-    if (!r?.success) throw new Error(r?.output || 'nginx rejected the config');
+    let r;
+    try {
+      r = await save(filename, content, { reload: false });
+    } catch (err) {
+      const rawOutput = typeof err?.reloadOutput === 'string'
+        ? err.reloadOutput
+        : (typeof err?.output === 'string' ? err.output : (err?.message ?? ''));
+      const code = typeof err?.code === 'string' ? err.code : 'nginx_test_failed';
+      if (code === 'reload_failed') {
+        const output = String(rawOutput ?? '');
+        try {
+          markReloadFailed({ detail: output, files: [confPath], dataDir: markerDataDir });
+        } catch { /* the refusal still reports the failure */ }
+        const message = `Saved, but nginx did not take it - reload failed: ${output || '(no output)'}`;
+        throw refusalError({
+          ok: false,
+          code: 'reload_failed',
+          filename,
+          saved: true,
+          restored: err?.restored === true,
+          pendingApply: true,
+          output,
+          error: message,
+          fix: 'Check that nginx is running and reload it; the saved file is still on disk.',
+        }, message);
+      }
+      const saved = err?.saved === true;
+      const restored = err?.restored !== undefined ? err.restored === true : !saved;
+      const message = err?.message || rawOutput || 'nginx rejected the config';
+      throw refusalError({
+        ok: false,
+        code,
+        filename,
+        saved,
+        restored,
+        pendingApply: err?.pendingApply === true,
+        output: String(rawOutput || message),
+        error: message,
+        fix: err?.fix ?? 'Fix the nginx configuration error shown above, then save again.',
+      }, message);
+    }
+    if (!r?.success) {
+      const output = String(r?.output ?? 'nginx rejected the config');
+      throw refusalError({
+        ok: false,
+        code: typeof r?.code === 'string' ? r.code : 'nginx_test_failed',
+        filename,
+        saved: false,
+        restored: r?.restored !== false,
+        pendingApply: r?.pendingApply === true,
+        output,
+        error: output,
+        fix: r?.fix ?? 'Fix the nginx configuration error shown above, then save again.',
+      }, output);
+    }
 
     const result = {
       filename,
@@ -1279,6 +1615,9 @@ export async function handleSaveConfig(
       reloadRequested: wanted.requested,
       reloaded: false,
       reloadDetail: wanted.reason,
+      warnings: Array.isArray(r.warnings)
+        ? r.warnings
+        : warningLinesFrom(r.output),
     };
 
     // The save can take long enough for nginx.reload to be revoked. Saving and
@@ -1289,14 +1628,52 @@ export async function handleSaveConfig(
       && checkCommandAllowed('hub:reloadNginx', body, permissions()).allowed;
     if (reloadStillAllowed) {
       // The config has already passed `nginx -t`, so this is the only step
-      // left. A reload that fails does NOT undo the save: the file on disk is
-      // valid, and rolling it back would discard a good edit over a transient
-      // reload problem. It is reported instead.
-      const reloaded = await reload();
-      result.reloaded = Boolean(reloaded?.success);
-      result.reloadDetail = result.reloaded
-        ? (reloaded.output ?? '').trim() || 'nginx reloaded'
-        : `the config was saved and is valid, but the reload failed: ${(reloaded?.output ?? '').trim() || 'no output'}`;
+      // left. A reload that fails does NOT undo the save (D.9): the tested
+      // file stays on disk, a pending marker is written, and the refusal
+      // reports the exact reload output.
+      let reloaded;
+      let reloadThrew = null;
+      try {
+        reloaded = await reload();
+      } catch (err) {
+        reloadThrew = err;
+        reloaded = { success: false, output: err?.message ?? String(err) };
+      }
+      const reloadOk = reloadThrew === null
+        && (reloaded === true || reloaded?.success === true || reloaded?.ok === true);
+      if (!reloadOk) {
+        const output = String(
+          reloaded?.output
+          ?? reloaded?.reloadOutput
+          ?? reloaded?.error?.message
+          ?? (typeof reloaded?.error === 'string' ? reloaded.error : '')
+          ?? '',
+        );
+        try {
+          markReloadFailed({ detail: output, files: [confPath], dataDir: markerDataDir });
+        } catch { /* the refusal still reports the failure */ }
+        const message = `Saved, but nginx did not take it - reload failed: ${output || '(no output)'}`;
+        throw refusalError({
+          ok: false,
+          code: 'reload_failed',
+          filename,
+          saved: true,
+          restored: false,
+          pendingApply: true,
+          output,
+          error: message,
+          fix: 'Check that nginx is running and reload it; the saved file is still on disk.',
+        }, message);
+      }
+      result.reloaded = true;
+      result.reloadDetail = String(reloaded?.output ?? '').trim() || 'nginx reloaded';
+      const reloadWarnings = Array.isArray(reloaded?.warnings)
+        ? reloaded.warnings
+        : warningLinesFrom(reloaded?.output);
+      for (const warning of reloadWarnings) {
+        if (!result.warnings.includes(warning)) result.warnings.push(warning);
+      }
+      try { markReloadOk({ dataDir: markerDataDir }); } catch { /* reload succeeded */ }
     } else if (!wanted.requested) {
       result.reloadDetail = 'no reload was requested; the new config takes effect on the next reload';
     }
@@ -1321,6 +1698,7 @@ export async function handleConfigBackup(
     pushStatus = (t) => pushNginxStatus({ target: t }),
     pushConfigs = (t) => pushDomainConfigs({ target: t }),
     notify = notifyLocalDashboard,
+    dataDir = null,
   } = {},
 ) {
   return runCommand('hub:configBackup', payload, async (body, stillAllowed) => {
@@ -1347,12 +1725,73 @@ export async function handleConfigBackup(
     if (action === 'restore') {
       if (typeof body.id !== 'string' || !body.id.trim()) throw new Error('id is required');
       const id = body.id.trim();
+      const markerDataDir = resolveAgentDataDir(dataDir);
+      const confPath = configFilePathFor(filename);
       // restoreConfigBackup() backs up the current file, writes the exact
-      // bytes, runs nginx -t and reloads, restoring on failure.
-      const r = await restore(filename, id);
-      if (r && r.success === false) throw new Error(r.output || 'nginx rejected the restored config');
+      // bytes, runs nginx -t and reloads. D.9: a failed test restores the
+      // previous bytes; a passed test whose reload fails keeps the restored
+      // file, writes the pending marker and refuses with reload_failed.
+      let r;
+      try {
+        r = await restore(filename, id);
+      } catch (err) {
+        const code = typeof err?.code === 'string' ? err.code : 'nginx_test_failed';
+        const rawOutput = typeof err?.reloadOutput === 'string'
+          ? err.reloadOutput
+          : (typeof err?.output === 'string' ? err.output : (err?.message ?? ''));
+        const output = String(rawOutput ?? '');
+        if (code === 'reload_failed') {
+          try {
+            markReloadFailed({ detail: output, files: [confPath], dataDir: markerDataDir });
+          } catch { /* the refusal still reports the failure */ }
+          const message = `Saved, but nginx did not take it - reload failed: ${output || '(no output)'}`;
+          throw refusalError({
+            ok: false,
+            filename,
+            id,
+            code: 'reload_failed',
+            saved: true,
+            restored: err?.restored === true,
+            pendingApply: true,
+            output,
+            error: message,
+            fix: 'Check that nginx is running and reload it; the restored file is still on disk.',
+          }, message);
+        }
+        const saved = err?.saved === true;
+        const restored = err?.restored !== undefined ? err.restored === true : !saved;
+        const message = err?.message || output || 'nginx rejected the restored config';
+        throw refusalError({
+          ok: false,
+          filename,
+          id,
+          code,
+          saved,
+          restored,
+          pendingApply: err?.pendingApply === true,
+          output: output || message,
+          error: message,
+          fix: err?.fix ?? 'Choose a different backup or fix the config file by hand.',
+        }, message);
+      }
+      if (r && r.success === false) {
+        const output = String(r.output || 'nginx rejected the restored config');
+        throw refusalError({
+          ok: false,
+          filename,
+          id,
+          code: typeof r.code === 'string' ? r.code : 'nginx_test_failed',
+          saved: r.saved === true,
+          restored: r.restored !== false,
+          pendingApply: r.pendingApply === true,
+          output,
+          error: output,
+          fix: 'Choose a different backup or fix the config file by hand.',
+        }, output);
+      }
 
       stillAllowed();
+      try { markReloadOk({ dataDir: markerDataDir }); } catch { /* restore succeeded */ }
       pushStatus(target);
       pushConfigs(target);
       notify('nginx');
@@ -1381,9 +1820,71 @@ export async function handleGetLogs(payload, ack, { read = getLogs, target = soc
 export async function handleManageDomain(
   payload,
   ack,
-  { loadCommand = () => import('../domains-db.js'), target = socket } = {},
+  {
+    loadCommand = () => import('../domains-db.js'),
+    loadRewrite = () => import('../nginx-apply.js'),
+    target = socket,
+    deps = {},
+    pushStatus = (t) => pushNginxStatus({ target: t }),
+    pushConfigs = (t) => pushDomainConfigs({ target: t }),
+    notify = notifyLocalDashboard,
+  } = {},
 ) {
   return runCommand('hub:manageDomain', payload, async (p, stillAllowed) => {
+    if (p?.action === 'rewrite') {
+      const name = p?.name;
+      if (typeof name !== 'string' || !name.trim()) throw new Error('name is required');
+      if (name.length > 253) throw new Error('That domain name is too long.');
+      if (/[\\/\0]/.test(name)) throw new Error('The domain name must not contain path separators.');
+
+      let rewriteFn = null;
+      {
+        const mod = await loadRewrite();
+        rewriteFn = typeof mod === 'function'
+          ? mod
+          : (mod?.rewriteDomainConfig ?? mod?.rewrite ?? mod?.default ?? null);
+      }
+      if (typeof rewriteFn !== 'function') {
+        throw new Error('The nginx config rewrite is not available on this server.');
+      }
+      stillAllowed();
+      let result;
+      try {
+        result = await rewriteFn(name, { overwrite: p?.overwrite === true, deps });
+      } catch (err) {
+        const code = typeof err?.code === 'string' ? err.code : 'rewrite_failed';
+        const errorMessage = err?.message || 'Could not rewrite the nginx config from the domain settings.';
+        throw refusalError({
+          ok: false,
+          action: 'rewrite',
+          domain: name,
+          code,
+          error: errorMessage,
+          ...(code === 'hand_edited'
+            ? { fix: 'Pass overwrite: true to replace the hand-edited file (a backup is kept first).' }
+            : {}),
+        }, errorMessage);
+      }
+      if (!result || result.ok === false) {
+        const refusal = {
+          ok: false,
+          action: 'rewrite',
+          domain: name,
+          ...(result && typeof result === 'object' ? result : {}),
+        };
+        if (!refusal.code) refusal.code = 'rewrite_failed';
+        if (!refusal.error) refusal.error = refusal.fix || 'Could not rewrite the nginx config.';
+        throw refusalError(refusal, refusal.fix || refusal.error);
+      }
+
+      stillAllowed();
+      try { await pushStatus(target); } catch { /* best effort */ }
+      try { await pushConfigs(target); } catch { /* best effort */ }
+      notify('nginx');
+      notify('domains');
+      return { action: 'rewrite', ...result };
+    }
+
     const { handleHubDomainCommand } = await loadCommand();
     stillAllowed();
     const result = await handleHubDomainCommand(p, { recheck: stillAllowed });

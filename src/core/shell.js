@@ -874,3 +874,204 @@ export function runWithStdin(cmd, argsArray, stdinData = '', options = {}) {
     });
   });
 }
+
+// ─── spawnDuplex ─────────────────────────────────────────────────────────────
+
+/**
+ * Spawns a long-lived child process with pipe stdio (no shell) and delivers
+ * its stdout/stderr to the caller one complete line at a time.
+ *
+ * The decoder keeps a partial UTF-8 character across chunks, so multibyte
+ * text split across reads is never corrupted. A line is bounded at 2 MiB: a
+ * runaway line kills the child and is reported through `onExit` and `exited`
+ * (`error: '<stream> line exceeded <N> bytes'`) instead of growing memory.
+ *
+ * @param {string} file
+ * @param {string[]} args
+ * @param {{ cwd?: string, env?: Object|null,
+ *   onLine?: (line: string, stream: 'stdout'|'stderr') => void,
+ *   onExit?: (info: { code: number|null, signal: string|null, error?: string }) => void }} [options]
+ * @returns {{ write: (text: string) => boolean, kill: (signal?: string) => boolean,
+ *   pid: number|null|undefined,
+ *   exited: Promise<{ code: number|null, signal: string|null, error?: string }> }}
+ */
+export function spawnDuplex(file, args, { cwd, env, onLine, onExit } = {}) {
+  const MAX_LINE_BYTES = 2 * 1024 * 1024;
+  let child = null;
+  let finished = false;
+  let overflowError = null;
+  let settle = null;
+  const exited = new Promise((resolve) => { settle = resolve; });
+
+  const finish = (info) => {
+    if (finished) return;
+    finished = true;
+    const result = {
+      code: info.code ?? null,
+      signal: info.signal ?? null,
+      ...(info.error ? { error: info.error } : {}),
+      ...(overflowError ? { error: overflowError } : {}),
+    };
+    if (settle) settle(result);
+    if (typeof onExit === 'function') {
+      try { onExit(result); } catch { /* a listener cannot change the exit result */ }
+    }
+  };
+
+  try {
+    child = spawn(file, args ?? [], {
+      ...(cwd ? { cwd } : {}),
+      ...(env ? { env: { ...process.env, ...env } } : {}),
+      shell: false,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    queueMicrotask(() => finish({ code: null, signal: null, error: err.message }));
+    return { write() { return false; }, kill() { return false; }, pid: null, exited };
+  }
+
+  const makeLineDecoder = (streamName) => {
+    const decoder = new StringDecoder('utf8');
+    let pending = '';
+    let pendingBytes = 0;
+    let discardingOverflow = false;
+
+    const emit = (raw) => {
+      const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+      if (typeof onLine !== 'function') return;
+      try { onLine(line, streamName); } catch { /* a listener cannot stop the stream */ }
+    };
+
+    const overflow = () => {
+      if (!overflowError) overflowError = `${streamName} line exceeded ${MAX_LINE_BYTES} bytes`;
+      try { child?.kill('SIGKILL'); } catch { /* already gone */ }
+    };
+
+    const consume = (text) => {
+      if (!text) return;
+      let input = text;
+      if (discardingOverflow) {
+        const nl = input.indexOf('\n');
+        if (nl === -1) return;
+        discardingOverflow = false;
+        input = input.slice(nl + 1);
+        if (!input) return;
+      }
+      pending += input;
+      pendingBytes += Buffer.byteLength(input, 'utf8');
+      let idx;
+      while ((idx = pending.indexOf('\n')) !== -1) {
+        const raw = pending.slice(0, idx);
+        const consumed = Buffer.byteLength(pending.slice(0, idx + 1), 'utf8');
+        pending = pending.slice(idx + 1);
+        pendingBytes -= consumed;
+        if (raw.endsWith('\r')) {
+          if (Buffer.byteLength(raw, 'utf8') - 1 > MAX_LINE_BYTES) { overflow(); continue; }
+        } else if (Buffer.byteLength(raw, 'utf8') > MAX_LINE_BYTES) {
+          overflow();
+          continue;
+        }
+        emit(raw);
+      }
+      if (pendingBytes > MAX_LINE_BYTES) {
+        pending = '';
+        pendingBytes = 0;
+        discardingOverflow = true;
+        overflow();
+      }
+    };
+
+    return {
+      push(chunk) {
+        consume(decoder.write(asBuffer(chunk)));
+      },
+      end() {
+        const tail = decoder.end();
+        if (tail) consume(tail);
+        if (discardingOverflow) {
+          discardingOverflow = false;
+          pending = '';
+          pendingBytes = 0;
+          return;
+        }
+        if (pendingBytes > MAX_LINE_BYTES) {
+          pending = '';
+          pendingBytes = 0;
+          overflow();
+          return;
+        }
+        if (pending.length > 0) {
+          const raw = pending;
+          pending = '';
+          pendingBytes = 0;
+          emit(raw);
+        }
+      },
+    };
+  };
+
+  const outDecoder = makeLineDecoder('stdout');
+  const errDecoder = makeLineDecoder('stderr');
+
+  child.stdout.on('data', (chunk) => outDecoder.push(chunk));
+  child.stderr.on('data', (chunk) => errDecoder.push(chunk));
+  child.stdout.on('end', () => outDecoder.end());
+  child.stderr.on('end', () => errDecoder.end());
+  child.stdin.on('error', () => { /* the child may exit before reading stdin */ });
+
+  child.on('error', (err) => {
+    outDecoder.end();
+    errDecoder.end();
+    finish({ code: null, signal: null, error: err.message });
+  });
+
+  child.on('close', (code, signal) => {
+    outDecoder.end();
+    errDecoder.end();
+    finish({ code, signal });
+  });
+
+  return {
+    pid: child.pid ?? null,
+    exited,
+    write(text) {
+      if (!child?.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
+      try { return child.stdin.write(String(text)); } catch { return false; }
+    },
+    kill(signal = 'SIGTERM') {
+      try { child?.kill(signal); return true; } catch { return false; }
+    },
+  };
+}
+
+// ─── spawnDetached ────────────────────────────────────────────────────────────
+
+/**
+ * Spawns a fully detached child with no stdio (the Windows update worker,
+ * Part C.2). The child outlives the caller; the caller is expected to exit.
+ * Kept here so every `child_process.spawn` in core still lives in shell.js.
+ *
+ * @param {string} file
+ * @param {string[]} args
+ * @param {{ cwd?: string, env?: Object|null, detached?: boolean,
+ *   stdio?: 'ignore', windowsHide?: boolean }} [options]
+ * @returns {import('child_process').ChildProcess}
+ */
+export function spawnDetached(file, args, {
+  cwd,
+  env,
+  detached = true,
+  stdio = 'ignore',
+  windowsHide = true,
+} = {}) {
+  const child = spawn(file, args ?? [], {
+    ...(cwd ? { cwd } : {}),
+    ...(env ? { env: { ...process.env, ...env } } : {}),
+    detached,
+    stdio,
+    windowsHide,
+  });
+  child?.unref?.();
+  return child;
+}

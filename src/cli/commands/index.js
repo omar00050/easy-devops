@@ -9,6 +9,7 @@ import { nginxCommand } from './nginx.js';
 import { deployCommand } from './deploy.js';
 import { processesCommand } from './processes.js';
 import { notificationsCommand } from './notifications.js';
+import { operatorCommand } from './operator.js';
 import { makeIo, hasFlag } from './shared.js';
 
 const HANDLERS = {
@@ -18,6 +19,7 @@ const HANDLERS = {
   deploy: deployCommand,
   processes: processesCommand,
   notifications: notificationsCommand,
+  operator: operatorCommand,
 };
 
 export async function runCommand(command, args = [], { flags = new Set(), options = {}, argv, deps } = {}) {
@@ -30,7 +32,8 @@ export async function runCommand(command, args = [], { flags = new Set(), option
     return 1;
   }
   try {
-    return await handler(args[0] ?? 'list', args.slice(1), { flags, options, argv, deps });
+    const defaultAction = command === 'operator' ? 'status' : 'list';
+    return await handler(args[0] ?? defaultAction, args.slice(1), { flags, options, argv, deps });
   } catch (error) {
     const io = makeIo({ flags, deps });
     const message = error?.message ?? String(error);

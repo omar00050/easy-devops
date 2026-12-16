@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../../lib/api';
 import { cn } from '../../lib/cn';
+import { normalizeWarnings, warningText } from '../../lib/warnings';
 import type {
   Certificate,
   DnsChallengePending,
@@ -21,6 +22,7 @@ import type {
   DomainInput,
   DomainNotifications,
   DomainPerformance,
+  DomainSaveResult,
   DomainSecurity,
   DomainSsl,
   IssuanceSuccess,
@@ -58,6 +60,9 @@ import { EventToggles } from '../notifications/EventToggles';
 
 const DEFAULT_GZIP_TYPES =
   'text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript';
+
+const CLOUDFLARE_REDIRECT_WARNING =
+  "This domain is behind Cloudflare with the HTTP → HTTPS redirect on. If Cloudflare's SSL/TLS mode is Flexible the redirect loops. Set Cloudflare SSL/TLS encryption mode to Full (strict).";
 
 export type DomainEditor = { mode: 'create' } | { mode: 'edit'; domain: Domain };
 
@@ -97,6 +102,7 @@ function defaults(): DomainInput {
     upstreamType: 'http',
     www: false,
     wildcard: false,
+    behindCloudflare: false,
     enabled: true,
     ssl: {
       enabled: false,
@@ -146,6 +152,7 @@ function formFromDomain(domain: Domain): DomainInput {
     upstreamType: domain.upstreamType || 'http',
     www: domain.www,
     wildcard: domain.wildcard,
+    behindCloudflare: domain.behindCloudflare ?? false,
     enabled: domain.enabled,
     ssl: {
       enabled: Boolean(domain.ssl?.enabled),
@@ -742,7 +749,7 @@ export function DomainFormModal({
     setHandEdited(null);
     setSaving(true);
 
-    let saved: Domain;
+    let saved: DomainSaveResult;
     try {
       saved = editing
         ? await api.domains.update(
@@ -834,6 +841,43 @@ export function DomainFormModal({
           hint: 'Saving may still have worked: check the domain list before trying again.',
         });
         toast.error('The dashboard did not answer', 'The change may already have been saved.');
+      } else if (
+        apiError.status === 422 ||
+        apiError.code === 'nginx_test_failed' ||
+        apiError.payload.error === 'nginx -t failed' ||
+        apiError.payload.code === 'nginx_test_failed'
+      ) {
+        const restored =
+          typeof apiError.payload.restored === 'boolean' ? apiError.payload.restored : true;
+        const detail =
+          (typeof apiError.payload.details === 'string' && apiError.payload.details) ||
+          (typeof apiError.payload.output === 'string' && apiError.payload.output) ||
+          apiError.message;
+        setSaveError({
+          message: 'nginx -t failed',
+          detail,
+          hint: restored
+            ? 'previous configuration restored'
+            : 'The previous configuration could not be confirmed restored; check the file.',
+        });
+        toast.error(
+          'nginx -t failed',
+          restored ? 'previous configuration restored' : 'The previous configuration may not be restored.'
+        );
+      } else if (
+        apiError.code === 'reload_failed' ||
+        apiError.payload.pendingApply?.reason === 'reload_failed'
+      ) {
+        const detail =
+          (typeof apiError.payload.error === 'string' && apiError.payload.error) ||
+          (typeof apiError.payload.message === 'string' && apiError.payload.message) ||
+          apiError.message;
+        setSaveError({
+          message: 'Saved, but nginx did not reload',
+          detail,
+          hint: 'Saved, but not applied yet — use Reload nginx once the error is fixed.',
+        });
+        toast.error('Saved, but nginx did not reload', detail);
       } else {
         setSaveError({
           message: apiError.message ?? 'The domain could not be saved.',
@@ -860,12 +904,54 @@ export function DomainFormModal({
     setCertFailure(null);
     setHandEdited(null);
     setElevation(null);
-    toast.success(
-      editing ? 'Domain saved' : 'Domain created',
-      editing
-        ? `${saved?.name ?? savedName} was updated and its nginx config regenerated.`
-        : `${saved?.name ?? savedName} is configured; nginx will start serving it on the next reload.`
-    );
+    const warnings = Array.isArray(saved?.warnings) ? saved.warnings : [];
+    const reloadFailed =
+      saved?.code === 'reload_failed' ||
+      (saved?.saved === true &&
+        saved?.applied === false &&
+        saved?.pendingApply?.reason === 'reload_failed');
+    const stopped =
+      saved?.pendingApply?.reason === 'nginx_stopped' ||
+      (saved?.applied === false &&
+        saved?.reloaded === false &&
+        saved?.pendingApply?.reason === 'nginx_stopped') ||
+      (typeof saved?.message === 'string' && saved.message.includes('nginx is not running'));
+    const applied =
+      saved?.applied === true ||
+      (saved?.reloaded === true && !reloadFailed) ||
+      (saved?.applied === undefined && saved?.reloaded === undefined);
+    if (reloadFailed) {
+      toast.error(
+        editing ? 'Domain saved, but nginx did not reload' : 'Domain created, but nginx did not reload',
+        saved?.error ||
+          'Saved, but not applied yet — the tested config stays on disk; use Reload nginx once the error is fixed.'
+      );
+    } else if (stopped) {
+      toast.info(
+        'Saved; nginx is not running, it will use this when it starts',
+        saved?.message || undefined
+      );
+    } else if (applied) {
+      toast.success(
+        'Applied',
+        editing
+          ? `${saved?.name ?? savedName} was updated, its nginx config tested and nginx reloaded.`
+          : `${saved?.name ?? savedName} is configured and nginx reloaded.`
+      );
+    } else {
+      toast.warning(
+        'Saved, but nginx has not applied it yet',
+        saved?.message || 'Reload nginx to apply the saved configuration.'
+      );
+    }
+    for (const warning of normalizeWarnings(warnings)) {
+      toast.warning(
+        warning.code === 'cloudflare_redirect_loop'
+          ? 'Cloudflare redirect loop risk'
+          : 'Saved with a warning',
+        warningText(warning)
+      );
+    }
     onSaved();
   };
 
@@ -1186,6 +1272,14 @@ export function DomainFormModal({
                   />
                 </div>
               )}
+              <div className="border-t border-line pt-3">
+                <Switch
+                  checked={form.behindCloudflare === true}
+                  onChange={(checked) => update('behindCloudflare', checked)}
+                  label="Behind Cloudflare"
+                  description="Trust CF-Connecting-IP from Cloudflare's ranges for this domain."
+                />
+              </div>
             </div>
           </FormGrid>
         </FormSection>
@@ -1301,6 +1395,12 @@ export function DomainFormModal({
                 label="Enable SSL / HTTPS"
                 description="Adds a 443 server block with the certificate below."
               />
+            )}
+
+            {form.behindCloudflare === true && form.ssl.redirect && (
+              <InlineAlert tone="warning" title="Cloudflare redirect loop risk">
+                {CLOUDFLARE_REDIRECT_WARNING}
+              </InlineAlert>
             )}
 
             {form.ssl.enabled && (

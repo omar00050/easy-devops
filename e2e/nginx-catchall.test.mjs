@@ -367,8 +367,9 @@ async function main() {
       && fs.readFileSync(fileLayout.nginxConf, 'utf8') === fileLayout.originalNginxConf
       && !fs.existsSync(path.join(disabledDir, '000-default'))
       && configMod.loadConfig().rejectUnknownDomains === false);
-    check('after the failure nginx -t and reload were run on the restored config',
-      fakeFail.calls.test >= 2 && fakeFail.calls.reload >= 1);
+    check('after a failed nginx -t the restored config is not reloaded (D.9)',
+      fakeFail.calls.test === 1 && fakeFail.calls.reload === 0,
+      `test=${fakeFail.calls.test} reload=${fakeFail.calls.reload}`);
     check('the failure did not record the distro site as disabled',
       (failed.disabledDistroDefaults ?? []).length === 0);
 
@@ -472,23 +473,26 @@ async function main() {
       && fs.readFileSync(layout.nginxConf, 'utf8') === layout.originalNginxConf);
     check('a failed enable leaves the setting unchanged and reports it restored',
       configMod.loadConfig().rejectUnknownDomains === false && result.restored === true);
-    check('the cleanup ran nginx -t and reload after restoring',
-      fake.calls.test >= 2 && fake.calls.reload >= 1);
+    check('after a failed test the restored config is not reloaded (D.9)',
+      fake.calls.test === 1 && fake.calls.reload === 0,
+      `test=${fake.calls.test} reload=${fake.calls.reload}`);
 
     const reloadLayout = makeLayout('rollback-reload', gen, platform);
     await setTestConfig(configMod, reloadLayout);
     const fakeReload = fakeNginx({
       version: 'nginx/1.20.0',
-      reloads: [{ success: false, output: 'reload failed' }, { success: true, output: '' }],
+      reloads: [{ success: false, output: 'reload failed' }],
     });
     const reloadFailed = await catchAll.enableCatchAll({ deps: fakeReload.deps });
-    check('a failed reload rolls the catch-all and nginx.conf back',
+    check('a failed reload keeps the tested catch-all and reports it pending (D.9)',
       reloadFailed.ok === false && reloadFailed.code === 'nginx_reload_failed'
-      && !fs.existsSync(reloadLayout.catchAllPath)
-      && fs.readFileSync(reloadLayout.nginxConf, 'utf8') === reloadLayout.originalNginxConf
+      && fs.existsSync(reloadLayout.catchAllPath)
+      && fs.readFileSync(reloadLayout.nginxConf, 'utf8').includes('conf.d')
+      && reloadFailed.restored === false && reloadFailed.pendingApply?.reason === 'reload_failed'
       && configMod.loadConfig().rejectUnknownDomains === false);
-    check('the rollback after reload failure runs nginx -t and reload',
-      fakeReload.calls.test >= 2 && fakeReload.calls.reload >= 2);
+    check('the catch-all keeps the tested file and one test/reload ran',
+      fakeReload.calls.test === 1 && fakeReload.calls.reload === 1,
+      `test=${fakeReload.calls.test} reload=${fakeReload.calls.reload}`);
 
     // disableCatchAll failure restores the file and keeps the setting.
     const disableLayout = makeLayout('rollback-disable', gen, platform);

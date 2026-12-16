@@ -45,10 +45,10 @@ function scratch(name) {
 // ─── The contract's exact texts ──────────────────────────────────────────────
 
 const UNKNOWN_MESSAGE = 'PM2 runs under the account that started it; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.';
-const UNKNOWN_FIX = 'Run ezz service repair in an Administrator PowerShell, signed in as the user who runs PM2, so the Hub can name that user. Manage the apps on the server meanwhile.';
+const UNKNOWN_FIX = 'Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as the user.';
 
 const namedMessage = (user) => `PM2 runs under the user ${user}; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.`;
-const namedFix = (user) => `Manage these apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them.`;
+const namedFix = (user) => `Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them.`;
 
 const SERVICE_DEPS = Object.freeze({
   isWindows: true,
@@ -158,7 +158,7 @@ async function testServiceAccount(runner, db) {
   check('pm2Access refuses', access.ok === false && access.reason === 'service_account');
   check('with no recorded operator the message is the unknown-account one',
     access.message === UNKNOWN_MESSAGE, access.message);
-  check('with no recorded operator the fix names ezz service repair',
+  check('with no recorded operator the fix names ezz operator install',
     access.fix === UNKNOWN_FIX, access.fix);
   check('and the user is null', access.user === null, String(access.user));
 

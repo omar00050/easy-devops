@@ -245,13 +245,17 @@ export async function renewExpiring(certs, options = {}) {
     });
     if (result.success) spinner.succeed(`Renewed certificate for ${cert.domain}`);
     else if (spinner.isSpinning) spinner.stop();
+    const unused = result.skipped === 'unused' || result.notUsed === true;
     results.push({
       domain: cert.domain,
       success: result.success,
-      exitCode: result.success ? 0 : 1,
+      exitCode: result.success || unused ? 0 : 1,
+      skipped: result.skipped ?? null,
+      notUsed: unused,
+      message: result.message ?? null,
       manual: result.skipped === 'manual',
       configRegenerated: Boolean(result.configRegenerated),
-      error: result.success ? null : failureReason(result),
+      error: result.success || unused ? null : failureReason(result),
       summary: describeRenewal(result),
     });
   }
@@ -405,13 +409,21 @@ export async function showSslManager() {
             const warn = result.fellBack || result.staging || result.nginxRestored === false;
             console.log((warn ? chalk.yellow : chalk.gray)(` ${summary}`));
           }
+          if (result.nginxReloaded === false || result.httpsVerified === false) {
+            console.log(chalk.yellow(' nginx has not been confirmed to serve this certificate yet; reload nginx and check HTTPS.'));
+          }
           console.log();
         } else {
-          const e = result.error;
+          const e = result.error ?? {};
           console.log(chalk.red('\n ✗ Certificate creation failed'));
-          console.log(chalk.yellow(` Step: ${e.step}`));
-          console.log(chalk.yellow(` Cause: ${e.cause}`));
-          console.log(chalk.yellow(` Consequence: ${e.consequence}`));
+          console.log(chalk.yellow(` Step: ${e.step ?? 'unknown'}`));
+          console.log(chalk.yellow(` Cause: ${e.cause ?? 'unknown error'}`));
+          console.log(chalk.yellow(` Consequence: ${e.consequence ?? 'No certificate was issued.'}`));
+          if (e.fix) console.log(chalk.yellow(` Fix: ${e.fix}`));
+          if (e.step === 'served certificate' || result.nginxReloaded === false) {
+            const detail = describeIssuance(result);
+            if (detail) console.log(chalk.gray(` ${detail}`));
+          }
           console.log(chalk.gray(` nginx running: ${e.nginxRunning ? 'yes' : 'no'}\n`));
         }
         break;
@@ -451,15 +463,23 @@ export async function showSslManager() {
           const summary = describeRenewal(result);
           if (summary) console.log(chalk.gray(`   ${summary}`));
           console.log();
+        } else if (result.skipped === 'unused' || result.notUsed === true) {
+          console.log(chalk.yellow('\n ⚠ ' + (result.message ?? 'not used: SSL is off for this domain (or no file uses it)') + '\n'));
         } else if (result.skipped === 'manual') {
           console.log(chalk.yellow('\n ⚠ This certificate cannot be renewed over HTTP'));
-          console.log(chalk.yellow(` ${result.error.cause}`));
+          console.log(chalk.yellow(` ${result.error?.cause ?? 'DNS-01 validation needed'}`));
           console.log(chalk.gray(' Use "Create new certificate" with the DNS challenge to renew it.\n'));
         } else {
-          const e = result.error;
+          const e = result.error ?? {};
           console.log(chalk.red('\n ✗ Renewal failed'));
-          console.log(chalk.yellow(` Step: ${e.step}`));
-          console.log(chalk.yellow(` Cause: ${e.cause}\n`));
+          console.log(chalk.yellow(` Step: ${e.step ?? 'unknown'}`));
+          console.log(chalk.yellow(` Cause: ${e.cause ?? failureReason(result)}`));
+          if (e.step === 'served certificate' || result.nginxReloaded === false) {
+            const detail = describeRenewal(result);
+            if (detail) console.log(chalk.yellow(` ${detail}`));
+          }
+          if (e.fix) console.log(chalk.yellow(` Fix: ${e.fix}`));
+          console.log();
         }
         break;
       }
@@ -475,6 +495,8 @@ export async function showSslManager() {
           for (const r of results) {
             if (r.success) {
               console.log(` ${chalk.green('✓ ' + r.domain)}${r.summary ? chalk.gray(`  ${r.summary}`) : ''}`);
+            } else if (r.notUsed) {
+              console.log(` ${chalk.gray('○ ' + r.domain)}${chalk.gray(`  ${r.message ?? 'not used: SSL is off for this domain (or no file uses it)'}`)}`);
             } else if (r.manual) {
               console.log(` ${chalk.yellow('⚠ ' + r.domain)}${chalk.gray('  DNS-validated — renew it manually')}`);
             } else {

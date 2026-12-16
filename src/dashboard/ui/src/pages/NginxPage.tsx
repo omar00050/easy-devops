@@ -29,6 +29,10 @@ import { Tabs, TabPanel } from '../components/ui/Tabs';
 import { useToast } from '../components/ui/Toast';
 import { ConfigEditor } from '../components/nginx/ConfigEditor';
 import { RejectUnknownPanel } from '../components/nginx/RejectUnknownPanel';
+import { PendingApplyBanner } from '../components/nginx/PendingApplyBanner';
+import { NginxOwnerPanel } from '../components/nginx/NginxOwnerPanel';
+import { ConflictsPanel } from '../components/nginx/ConflictsPanel';
+import { useService } from '../app/ServiceProvider';
 
 type NginxAction = 'start' | 'stop' | 'restart' | 'reload' | 'test';
 type NginxTab = 'general' | 'advanced';
@@ -78,6 +82,7 @@ export function NginxPage() {
   const toast = useToast();
   const confirm = useConfirm();
   const { nginxStatus: liveStatus, connectionError } = useRealtime();
+  const { service, reload: reloadService } = useService();
 
   const statusResource = useResource<NginxStatus>((signal) => api.nginx.status(signal));
   const [refreshToken, setRefreshToken] = useState(0);
@@ -97,6 +102,7 @@ export function NginxPage() {
     action: NginxAction;
     ok: boolean;
     output: string;
+    warnings: string[];
   } | null>(null);
 
   const logs = useLogStream('error', { limit: 300 });
@@ -118,6 +124,7 @@ export function NginxPage() {
 
   const reloadAll = () => {
     statusResource.reload();
+    reloadService();
     setRefreshToken((value) => value + 1);
   };
 
@@ -160,15 +167,32 @@ export function NginxPage() {
     setElevation(null);
     try {
       const result = await NGINX_ACTIONS[action]();
-      setActionResult({ action, ok: result.success, output: result.output });
-      if (result.success) {
+      const ok =
+        result.success !== false &&
+        result.ok !== false &&
+        result.code !== 'reload_failed' &&
+        !(typeof result.error === 'string' && result.error);
+      const warnings = Array.isArray(result.warnings) ? result.warnings.map(String) : [];
+      const output = result.output ?? '';
+      setActionResult({ action, ok, output, warnings });
+      if (ok) {
         toast.success(
           `${ACTION_LABEL[action]} succeeded`,
-          action === 'test' ? 'nginx -t accepted the configuration.' : undefined
+          action === 'test'
+            ? warnings.length > 0
+              ? `nginx -t accepted the configuration with ${warnings.length} warning${warnings.length === 1 ? '' : 's'}.`
+              : 'nginx -t accepted the configuration.'
+            : undefined
         );
-        if (action !== 'test') statusResource.reload();
+        if (action !== 'test') {
+          statusResource.reload();
+          reloadService();
+        }
       } else {
-        toast.error(`${ACTION_LABEL[action]} failed`, result.output || undefined);
+        toast.error(
+          `${ACTION_LABEL[action]} failed`,
+          result.error || output || undefined
+        );
       }
     } catch (error) {
       const refused = elevationFrom(error);
@@ -176,7 +200,7 @@ export function NginxPage() {
         setElevation(refused);
       } else {
         const output = actionErrorOutput(error);
-        setActionResult({ action, ok: false, output });
+        setActionResult({ action, ok: false, output, warnings: [] });
         toast.error(`${ACTION_LABEL[action]} failed`, output);
       }
     } finally {
@@ -224,6 +248,13 @@ export function NginxPage() {
           <ErrorState error={statusResource.error} onRetry={statusResource.reload} />
         ) : status ? (
           <div className="space-y-5">
+            <PendingApplyBanner
+              pending={statusResource.data?.pendingApply ?? service?.pendingNginxApply ?? null}
+              onReloaded={() => {
+                statusResource.reload();
+                reloadService();
+              }}
+            />
             {statusResource.error && status && (
               <div className="rounded-md border border-warn/30 bg-warn-soft px-3.5 py-2.5 text-xs text-muted">
                 Showing the last known status. {statusResource.error.message}{' '}
@@ -250,6 +281,14 @@ export function NginxPage() {
 
             <TabPanel id="general" value={tab}>
               <div className="space-y-5">
+                <NginxOwnerPanel
+                  refreshToken={refreshToken}
+                  onChanged={() => {
+                    statusResource.reload();
+                    reloadService();
+                  }}
+                />
+
                 <Card className="overflow-hidden">
                   <div
                     className={cn('h-0.5 w-full', running ? 'bg-ok/60' : 'bg-bad/60')}
@@ -339,7 +378,7 @@ export function NginxPage() {
                   </CardBody>
 
                   {actionResult && (
-                    <div className="border-t border-line px-4 py-3 sm:px-5">
+                    <div className="space-y-2 border-t border-line px-4 py-3 sm:px-5">
                       <InlineAlert
                         tone={actionResult.ok ? 'success' : 'danger'}
                         title={`${ACTION_LABEL[actionResult.action]} ${
@@ -352,11 +391,38 @@ export function NginxPage() {
                           </pre>
                         )}
                       </InlineAlert>
+                      {actionResult.warnings.length > 0 && (
+                        <InlineAlert
+                          tone="warning"
+                          title={`nginx accepted the configuration with ${actionResult.warnings.length} warning${
+                            actionResult.warnings.length === 1 ? '' : 's'
+                          }`}
+                        >
+                          <ul className="mt-1 space-y-0.5">
+                            {actionResult.warnings.map((warning, index) => (
+                              <li
+                                key={`${index}:${warning}`}
+                                className="whitespace-pre-wrap break-all font-mono text-2xs"
+                              >
+                                {warning}
+                              </li>
+                            ))}
+                          </ul>
+                        </InlineAlert>
+                      )}
                     </div>
                   )}
                 </Card>
 
                 <RejectUnknownPanel refreshToken={refreshToken} />
+
+                <ConflictsPanel
+                  refreshToken={refreshToken}
+                  onResolved={() => {
+                    statusResource.reload();
+                    reloadService();
+                  }}
+                />
 
                 <Card className="overflow-hidden">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5">
@@ -444,7 +510,14 @@ export function NginxPage() {
             </TabPanel>
 
             <TabPanel id="advanced" value={tab}>
-              <ConfigEditor refreshToken={refreshToken} onDraftChange={onEditorDraft} />
+              <ConfigEditor
+                refreshToken={refreshToken}
+                onDraftChange={onEditorDraft}
+                onSaved={() => {
+                  statusResource.reload();
+                  reloadService();
+                }}
+              />
             </TabPanel>
           </div>
         ) : null}
