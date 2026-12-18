@@ -1046,17 +1046,25 @@ async function testRelaunchCommand() {
   check('the elevated copy receives the operator SID', payload.sid === SID);
   check('the window stays open', /stays open/.test(script));
   check('the elevated process replaces caller-controlled machine paths',
-    /ProgramData = \[Environment\]::GetFolderPath/.test(script)
-      && /SystemRoot = \[Environment\]::GetFolderPath/.test(script)
-      && /\$env:Path = \[Environment\]::GetEnvironmentVariable\('Path', 'Machine'\)/.test(script)
-      && /\$env:TEMP = \[Environment\]::GetEnvironmentVariable\('TEMP', 'Machine'\)/.test(script),
+    /\$programData = \[Environment\]::GetFolderPath/.test(script)
+      && /SystemRoot/.test(script) && /GetFolderPath\(\[Environment\+SpecialFolder\]::Windows\)/.test(script)
+      && /GetEnvironmentVariables\(\[EnvironmentVariableTarget\]::Machine\)/.test(script)
+      && /Set-EzProcessEnv 'PSModulePath'/.test(script)
+      && /\[Environment\]::GetFolderPath\(\[Environment\+SpecialFolder\]::ProgramFiles\)/.test(script),
+    script);
+  check('the elevated process resets inherited variables and never depends on a possibly empty PSModulePath path',
+    /Get-ChildItem Env: \| Remove-Item/.test(script)
+      && !/process\.env/i.test(script)
+      && /if \(\$env:ProgramFiles\) \{ \$psModulePaths \+= \(Join-Path \$env:ProgramFiles/.test(script)
+      && /if \(\$env:SystemRoot\) \{ \$psModulePaths \+= \(Join-Path \$env:SystemRoot/.test(script),
     script);
   check('the elevated process starts from a clean environment',
     /Get-ChildItem Env: \| Remove-Item/.test(script)
       && !/process\.env/i.test(script),
     script);
   check('the elevated process uses the protected Windows directory as its cwd',
-    /Set-Location -LiteralPath \$env:SystemRoot -ErrorAction Stop/.test(script)
+    /\$cwd = \$env:SystemRoot/.test(script)
+      && /if \(\$cwd\) \{ Set-Location -LiteralPath \$cwd -ErrorAction Stop \}/.test(script)
       && !/Set-Location[^\n]*\$p\.cwd/.test(script),
     script);
   check('the Node path is canonicalized and must still be a file',

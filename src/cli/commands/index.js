@@ -10,6 +10,7 @@ import { deployCommand } from './deploy.js';
 import { processesCommand } from './processes.js';
 import { notificationsCommand } from './notifications.js';
 import { operatorCommand } from './operator.js';
+import { serverCommand } from './server.js';
 import { makeIo, hasFlag } from './shared.js';
 
 const HANDLERS = {
@@ -20,6 +21,7 @@ const HANDLERS = {
   processes: processesCommand,
   notifications: notificationsCommand,
   operator: operatorCommand,
+  server: serverCommand,
 };
 
 export async function runCommand(command, args = [], { flags = new Set(), options = {}, argv, deps } = {}) {
@@ -32,7 +34,7 @@ export async function runCommand(command, args = [], { flags = new Set(), option
     return 1;
   }
   try {
-    const defaultAction = command === 'operator' ? 'status' : 'list';
+    const defaultAction = command === 'operator' || command === 'server' ? 'status' : 'list';
     return await handler(args[0] ?? defaultAction, args.slice(1), { flags, options, argv, deps });
   } catch (error) {
     const io = makeIo({ flags, deps });

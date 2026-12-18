@@ -604,18 +604,31 @@ async function main() {
     });
     const backupFile = path.join(dataDir, 'nginx-backups', 'startup', date, 'nginx.lnk');
     const backupXml = path.join(dataDir, 'nginx-backups', 'startup', date, 'NginxTask.xml');
+    const backupXmlBytes = fs.existsSync(backupXml) ? fs.readFileSync(backupXml) : Buffer.alloc(0);
+    const backupXmlText = backupXmlBytes.toString('utf16le').replace(/^\uFEFF/, '');
+    const manifestFile = ownerMod.startupManifestPath(dataDir);
+    const manifest = fs.existsSync(manifestFile)
+      ? JSON.parse(fs.readFileSync(manifestFile, 'utf8'))
+      : null;
     check('confirm true moves the startup file to the dated backup folder (original gone, bytes equal)',
       cleaned.ok === true && !fs.existsSync(file) && fs.existsSync(backupFile)
       && fs.readFileSync(backupFile).equals(fileBytes)
       && cleaned.moved.includes(file),
       JSON.stringify(cleaned));
-    check('the task XML is exported and the task disabled with /Change /DISABLE',
-      fs.existsSync(backupXml) && fs.readFileSync(backupXml, 'utf8').includes('NginxTask')
+    check('the task XML is exported as UTF-16 LE with BOM (schtasks /XML encoding) and the task disabled with /Change /DISABLE',
+      backupXmlBytes[0] === 0xFF && backupXmlBytes[1] === 0xFE
+      && backupXmlText.startsWith('<?xml version="1.0" encoding="UTF-16"?>')
+      && backupXmlText.includes('NginxTask')
       && calls.some((c) => c.file.toLowerCase() === 'schtasks.exe'
         && JSON.stringify(c.args) === JSON.stringify(['/Query', '/TN', 'NginxTask', '/XML']))
       && calls.some((c) => c.file.toLowerCase() === 'schtasks.exe'
         && JSON.stringify(c.args) === JSON.stringify(['/Change', '/TN', 'NginxTask', '/DISABLE'])),
       JSON.stringify(calls));
+    check('cleanup records a restore manifest for the moved shortcut and disabled task',
+      Array.isArray(manifest?.entries) && manifest.entries.length === 2
+      && manifest.entries.some((entry) => entry.kind === 'shortcut' && entry.originalPath === file && entry.backupPath === backupFile)
+      && manifest.entries.some((entry) => entry.kind === 'task' && entry.name === 'NginxTask' && entry.backupPath === backupXml),
+      JSON.stringify(manifest));
 
     // Failure restores the moved file and recreates the disabled task.
     const failRoot = scratch('cleanup-fail');

@@ -42,6 +42,7 @@ import { markReloadFailed, markReloadOk } from '../nginx-apply.js';
 import { readPendingApply } from '../nginx-pending.js';
 import { listUnmanagedCertificates } from '../unmanaged-certs.js';
 import { helperStatus as defaultHelperStatus } from '../service/operatorHelper.js';
+import { serverFeatureStatus, enableAllServerFeatures } from '../server-features.js';
 import {
   actionLogPath,
   readActionsSince,
@@ -780,6 +781,42 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
     }
     const pendingNginxApply = await readPendingApplyForState({ deps, dataDir });
 
+    // 1.4.12 (Part C): each Windows Server feature's state, built from the
+    // helper and owner values already gathered above so no extra probe runs.
+    let serverFeatures = null;
+    try {
+      const readFeatures = deps.serverFeatureStatus ?? serverFeatureStatus;
+      const status = await readFeatures({
+        dataDir,
+        deps: {
+          loadConfig: deps.loadConfig ?? loadConfig,
+          ...(deps.isServerMode !== undefined ? { isServerMode: deps.isServerMode } : {}),
+          ...(deps.serverFeatureDeps ?? {}),
+        },
+        helper: operatorHelper,
+        owner: nginxOwner,
+      });
+      if (status && typeof status === 'object') {
+        serverFeatures = status.supported
+          ? {
+            supported: true,
+            needed: true,
+            features: status.features ?? {},
+            allOn: status.allOn === true,
+            text: typeof status.text === 'string' ? status.text : '',
+            capabilities: status.capabilities ?? { enableAll: true, undo: true },
+          }
+          : {
+            supported: false,
+            needed: false,
+            features: {},
+            allOn: false,
+            text: typeof status.text === 'string' ? status.text : '',
+            capabilities: { enableAll: false, undo: false },
+          };
+      }
+    } catch { serverFeatures = null; }
+
     if (!target.connected) return;
     target.emit('service:state', {
       // ── pre-1.4.9 fields, unchanged names and types ──────────────────────
@@ -816,6 +853,8 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
       operatorHelper,
       nginxOwner,
       pendingNginxApply,
+      // ── 1.4.12 (Part C) ──────────────────────────────────────────────────
+      serverFeatures,
     });
   } catch { /* non-fatal */ }
 }
@@ -2161,6 +2200,76 @@ export async function handleDeployHook(
 }
 
 /**
+ * Enables every optional Windows Server feature or undoes it, per step.
+ * Permission: system.serverFeatures. The same action as
+ * `ezz server enable-all [--undo] --confirm`, with the same summary when
+ * confirmation is missing and the same per-step results.
+ */
+export async function handleServerFeatures(
+  payload,
+  ack,
+  { target = socket, deps = {} } = {},
+) {
+  return runCommand('hub:serverFeatures', payload, async (body, stillAllowed) => {
+    const action = body?.action === 'undo'
+      ? 'undo'
+      : body?.action === 'enableAll'
+        ? 'enableAll'
+        : null;
+    if (!action) {
+      throw refusalError({
+        ok: false,
+        code: 'bad_request',
+        error: 'action must be enableAll or undo.',
+        fix: 'Send { "action": "enableAll", "confirm": true } or { "action": "undo", "confirm": true }.',
+      }, 'Unknown Windows Server feature action.');
+    }
+    let dataDir = deps.dataDir ?? null;
+    if (dataDir === null) {
+      try { dataDir = getDataDir(); } catch { dataDir = null; }
+    }
+    const runFeatures = deps.enableAllServerFeatures ?? enableAllServerFeatures;
+    const result = await runFeatures({
+      dataDir,
+      undo: action === 'undo',
+      confirm: body?.confirm === true,
+      log: () => {},
+      deps: deps.featureDeps ?? {},
+    });
+    stillAllowed();
+    if (result?.code === 'needs_confirmation') {
+      throw refusalError({ ok: false, ...result }, result.message ?? 'Confirmation is required.');
+    }
+    if (result?.code === 'elevation_required' || result?.needsElevation === true) {
+      throw refusalError({ ok: false, ...result }, result.error ?? 'This action needs an Administrator PowerShell.');
+    }
+    if (result?.supported === false || result?.needed === false) {
+      throw refusalError({
+        ok: false,
+        code: 'unsupported',
+        needed: false,
+        ...result,
+      }, result?.message ?? result?.text ?? 'Windows Server features are not needed on this machine.');
+    }
+    try { await pushServiceState({ target, deps: deps.serviceStateDeps ?? {} }); } catch { /* non-fatal */ }
+    stillAllowed();
+    if (result?.ok !== true) {
+      throw refusalError({
+        ok: false,
+        ...result,
+        action,
+      }, result?.error ?? 'Some Windows Server feature steps failed.');
+    }
+    return {
+      ok: true,
+      action,
+      steps: Array.isArray(result.steps) ? result.steps : [],
+      status: result.status ?? null,
+    };
+  }, ack, { target });
+}
+
+/**
  * Starts, stops or restarts one PM2 process, mirroring the dashboard's own
  * processes controller.
  *
@@ -2602,6 +2711,7 @@ export function initHubAgent({ commandHandlers = null } = {}) {
     'hub:manageDeploy': handleManageDeploy,
     'hub:deployHook': handleDeployHook,
     'hub:manageProcess': handleManageProcess,
+    'hub:serverFeatures': handleServerFeatures,
     ...(commandHandlers ?? {}),
   };
   for (const [event, handler] of Object.entries(handlers)) {

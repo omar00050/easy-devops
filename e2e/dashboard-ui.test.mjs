@@ -1602,6 +1602,97 @@ async function main() {
       JSON.stringify(afterLateAfterFail));
   }
 
+  // ── (14) 1.4.12 Part D status card + Part C Windows Server features panel ──
+  setGroup('(14) 1.4.12 nginx status card pill + Windows Server features panel (static)');
+  {
+    const dashboardNginx = readUi('pages/NginxPage.tsx');
+    const hubNginxPath = path.join(ROOT, 'hub_frontend', 'src', 'components', 'servers', 'NginxControls.tsx');
+    const hubNginx = fs.existsSync(hubNginxPath) ? fs.readFileSync(hubNginxPath, 'utf8') : '';
+    const docsUi = (name) => {
+      const dirs = [path.join(ROOT, 'docs-ui'), path.join(ROOT, '..', 'docs-ui')];
+      for (const dir of dirs) {
+        const file = path.join(dir, name);
+        if (fs.existsSync(file)) return fs.readFileSync(file, 'utf8');
+      }
+      return '';
+    };
+
+    check('Part D dashboard card: no dot over the server icon and a Badge state pill',
+      dashboardNginx.length > 0
+      && !dashboardNginx.includes('absolute -right-0.5 -top-0.5')
+      && !/relative flex size-11/.test(dashboardNginx)
+      && /const stateBadge = status\?\.error\s*\?\s*\{\s*tone: 'bad' as const, label: 'Error' \}/.test(dashboardNginx)
+      && /running\s*\?\s*\{\s*tone: 'ok' as const, label: 'Running' \}\s*:\s*\{\s*tone: 'neutral' as const, label: 'Stopped' \}/.test(dashboardNginx)
+      && dashboardNginx.includes('<Badge tone={stateBadge.tone} dot>')
+      && dashboardNginx.includes('{stateBadge.label}')
+      && dashboardNginx.includes('size-11 shrink-0 items-center justify-center rounded-lg border border-line bg-raised'),
+      'state badge or icon tile markup changed');
+    check('Part D hub card: same clean tile and Badge pill, error prop and offline badge kept',
+      hubNginx.length > 0
+      && !hubNginx.includes('absolute -right-0.5 -top-0.5')
+      && !/relative flex size-11/.test(hubNginx)
+      && !/\bToneDot\b/.test(hubNginx)
+      && /const stateBadge = nginxStatus\?\.error\s*\?\s*\{\s*tone: 'bad' as const, label: 'Error' \}/.test(hubNginx)
+      && /runningNow\s*\?\s*\{\s*tone: 'ok' as const, label: 'Running' \}\s*:\s*\{\s*tone: 'neutral' as const, label: 'Stopped' \}/.test(hubNginx)
+      && hubNginx.includes('<Badge tone={stateBadge.tone} dot>')
+      && hubNginx.includes('<Badge tone="warn">Server offline</Badge>')
+      && /error\?: string/.test(hubNginx.slice(0, 1200)),
+      'hub card markup changed');
+    check('Part D docs-ui documents the 1.4.12 nginx status card change',
+      /Nginx status card \(1\.4\.12\)/.test(docsUi('patterns.md'))
+      && docsUi('patterns.md').includes('state pill with its')
+      && docsUi('patterns.md').includes('no overlaid')
+      && /2026-12-18 — Nginx status moves from icon-tile dot to Badge pill \(1\.4\.12 Part D\)/.test(docsUi('decisions.md'))
+      && /clean `<Server \/>` tile/.test(docsUi('components.md')));
+
+    const panel = readUi('components/settings/ServerFeaturesPanel.tsx');
+    const serviceStatus = readUi('components/settings/ServiceOperatorStatus.tsx');
+    const types = readUi('lib/types.ts');
+    const apiSource = readUi('lib/api.ts');
+    const mockSource = readUi('lib/mock/index.ts');
+    check('Part C panel renders each feature, the summary confirm dialog and per-step results',
+      panel.length > 0
+      && panel.includes('Windows Server features')
+      && panel.includes('Enable all Windows Server features')
+      && panel.includes('Undo all')
+      && panel.includes('useConfirm')
+      && panel.includes("snapshot.plans?.undo")
+      && panel.includes("snapshot.plans?.enableAll")
+      && panel.includes('stateBadge') === false
+      && panel.includes('stepTone')
+      && panel.includes('{step.message}')
+      && panel.includes('{step.fix}')
+      && panel.includes('ElevationCallout')
+      && panel.includes('elevationFrom')
+      && panel.includes('api.server.features')
+      && panel.includes('api.server.enableAll(true)')
+      && panel.includes('api.server.undo(true)')
+      && panel.includes('if (!snapshot.supported) return null;'),
+      'panel missing a required surface');
+    check('Part C panel is rendered in Settings → Background service (ServiceOperatorStatus)',
+      /import \{ ServerFeaturesPanel \} from '\.\/ServerFeaturesPanel'/.test(serviceStatus)
+      && serviceStatus.includes('<ServerFeaturesPanel />'));
+    check('Part C API client, types and mock cover the three server endpoints',
+      types.includes('ServerFeaturesSnapshot') && types.includes('ServerFeatureActionResult')
+      && types.includes('ServerFeatureResultStep') && types.includes('ServerFeaturePlan')
+      && apiSource.includes("features: (signal?: AbortSignal) => request<ServerFeaturesSnapshot>('/server/features'")
+      && apiSource.includes("request<ServerFeatureActionResult>('/server/features/enable-all'")
+      && apiSource.includes("request<ServerFeatureActionResult>('/server/features/undo'")
+      && apiSource.includes('skipAuthEvents: true')
+      && mockSource.includes("'/server/features'")
+      && mockSource.includes('enable-all|undo')
+      && mockSource.includes('createServerFeaturesSnapshot'),
+      'api/types/mock missing a part');
+    check('Part C docs-ui documents the panel, API methods and decision',
+      docsUi('components.md').includes('ServerFeaturesPanel')
+      && docsUi('data-and-api.md').includes('server/features/enable-all')
+      && docsUi('map-dashboard.md').includes('ServerFeaturesPanel')
+      && docsUi('patterns.md').includes('ServerFeaturesPanel')
+      && /Enable all Windows\s+Server\s+features/.test(docsUi('patterns.md'))
+      && docsUi('decisions.md').includes('2026-12-18 — Windows Server features panel in Settings (1.4.12 Part C)'),
+      'docs-ui missing');
+  }
+
   // ── Teardown ─────────────────────────────────────────────────────────────
   setGroup('teardown');
 

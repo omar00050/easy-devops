@@ -23,6 +23,7 @@ function defaults(deps = {}) {
   return {
     status: operatorHelper.helperStatus,
     install: operatorHelper.installOperatorHelper,
+    dryRun: operatorHelper.dryRunOperatorInstall,
     start: operatorHelper.startOperatorHelper,
     stop: operatorHelper.stopOperatorHelper,
     restart: operatorHelper.restartOperatorHelper,
@@ -103,6 +104,35 @@ async function showLogs(d, io, opts, deps, dataDir) {
     : ['(no operator helper log lines yet)']);
 }
 
+async function showDryRun(d, io, opts, deps, dataDir) {
+  let result;
+  try {
+    result = await d.dryRun({ dataDir, deps });
+  } catch (error) {
+    return fail(io, error?.message ?? String(error), { code: 'dry_run_failed' }).code;
+  }
+  if (!result?.ok) {
+    return fail(io, result?.reason ?? 'Could not validate the operator helper task XML', {
+      code: result?.code ?? 'dry_run_failed',
+      fix: result?.fix ?? null,
+      ...(Array.isArray(result?.problems) ? { problems: result.problems } : {}),
+    }, result?.fix ? [` ${result.fix}`] : []).code;
+  }
+  const payload = { ok: true, action: 'install', ...result };
+  const lines = [
+    result.note ?? 'Dry run — nothing was created, registered or changed.',
+    `Task: ${result.taskName} (${result.registration?.method ?? 'schtasks /Create /XML'}, ${result.registration?.encoding ?? 'UTF-16 LE with BOM'})`,
+    `Account: ${result.account?.user ?? '(no name recorded)'} (${result.account?.sid ?? 'unknown'})`,
+    `Command: ${result.launch?.nodeExe ?? ''}`,
+    `Arguments: ${result.launch?.arguments ?? ''}`,
+    `Working directory: ${result.launch?.workingDir ?? ''}`,
+    'XML validation: ok',
+    '',
+    ...String(result.xml ?? '').replace(/\r\n/g, '\n').split('\n'),
+  ];
+  return emit(io, 0, payload, lines);
+}
+
 async function mutate(action, opts, d, io, deps, dataDir) {
   let result;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -125,11 +155,16 @@ async function mutate(action, opts, d, io, deps, dataDir) {
 
   if (!result?.ok) {
     const message = result?.reason ?? result?.fix ?? `ezz operator ${action} failed`;
+    const lines = [];
+    if (result?.failedXmlPath) lines.push(`Task XML kept at: ${result.failedXmlPath}`);
+    if (result?.fix) lines.push(` ${result.fix}`);
     return fail(io, message, {
       code: result?.code ?? 'operator_failed',
       fix: result?.fix ?? null,
       installed: result?.installed ?? null,
-    }, result?.fix ? [` ${result.fix}`] : []).code;
+      ...(result?.failedXmlPath ? { failedXmlPath: result.failedXmlPath } : {}),
+      ...(typeof result?.output === 'string' && result.output ? { output: result.output } : {}),
+    }, lines).code;
   }
 
   recordAction(deps, `operator.${action}`, null);
@@ -168,5 +203,8 @@ export async function operatorCommand(action, args = [], opts = {}) {
   }
   if (resolved === 'status') return showStatus(d, io, opts, deps, dataDir);
   if (resolved === 'logs') return showLogs(d, io, opts, deps, dataDir);
+  if (resolved === 'install' && hasFlag(opts.flags, 'dry-run')) {
+    return showDryRun(d, io, opts, deps, dataDir);
+  }
   return mutate(resolved, opts, d, io, deps, dataDir);
 }

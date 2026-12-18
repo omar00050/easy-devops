@@ -3,6 +3,7 @@ import { useService } from '../../app/ServiceProvider';
 import { InlineAlert } from '../ui/States';
 import { NginxOwnerPanel } from '../nginx/NginxOwnerPanel';
 import { OperatorHelperPanel } from './OperatorHelperPanel';
+import { ServerFeaturesPanel } from './ServerFeaturesPanel';
 
 function pm2BootLabel(pm2Boot: string | null | undefined): string {
   if (pm2Boot === 'pm2-startup') return 'pm2 startup';
@@ -129,6 +130,8 @@ export function ServiceOperatorStatus({ service }: { service: ServiceStatus | nu
         initial={service.nginxOwner ?? null}
         onChanged={reloadService}
       />
+
+      <ServerFeaturesPanel />
     </div>
   );
 }

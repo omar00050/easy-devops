@@ -269,7 +269,7 @@ async function installNginx() {
   spinner.text = `Downloading nginx ${nginxVersion}…`;
 
   const downloadResult = await run(
-    `$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri ${powerShellLiteral(zipUrl)} -OutFile "$env:TEMP\\nginx-${nginxVersion}.zip" -UseBasicParsing -TimeoutSec 120`,
+    `$t = $env:TEMP; if (-not $t) { $t = [IO.Path]::GetTempPath() }; $ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri ${powerShellLiteral(zipUrl)} -OutFile (Join-Path $t 'nginx-${nginxVersion}.zip') -UseBasicParsing -TimeoutSec 120`,
     { timeout: 130000 },
   );
 
@@ -283,7 +283,7 @@ async function installNginx() {
   spinner.text = 'Extracting nginx…';
 
   const extractResult = await run(
-    `$ProgressPreference='SilentlyContinue'; $tmp="$env:TEMP\\nginx-extract-${nginxVersion}"; if(Test-Path $tmp){Remove-Item -Recurse -Force $tmp}; Expand-Archive -Path "$env:TEMP\\nginx-${nginxVersion}.zip" -DestinationPath $tmp -Force; $src=Join-Path $tmp 'nginx-${nginxVersion}'; if(-not(Test-Path ${nginxDirLiteral})){New-Item -ItemType Directory -Force ${nginxDirLiteral}|Out-Null}; Copy-Item -Path "$src\\*" -Destination ${nginxDirLiteral} -Recurse -Force; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue; Remove-Item -Force "$env:TEMP\\nginx-${nginxVersion}.zip" -ErrorAction SilentlyContinue`,
+    `$t = $env:TEMP; if (-not $t) { $t = [IO.Path]::GetTempPath() }; $ProgressPreference='SilentlyContinue'; $tmp = Join-Path $t 'nginx-extract-${nginxVersion}'; if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }; Expand-Archive -Path (Join-Path $t 'nginx-${nginxVersion}.zip') -DestinationPath $tmp -Force; $src = Join-Path $tmp 'nginx-${nginxVersion}'; if (-not (Test-Path ${nginxDirLiteral})) { New-Item -ItemType Directory -Force ${nginxDirLiteral} | Out-Null }; Copy-Item -Path (Join-Path $src '*') -Destination ${nginxDirLiteral} -Recurse -Force; Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue; Remove-Item -Force (Join-Path $t 'nginx-${nginxVersion}.zip') -ErrorAction SilentlyContinue`,
     { timeout: 60000 },
   );
 

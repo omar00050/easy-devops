@@ -604,10 +604,14 @@ async function testStaticHardening() {
     !/Invoke-Expression/.test(withoutCommentLines(windows))
       && /Start-ElevatedServiceInstall[\s\S]*?'-EncodedCommand', \$encoded/.test(windows));
   check('the elevated Windows bootstrap rebuilds machine and loader paths',
-    /Get-ChildItem Env:[\s\S]{0,250}Remove-Item[\s\S]{0,500}\$env:SystemRoot[\s\S]{0,1500}\$env:TEMP[\s\S]{0,500}\$env:PSModulePath/
-      .test(windows));
+    /Get-ChildItem Env:[\s\S]{0,300}Remove-Item/.test(windows)
+      && /GetEnvironmentVariables\(\[EnvironmentVariableTarget\]::Machine\)/.test(windows)
+      && /\[Environment\]::GetFolderPath\(\[Environment\+SpecialFolder\]::ProgramFiles\)/.test(windows)
+      && /Set-EzProcessEnv 'PSModulePath'/.test(windows)
+      && /if \(\$env:ProgramFiles\) \{ \$psModulePaths \+= \(Join-Path \$env:ProgramFiles 'WindowsPowerShell\\Modules'\) \}/.test(windows));
   check('the elevated Windows bootstrap starts from the system directory',
-    /Set-Location -LiteralPath \$env:SystemRoot -ErrorAction Stop/.test(windows)
+    /\$cwd = \$env:SystemRoot/.test(windows)
+      && /if \(\$cwd\) \{ Set-Location -LiteralPath \$cwd -ErrorAction Stop \}/.test(windows)
       && !/Set-Location[^\r\n]*\$p\.cwd/.test(windows));
   check('the elevated Windows bootstrap canonicalizes and signs-checks Node before launch',
     /\$nodeItem = Get-Item -LiteralPath \$p\.execPath/.test(windows)

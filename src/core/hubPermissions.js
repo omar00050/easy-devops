@@ -121,6 +121,11 @@ export const PERMISSION_TREE = Object.freeze([
     description: 'Server-level operations beyond nginx.',
     children: [
       {
+        id: 'system.serverFeatures',
+        label: 'Enable Windows Server features',
+        description: 'Install the operator helper, let the service own nginx, and move nginx Startup entries in one step — or undo it. Windows Server only.',
+      },
+      {
         id: 'system.nodeVersions',
         label: 'Manage Node.js versions',
         description: 'Install and switch Node.js versions through nvm.',
@@ -416,6 +421,9 @@ export function permissionForCommand(command, payload = {}) {
       };
       return fromMap(map, payload?.action);
     }
+
+    case 'hub:serverFeatures':
+      return 'system.serverFeatures';
 
     case 'hub:manageDeploy': {
       const action = payload?.action;

@@ -475,6 +475,122 @@ export function windowsCurrentUserCmd() {
 }
 
 /**
+ * The elevated PowerShell prologue.
+ *
+ * The unelevated caller can set any inherited variable before UAC, so the
+ * elevated copy always starts from an empty environment. It then rebuilds the
+ * normal Windows environment from Windows itself — the whole Machine
+ * environment plus every standard folder resolved through
+ * [Environment]::GetFolderPath and guarded fallbacks. A path that cannot be
+ * resolved is skipped, never passed to Join-Path (in 1.4.11 a null
+ * ProgramFiles from the Machine registry made every elevated launch print
+ * "Cannot bind argument to parameter 'Path' because it is null").
+ *
+ * Exported so the deployment suite can run this exact prologue with
+ * ProgramFiles, ProgramW6432 and PSModulePath removed from the environment.
+ *
+ * @returns {string[]}
+ */
+export function elevatedPowerShellPrologueLines() {
+  return [
+    // Start from a clean environment: nothing inherited from the caller.
+    'Get-ChildItem Env: | Remove-Item -ErrorAction SilentlyContinue',
+    'function Set-EzProcessEnv {',
+    '  param([string]$Name, [string]$Value)',
+    '  if ($Name -and -not [string]::IsNullOrWhiteSpace($Value)) {',
+    "    try { [Environment]::SetEnvironmentVariable($Name, $Value, [EnvironmentVariableTarget]::Process) } catch {}",
+    '  }',
+    '}',
+    // Resolve the roots first so expanding Machine values can use them.
+    '$windowsDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)',
+    "if (-not $windowsDir) { try { $windowsDir = [Environment]::GetEnvironmentVariable('SystemRoot', 'Machine') } catch {} }",
+    "if ($windowsDir) { Set-EzProcessEnv 'SystemRoot' $windowsDir; Set-EzProcessEnv 'WINDIR' $windowsDir }",
+    '$programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)',
+    "if (-not $programFiles) { try { $programFiles = [Environment]::GetEnvironmentVariable('ProgramFiles', 'Machine') } catch {} }",
+    "Set-EzProcessEnv 'ProgramFiles' $programFiles",
+    '$programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)',
+    "if ($programFilesX86) { Set-EzProcessEnv 'ProgramFiles(x86)' $programFilesX86 }",
+    '$programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)',
+    "Set-EzProcessEnv 'ProgramData' $programData",
+    // Load the full Machine environment. Process-hijack variables stay out.
+    'try {',
+    '  $machineEnv = [Environment]::GetEnvironmentVariables([EnvironmentVariableTarget]::Machine)',
+    '  if ($machineEnv) {',
+    '    foreach ($key in @($machineEnv.Keys)) {',
+    '      $name = [string]$key',
+    '      if (-not $name) { continue }',
+    "      if ($name -match '^(?i)(NODE_OPTIONS|NODE_EXTRA_CA_CERTS|NODE_PATH|ELECTRON_RUN_AS_NODE)$') { continue }",
+    '      $value = [string]$machineEnv[$key]',
+    '      if ($value) {',
+    '        try { $value = [Environment]::ExpandEnvironmentVariables($value) } catch {}',
+    '        Set-EzProcessEnv $name $value',
+    '      }',
+    '    }',
+    '  }',
+    '} catch {}',
+    // Overlay every standard folder from Windows APIs, skipping what cannot
+    // be resolved instead of failing.
+    '$windowsDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)',
+    "if ($windowsDir) { Set-EzProcessEnv 'SystemRoot' $windowsDir; Set-EzProcessEnv 'WINDIR' $windowsDir }",
+    "$systemDrive = ''",
+    "if ($env:SystemRoot -match '^([A-Za-z]:)') { $systemDrive = $Matches[1] }",
+    "if ($systemDrive) { Set-EzProcessEnv 'SystemDrive' $systemDrive }",
+    '$userProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)',
+    "Set-EzProcessEnv 'USERPROFILE' $userProfile",
+    '$appData = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)',
+    "if (-not $appData -and $env:USERPROFILE) { $appData = Join-Path $env:USERPROFILE 'AppData\\Roaming' }",
+    "Set-EzProcessEnv 'APPDATA' $appData",
+    '$localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)',
+    "if (-not $localAppData -and $env:USERPROFILE) { $localAppData = Join-Path $env:USERPROFILE 'AppData\\Local' }",
+    "Set-EzProcessEnv 'LOCALAPPDATA' $localAppData",
+    '$programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)',
+    "if (-not $programFiles) { try { $programFiles = [Environment]::GetEnvironmentVariable('ProgramFiles', 'Machine') } catch {} }",
+    "Set-EzProcessEnv 'ProgramFiles' $programFiles",
+    '$programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)',
+    "if ($programFilesX86) { Set-EzProcessEnv 'ProgramFiles(x86)' $programFilesX86 }",
+    "$programW6432 = ''",
+    'if ([Environment]::Is64BitProcess -and $programFiles) { $programW6432 = $programFiles }',
+    "if (-not $programW6432) { try { $programW6432 = [Environment]::GetEnvironmentVariable('ProgramW6432', 'Machine') } catch {} }",
+    "if ($programW6432) { Set-EzProcessEnv 'ProgramW6432' $programW6432 }",
+    '$commonProgramFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonProgramFiles)',
+    "if (-not $commonProgramFiles) { try { $commonProgramFiles = [Environment]::GetEnvironmentVariable('CommonProgramFiles', 'Machine') } catch {} }",
+    "Set-EzProcessEnv 'CommonProgramFiles' $commonProgramFiles",
+    '$commonProgramFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonProgramFilesX86)',
+    "if ($commonProgramFilesX86) { Set-EzProcessEnv 'CommonProgramFiles(x86)' $commonProgramFilesX86 }",
+    'if ($env:SystemRoot) {',
+    "  $comspec = Join-Path $env:SystemRoot 'System32\\cmd.exe'",
+    "  if (Test-Path -LiteralPath $comspec -PathType Leaf) { Set-EzProcessEnv 'ComSpec' $comspec }",
+    "  if (-not $env:TEMP) { Set-EzProcessEnv 'TEMP' (Join-Path $env:SystemRoot 'Temp') }",
+    "  if (-not $env:TMP) { Set-EzProcessEnv 'TMP' $env:TEMP }",
+    '}',
+    "if (-not $env:TEMP) { try { $tempDir = [IO.Path]::GetTempPath(); if ($tempDir) { Set-EzProcessEnv 'TEMP' $tempDir } } catch {} }",
+    "if (-not $env:TMP -and $env:TEMP) { Set-EzProcessEnv 'TMP' $env:TEMP }",
+    '$psModulePaths = @()',
+    "if ($env:ProgramFiles) { $psModulePaths += (Join-Path $env:ProgramFiles 'WindowsPowerShell\\Modules') }",
+    "if ($env:SystemRoot) { $psModulePaths += (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules') }",
+    "if ($psModulePaths.Count -gt 0) { Set-EzProcessEnv 'PSModulePath' ($psModulePaths -join ';') } else { try { [Environment]::SetEnvironmentVariable('PSModulePath', $null, [EnvironmentVariableTarget]::Process) } catch {} }",
+    'if (-not $env:Path -and $env:SystemRoot) {',
+    "  Set-EzProcessEnv 'Path' ((@((Join-Path $env:SystemRoot 'System32'), $env:SystemRoot, (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0'))) -join ';')",
+    '}',
+    "if (-not $env:COMPUTERNAME) { try { Set-EzProcessEnv 'COMPUTERNAME' ([Environment]::MachineName) } catch {} }",
+    'if (-not $env:USERNAME -or -not $env:USERDOMAIN) {',
+    '  try {',
+    '    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()',
+    "    $parts = ([string]$identity.Name) -split '\\\\', 2",
+    "    if (-not $env:USERDOMAIN -and $parts.Length -eq 2) { Set-EzProcessEnv 'USERDOMAIN' $parts[0] }",
+    "    if (-not $env:USERNAME) { Set-EzProcessEnv 'USERNAME' ($parts | Select-Object -Last 1) }",
+    "    if (-not $env:USERDOMAIN) { Set-EzProcessEnv 'USERDOMAIN' ([Environment]::UserDomainName) }",
+    '  } catch {}',
+    '}',
+    // Never inherit a caller-controlled working directory. Prefer the
+    // protected Windows directory; skip the chdir only when nothing resolved.
+    '$cwd = $env:SystemRoot',
+    'if (-not $cwd) { $cwd = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile) }',
+    'if ($cwd) { Set-Location -LiteralPath $cwd -ErrorAction Stop }',
+  ];
+}
+
+/**
  * PowerShell's UAC API needs one argument string. Carry the relaunch arguments
  * as encoded JSON data; neither PowerShell parses any of those values as code.
  */
@@ -488,37 +604,10 @@ export function windowsElevatedRelaunchCmd({ execPath, script, args = [], cwd, e
   const lines = [
     `$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json`,
     // The unelevated caller can set any inherited variable before UAC. Start
-    // the elevated copy from a clean environment, then rebuild the machine and
-    // user values it needs from Windows rather than from the caller.
-    'Get-ChildItem Env: | Remove-Item -ErrorAction SilentlyContinue',
-    "$env:SystemRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)",
-    "$env:ProgramData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)",
-    "$env:USERPROFILE = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)",
-    "$env:APPDATA = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)",
-    "$env:LOCALAPPDATA = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)",
-    "$env:SystemDrive = [Environment]::GetEnvironmentVariable('SystemDrive', 'Machine')",
-    '$env:WINDIR = $env:SystemRoot',
-    "$env:ProgramFiles = [Environment]::GetEnvironmentVariable('ProgramFiles', 'Machine')",
-    "${env:ProgramFiles(x86)} = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)', 'Machine')",
-    "$env:ProgramW6432 = [Environment]::GetEnvironmentVariable('ProgramW6432', 'Machine')",
-    "$env:CommonProgramFiles = [Environment]::GetEnvironmentVariable('CommonProgramFiles', 'Machine')",
-    "${env:CommonProgramFiles(x86)} = [Environment]::GetEnvironmentVariable('CommonProgramFiles(x86)', 'Machine')",
-    "$env:CommonProgramW6432 = [Environment]::GetEnvironmentVariable('CommonProgramW6432', 'Machine')",
-    "$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')",
-    "$env:PATHEXT = [Environment]::GetEnvironmentVariable('PATHEXT', 'Machine')",
-    "$env:TEMP = [Environment]::GetEnvironmentVariable('TEMP', 'Machine')",
-    "$env:TMP = [Environment]::GetEnvironmentVariable('TMP', 'Machine')",
-    "if (-not $env:TEMP) { $env:TEMP = Join-Path $env:SystemRoot 'Temp' }",
-    'if (-not $env:TMP) { $env:TMP = $env:TEMP }',
-    "$env:NUMBER_OF_PROCESSORS = [Environment]::GetEnvironmentVariable('NUMBER_OF_PROCESSORS', 'Machine')",
-    "$env:PROCESSOR_ARCHITECTURE = [Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine')",
-    "$env:ComSpec = Join-Path $env:SystemRoot 'System32\\cmd.exe'",
-    "$env:PSModulePath = @((Join-Path $env:ProgramFiles 'WindowsPowerShell\\Modules'), (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\Modules')) -join ';'",
+    // the elevated copy from a clean environment, rebuild the full normal
+    // Windows environment from Windows itself, then run the command.
+    ...elevatedPowerShellPrologueLines(),
     'if ($p.sid) { $env:EZ_OPERATOR_SID = $p.sid } else { Remove-Item Env:EZ_OPERATOR_SID -ErrorAction SilentlyContinue }',
-    // Never inherit a caller-controlled working directory. Node resolves the
-    // entry script from its absolute path, and any helper that searches the
-    // current directory must therefore see the protected Windows directory.
-    'Set-Location -LiteralPath $env:SystemRoot -ErrorAction Stop',
     '$nodeItem = Get-Item -LiteralPath $p.execPath -Force -ErrorAction Stop',
     "if ($nodeItem.PSIsContainer) { throw 'The selected node.exe is not a file.' }",
     '$p.execPath = $nodeItem.FullName',

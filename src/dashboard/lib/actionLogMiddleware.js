@@ -50,6 +50,10 @@ const ACTIONS = [
   ['POST', /^\/api\/service\/(start|stop|restart)\/?$/, (m) => `service.${m[1]}`],
   ['POST', /^\/api\/pm2\/install\/?$/, 'pm2.install'],
 
+  // Windows Server features (1.4.12)
+  ['POST', /^\/api\/server\/features\/enable-all\/?$/, 'server.enable-all'],
+  ['POST', /^\/api\/server\/features\/undo\/?$/, 'server.undo'],
+
   // Deployments
   ['PUT', /^\/api\/deployments\/hook\/?$/, 'deploy.hook-settings'],
   ['POST', /^\/api\/deployments\/?$/, 'deploy.create'],

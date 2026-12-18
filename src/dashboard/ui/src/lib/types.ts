@@ -949,6 +949,141 @@ export interface ServiceActionResponse {
   backgroundService: BackgroundServiceEvent;
 }
 
+// ─── Windows Server features (1.4.12 Part C) ────────────────────────────────
+
+export interface ServerFeatureEntry {
+  on: boolean;
+  text: string;
+  fix?: string | null;
+}
+
+export interface ServerOperatorHelperFeature extends ServerFeatureEntry {
+  state?: string;
+  installed?: boolean;
+  running?: boolean;
+  version?: string | null;
+  expectedVersion?: string | null;
+  lastError?: string | null;
+}
+
+export type ServerNginxManagedByServiceFeature = ServerFeatureEntry;
+
+export interface ServerNginxStartWithServiceFeature extends ServerFeatureEntry {
+  effective?: boolean;
+}
+
+export interface ServerNginxOwnerFeature extends ServerFeatureEntry {
+  running?: boolean;
+  owner?: string | null;
+  ownerName?: string | null;
+  isService?: boolean;
+}
+
+export interface ServerStartupEntry {
+  kind: string;
+  name: string;
+  file?: string;
+}
+
+export interface ServerStartupEntriesFeature extends ServerFeatureEntry {
+  count?: number;
+  moved?: number;
+  entries?: ServerStartupEntry[];
+}
+
+export interface ServerFeaturesState {
+  operatorHelper: ServerOperatorHelperFeature;
+  nginxManagedByService: ServerNginxManagedByServiceFeature;
+  nginxStartWithService: ServerNginxStartWithServiceFeature;
+  nginxOwner: ServerNginxOwnerFeature;
+  startupEntries: ServerStartupEntriesFeature;
+}
+
+export interface ServerFeaturePlanStep {
+  id: string;
+  title: string;
+  willRun: boolean;
+  detail?: string;
+}
+
+export type ServerFeatureAction = 'enableAll' | 'undo';
+
+export interface ServerFeaturePlan {
+  action: ServerFeatureAction;
+  supported: boolean;
+  steps: ServerFeaturePlanStep[];
+  lines: string[];
+  summary: string;
+  willRun: number;
+}
+
+export interface ServerFeaturePlans {
+  enableAll: ServerFeaturePlan;
+  undo: ServerFeaturePlan;
+}
+
+export interface ServerFeatureCapabilities {
+  enableAll: boolean;
+  undo: boolean;
+}
+
+export interface ServerFeatureStatusBase {
+  ok: boolean;
+  platform: string;
+  serverMode: boolean;
+  allOn: boolean;
+  capabilities: ServerFeatureCapabilities;
+  text: string;
+  lines: string[];
+  message?: string;
+}
+
+export interface ServerFeatureStatusSupported extends ServerFeatureStatusBase {
+  supported: true;
+  needed: boolean;
+  features: ServerFeaturesState;
+}
+
+export interface ServerFeatureStatusUnsupported extends ServerFeatureStatusBase {
+  supported: false;
+  needed: false;
+  features: Record<string, never>;
+}
+
+export type ServerFeatureStatus = ServerFeatureStatusSupported | ServerFeatureStatusUnsupported;
+
+export type ServerFeaturesSnapshot = ServerFeatureStatus & {
+  plans: ServerFeaturePlans;
+};
+
+export type ServerFeatureStepStatus = 'ok' | 'skipped' | 'failed';
+
+export interface ServerFeatureResultStep {
+  id: string;
+  title: string;
+  status: ServerFeatureStepStatus;
+  message: string;
+  fix?: string | null;
+}
+
+export interface ServerFeatureActionResult {
+  ok: boolean;
+  action: ServerFeatureAction;
+  steps: ServerFeatureResultStep[];
+  failed?: number;
+  summary?: string;
+  status?: ServerFeatureStatus;
+  supported?: boolean;
+  needed?: boolean;
+  message?: string;
+  error?: string;
+  fix?: string;
+  code?: string;
+  needsElevation?: boolean;
+  command?: string;
+  shell?: string;
+}
+
 // ─── Settings ────────────────────────────────────────────────────────────────
 
 /** Which page `ezz --dash` serves: the legacy EJS page or this React app. */

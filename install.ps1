@@ -1348,26 +1348,92 @@ $ErrorActionPreference = 'Stop'
 $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__EASY_DEVOPS_PAYLOAD__')) |
   ConvertFrom-Json
 Get-ChildItem Env: | Remove-Item -ErrorAction SilentlyContinue
-$env:SystemRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
-$env:ProgramData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
-$env:USERPROFILE = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
-$env:APPDATA = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
-$env:LOCALAPPDATA = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-$env:ProgramFiles = [Environment]::GetEnvironmentVariable('ProgramFiles', 'Machine')
-${env:ProgramFiles(x86)} = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)', 'Machine')
-$env:CommonProgramFiles = [Environment]::GetEnvironmentVariable('CommonProgramFiles', 'Machine')
-$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-$env:PATHEXT = [Environment]::GetEnvironmentVariable('PATHEXT', 'Machine')
-$env:TEMP = [Environment]::GetEnvironmentVariable('TEMP', 'Machine')
-$env:TMP = [Environment]::GetEnvironmentVariable('TMP', 'Machine')
-if (-not $env:TEMP) { $env:TEMP = Join-Path $env:SystemRoot 'Temp' }
-if (-not $env:TMP) { $env:TMP = $env:TEMP }
-$env:ComSpec = Join-Path $env:SystemRoot 'System32\cmd.exe'
-$env:PSModulePath = @(
-  (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'),
-  (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules')
-) -join ';'
-Set-Location -LiteralPath $env:SystemRoot -ErrorAction Stop
+function Set-EzProcessEnv {
+  param([string]$Name, [string]$Value)
+  if ($Name -and -not [string]::IsNullOrWhiteSpace($Value)) {
+    try { [Environment]::SetEnvironmentVariable($Name, $Value, [EnvironmentVariableTarget]::Process) } catch {}
+  }
+}
+$windowsDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+if (-not $windowsDir) { try { $windowsDir = [Environment]::GetEnvironmentVariable('SystemRoot', 'Machine') } catch {} }
+if ($windowsDir) { Set-EzProcessEnv 'SystemRoot' $windowsDir; Set-EzProcessEnv 'WINDIR' $windowsDir }
+$programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+if (-not $programFiles) { try { $programFiles = [Environment]::GetEnvironmentVariable('ProgramFiles', 'Machine') } catch {} }
+Set-EzProcessEnv 'ProgramFiles' $programFiles
+$programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+if ($programFilesX86) { Set-EzProcessEnv 'ProgramFiles(x86)' $programFilesX86 }
+$programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+Set-EzProcessEnv 'ProgramData' $programData
+try {
+  $machineEnv = [Environment]::GetEnvironmentVariables([EnvironmentVariableTarget]::Machine)
+  if ($machineEnv) {
+    foreach ($key in @($machineEnv.Keys)) {
+      $name = [string]$key
+      if (-not $name) { continue }
+      if ($name -match '^(?i)(NODE_OPTIONS|NODE_EXTRA_CA_CERTS|NODE_PATH|ELECTRON_RUN_AS_NODE)$') { continue }
+      $value = [string]$machineEnv[$key]
+      if ($value) {
+        try { $value = [Environment]::ExpandEnvironmentVariables($value) } catch {}
+        Set-EzProcessEnv $name $value
+      }
+    }
+  }
+} catch {}
+$windowsDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+if ($windowsDir) { Set-EzProcessEnv 'SystemRoot' $windowsDir; Set-EzProcessEnv 'WINDIR' $windowsDir }
+$systemDrive = ''
+if ($env:SystemRoot -match '^([A-Za-z]:)') { $systemDrive = $Matches[1] }
+if ($systemDrive) { Set-EzProcessEnv 'SystemDrive' $systemDrive }
+$userProfile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+Set-EzProcessEnv 'USERPROFILE' $userProfile
+$appData = [Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+if (-not $appData -and $env:USERPROFILE) { $appData = Join-Path $env:USERPROFILE 'AppData\Roaming' }
+Set-EzProcessEnv 'APPDATA' $appData
+$localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+if (-not $localAppData -and $env:USERPROFILE) { $localAppData = Join-Path $env:USERPROFILE 'AppData\Local' }
+Set-EzProcessEnv 'LOCALAPPDATA' $localAppData
+$programFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+if (-not $programFiles) { try { $programFiles = [Environment]::GetEnvironmentVariable('ProgramFiles', 'Machine') } catch {} }
+Set-EzProcessEnv 'ProgramFiles' $programFiles
+$programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+if ($programFilesX86) { Set-EzProcessEnv 'ProgramFiles(x86)' $programFilesX86 }
+$programW6432 = ''
+if ([Environment]::Is64BitProcess -and $programFiles) { $programW6432 = $programFiles }
+if (-not $programW6432) { try { $programW6432 = [Environment]::GetEnvironmentVariable('ProgramW6432', 'Machine') } catch {} }
+if ($programW6432) { Set-EzProcessEnv 'ProgramW6432' $programW6432 }
+$commonProgramFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonProgramFiles)
+if (-not $commonProgramFiles) { try { $commonProgramFiles = [Environment]::GetEnvironmentVariable('CommonProgramFiles', 'Machine') } catch {} }
+Set-EzProcessEnv 'CommonProgramFiles' $commonProgramFiles
+$commonProgramFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonProgramFilesX86)
+if ($commonProgramFilesX86) { Set-EzProcessEnv 'CommonProgramFiles(x86)' $commonProgramFilesX86 }
+if ($env:SystemRoot) {
+  $comspec = Join-Path $env:SystemRoot 'System32\cmd.exe'
+  if (Test-Path -LiteralPath $comspec -PathType Leaf) { Set-EzProcessEnv 'ComSpec' $comspec }
+  if (-not $env:TEMP) { Set-EzProcessEnv 'TEMP' (Join-Path $env:SystemRoot 'Temp') }
+  if (-not $env:TMP) { Set-EzProcessEnv 'TMP' $env:TEMP }
+}
+if (-not $env:TEMP) { try { $tempDir = [IO.Path]::GetTempPath(); if ($tempDir) { Set-EzProcessEnv 'TEMP' $tempDir } } catch {} }
+if (-not $env:TMP -and $env:TEMP) { Set-EzProcessEnv 'TMP' $env:TEMP }
+$psModulePaths = @()
+if ($env:ProgramFiles) { $psModulePaths += (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules') }
+if ($env:SystemRoot) { $psModulePaths += (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules') }
+if ($psModulePaths.Count -gt 0) { Set-EzProcessEnv 'PSModulePath' ($psModulePaths -join ';') } else { try { [Environment]::SetEnvironmentVariable('PSModulePath', $null, [EnvironmentVariableTarget]::Process) } catch {} }
+if (-not $env:Path -and $env:SystemRoot) {
+  Set-EzProcessEnv 'Path' ((@((Join-Path $env:SystemRoot 'System32'), $env:SystemRoot, (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0'))) -join ';')
+}
+if (-not $env:COMPUTERNAME) { try { Set-EzProcessEnv 'COMPUTERNAME' ([Environment]::MachineName) } catch {} }
+if (-not $env:USERNAME -or -not $env:USERDOMAIN) {
+  try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $parts = ([string]$identity.Name) -split '\\', 2
+    if (-not $env:USERDOMAIN -and $parts.Length -eq 2) { Set-EzProcessEnv 'USERDOMAIN' $parts[0] }
+    if (-not $env:USERNAME) { Set-EzProcessEnv 'USERNAME' ($parts | Select-Object -Last 1) }
+    if (-not $env:USERDOMAIN) { Set-EzProcessEnv 'USERDOMAIN' ([Environment]::UserDomainName) }
+  } catch {}
+}
+$cwd = $env:SystemRoot
+if (-not $cwd) { $cwd = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile) }
+if ($cwd) { Set-Location -LiteralPath $cwd -ErrorAction Stop }
 $nodeItem = Get-Item -LiteralPath $p.execPath -Force -ErrorAction Stop
 if ($nodeItem.PSIsContainer) { throw 'The selected node.exe is not a file.' }
 $p.execPath = $nodeItem.FullName

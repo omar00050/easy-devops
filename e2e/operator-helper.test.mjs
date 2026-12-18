@@ -275,6 +275,7 @@ async function main() {
     const dataDir = scratch('install');
     const fx = writeRuntimeFixture(dataDir);
     let xmlSeen = null;
+    let xmlBytesSeen = null;
     const clock = fakeClock();
     const sys = makeSystemFake({
       createOk: true,
@@ -287,7 +288,10 @@ async function main() {
     });
     const wrappedRunFile = async (file, args = []) => {
       if (path.basename(String(file)).toLowerCase() === 'schtasks.exe' && args[0] === '/Create') {
-        try { xmlSeen = fs.readFileSync(args[args.indexOf('/XML') + 1], 'utf8'); } catch { xmlSeen = null; }
+        try {
+          xmlBytesSeen = fs.readFileSync(args[args.indexOf('/XML') + 1]);
+          xmlSeen = xmlBytesSeen.toString('utf16le').replace(/^\uFEFF/, '');
+        } catch { xmlSeen = null; xmlBytesSeen = null; }
       }
       return sys.runFile(file, args);
     };
@@ -325,8 +329,11 @@ async function main() {
       sys.calls.some((c) => /icacls\.exe$/i.test(c.file) && !c.args.includes('/grant:r'))
       && sys.calls.findIndex((c) => /schtasks\.exe$/i.test(c.file) && c.args[0] === '/Create')
         > sys.calls.findIndex((c) => /icacls\.exe$/i.test(c.file) && !c.args.includes('/grant:r')));
-    check('task XML carries S4U/LeastPrivilege/BootTrigger and the entry argument',
-      Boolean(xmlSeen) && xmlSeen.includes('<LogonType>S4U</LogonType>')
+    check('task XML is UTF-16 LE with a BOM, declares UTF-16 and carries S4U/LeastPrivilege/BootTrigger and the entry argument',
+      Boolean(xmlSeen) && xmlBytesSeen[0] === 0xFF && xmlBytesSeen[1] === 0xFE
+      && xmlSeen.startsWith('<?xml version="1.0" encoding="UTF-16"?>')
+      && xmlSeen.includes('<Task version="1.3"')
+      && xmlSeen.includes('<LogonType>S4U</LogonType>')
       && xmlSeen.includes('LeastPrivilege') && xmlSeen.includes('<BootTrigger>')
       && xmlSeen.includes('_operator-helper'));
     const createCall = sys.calls.find((c) => /schtasks\.exe$/i.test(c.file) && c.args[0] === '/Create');
@@ -367,13 +374,15 @@ async function main() {
       && !elevCalled && !fs.existsSync(helper.helperKeyPath(dataDirElev)),
       JSON.stringify(denied));
 
-    // schtasks create fails
+    // schtasks create fails: nothing half-installed, failed XML kept.
     db.dbSet('service-state', {});
     const dataDirFail = scratch('install-create-fails');
     const fx3 = writeRuntimeFixture(dataDirFail);
-    const failSys = makeSystemFake({ createOk: false });
+    const failLogs = [];
+    const failSys = makeSystemFake({ createOk: false, queryPresent: false });
     const failed = await helper.installOperatorHelper({
       dataDir: dataDirFail,
+      log: (line) => failLogs.push(line),
       deps: {
         isWindows: true,
         isServerMode: true,
@@ -385,13 +394,54 @@ async function main() {
         version: VERSION,
       },
     });
-    check('schtasks /Create failure returns ok:false and records nothing',
+    const keptXmlPath = path.join(dataDirFail, 'logs', 'operator-task-failed.xml');
+    check('schtasks /Create failure returns ok:false, records nothing and keeps the failed XML',
       failed.ok === false && failed.code === 'task_create_failed'
-      && db.dbGet('service-state')?.operatorHelper?.installed !== true,
+      && db.dbGet('service-state')?.operatorHelper?.installed !== true
+      && failed.failedXmlPath === keptXmlPath && fs.existsSync(keptXmlPath)
+      && fs.readFileSync(keptXmlPath)[0] === 0xFF && fs.readFileSync(keptXmlPath)[1] === 0xFE
+      && fs.readFileSync(keptXmlPath).toString('utf16le').includes('<Task version="1.3"')
+      && !/key|secret/i.test(fs.readFileSync(keptXmlPath).toString('utf16le').replace(/KeyFile|helper key/gi, '')),
       failed.reason);
-    check('the key and script stay for a retry',
-      fs.existsSync(helper.helperKeyPath(dataDirFail))
-      && fs.existsSync(helper.helperPaths(dataDirFail).scriptPath));
+    check('the failure reports the exact command output and where the XML was kept',
+      /ERROR: Access is denied\./.test(failed.reason ?? '')
+      && /ERROR: Access is denied\./.test(failed.output ?? '')
+      && (failed.reason ?? '').includes(keptXmlPath)
+      && failLogs.some((line) => /ERROR: Access is denied\./.test(line))
+      && failLogs.some((line) => line.includes(keptXmlPath)),
+      JSON.stringify({ reason: failed.reason, logs: failLogs }));
+    check('nothing half-installed is left behind: no key, no script, no helper folder, no task deletion',
+      !fs.existsSync(helper.helperKeyPath(dataDirFail))
+      && !fs.existsSync(helper.helperPaths(dataDirFail).scriptPath)
+      && !fs.existsSync(helper.helperPaths(dataDirFail).dir)
+      && !failSys.calls.some((c) => /schtasks\.exe$/i.test(c.file) && c.args[0] === '/Delete'),
+      JSON.stringify(failSys.calls.filter((c) => /schtasks\.exe$/i.test(c.file))));
+
+    // An existing helper's key/script/task survive a failed reinstall.
+    db.dbSet('service-state', {});
+    const dataDirKeepFail = scratch('install-reinstall-fails');
+    const fxKeep = writeRuntimeFixture(dataDirKeepFail);
+    const keepKey = helper.helperKeyPath(dataDirKeepFail);
+    const keepScript = helper.helperPaths(dataDirKeepFail).scriptPath;
+    fs.mkdirSync(path.dirname(keepKey), { recursive: true });
+    fs.writeFileSync(keepKey, 'k'.repeat(64));
+    fs.writeFileSync(keepScript, 'old pipe host script');
+    const keepFailSys = makeSystemFake({ createOk: false, queryPresent: true });
+    const keepFailed = await helper.installOperatorHelper({
+      dataDir: dataDirKeepFail,
+      deps: {
+        isWindows: true, isServerMode: true, isElevated: async () => true,
+        operator: { sid: SID, name: 'DOMAIN\\admin' },
+        runFile: keepFailSys.runFile,
+        nodeExe: fxKeep.nodeExe, entryScript: fxKeep.entryScript, version: VERSION,
+      },
+    });
+    check('a failed reinstall keeps the pre-existing key, script and task untouched',
+      keepFailed.ok === false
+      && fs.existsSync(keepKey) && fs.readFileSync(keepKey, 'utf8') === 'k'.repeat(64)
+      && fs.readFileSync(keepScript, 'utf8') === 'old pipe host script'
+      && !keepFailSys.calls.some((c) => /schtasks\.exe$/i.test(c.file) && c.args[0] === '/Delete'),
+      JSON.stringify({ ok: keepFailed.ok, calls: keepFailSys.calls.filter((c) => /schtasks\.exe$/i.test(c.file)) }));
 
     // key read-back missing trustee
     const dataDirAcl = scratch('install-acl-fail');
@@ -1094,6 +1144,101 @@ async function main() {
     check('operator status prints the text line and state line',
       statusHuman === 0 && out.includes(statusPayload.text) && out.includes('state: running'),
       out);
+
+    // --dry-run: prints the task definition and account, registers nothing.
+    out = ''; err = '';
+    let installedDuringDryRun = false;
+    const dryRunPayload = {
+      ok: true, dryRun: true, valid: true, taskName: 'EasyDevOps-OperatorHelper',
+      account: { user: 'CONTOSO\\ops', sid: SID, userId: 'CONTOSO\\ops' },
+      launch: {
+        nodeExe: 'C:\\ProgramData\\easy-devops\\runtime\\node.exe',
+        entryScript: 'C:\\ProgramData\\easy-devops\\runtime\\app\\src\\cli\\index.js',
+        arguments: '"C:\\ProgramData\\easy-devops\\runtime\\app\\src\\cli\\index.js" _operator-helper',
+        workingDir: 'C:\\Users\\ops',
+      },
+      registration: { method: 'schtasks.exe /Create /XML', encoding: 'UTF-16 LE with BOM', declaration: '<?xml version="1.0" encoding="UTF-16"?>', byteLength: 1234 },
+      xml: '<?xml version="1.0" encoding="UTF-16"?>\n<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n  <Principals><Principal id="Author"><UserId>CONTOSO\\ops</UserId></Principal></Principals>\n</Task>\n',
+      note: 'Dry run — nothing was created, registered or changed.',
+    };
+    const dryRunCode = await cli.operatorCommand('install', [], {
+      flags: new Set(['dry-run']),
+      options: {},
+      deps: ioDeps({
+        dryRun: async () => dryRunPayload,
+        install: async () => { installedDuringDryRun = true; return { ok: true }; },
+      }),
+    });
+    check('operator install --dry-run prints the task definition and account, registers nothing',
+      dryRunCode === 0 && installedDuringDryRun === false
+      && out.includes('Dry run — nothing was created, registered or changed.')
+      && out.includes('Account: CONTOSO\\ops')
+      && out.includes('XML validation: ok')
+      && out.includes('<?xml version="1.0" encoding="UTF-16"?>')
+      && out.includes('<LogonType') === false
+      && out.includes('<?xml') && out.includes('_operator-helper'),
+      out.slice(0, 400));
+
+    out = ''; err = '';
+    let dryJsonInstall = false;
+    const dryJsonCode = await cli.operatorCommand('install', [], {
+      flags: new Set(['dry-run', 'json']),
+      options: {},
+      deps: ioDeps({
+        dryRun: async () => dryRunPayload,
+        install: async () => { dryJsonInstall = true; return { ok: true }; },
+      }),
+    });
+    let dryJson = null;
+    try { dryJson = JSON.parse(out.trim()); } catch { dryJson = null; }
+    check('operator install --dry-run --json prints one JSON document with the xml',
+      dryJsonCode === 0 && dryJsonInstall === false && out.trim().split('\n').length === 1
+      && dryJson?.ok === true && dryJson?.dryRun === true && dryJson?.valid === true
+      && dryJson?.account?.sid === SID && /<Task version="1\.3"/.test(dryJson?.xml ?? ''),
+      out.slice(0, 200));
+
+    out = ''; err = '';
+    const dryFailCode = await cli.operatorCommand('install', [], {
+      flags: new Set(['dry-run']),
+      options: {},
+      deps: ioDeps({
+        dryRun: async () => ({
+          ok: false, code: 'runtime_missing',
+          reason: 'the pinned runtime node.exe is missing at C:\\x. Run ezz service repair.',
+          fix: 'Run ezz service repair from an Administrator PowerShell.',
+        }),
+      }),
+    });
+    check('a failed dry run exits 1 with the reason and fix',
+      dryFailCode === 1 && /pinned runtime node\.exe is missing/.test(err)
+      && /service repair/.test(err),
+      err);
+
+    out = ''; err = '';
+    const cliFailCode = await cli.operatorCommand('install', [], {
+      flags: new Set(['json']),
+      options: {},
+      deps: ioDeps({
+        install: async () => ({
+          ok: false,
+          code: 'task_create_failed',
+          reason: 'could not register the operator helper task: ERROR: The task XML is malformed.. The generated XML was kept at C:\\ProgramData\\easy-devops\\logs\\operator-task-failed.xml. Nothing was left behind.',
+          output: 'ERROR: The task XML is malformed.',
+          failedXmlPath: 'C:\\ProgramData\\easy-devops\\logs\\operator-task-failed.xml',
+          restored: true,
+          fix: 'Inspect the Task Scheduler error and the kept XML.',
+        }),
+      }),
+    });
+    let cliFailPayload = null;
+    try { cliFailPayload = JSON.parse(out.trim()); } catch { cliFailPayload = null; }
+    check('operator install failure prints the exact output and where the XML was kept',
+      cliFailCode === 1 && out.trim().split('\n').length === 1
+      && cliFailPayload?.ok === false && cliFailPayload?.code === 'task_create_failed'
+      && cliFailPayload?.output === 'ERROR: The task XML is malformed.'
+      && cliFailPayload?.failedXmlPath === 'C:\\ProgramData\\easy-devops\\logs\\operator-task-failed.xml'
+      && String(cliFailPayload?.error ?? '').includes('operator-task-failed.xml'),
+      out.slice(0, 260));
   }
 
   // ── 11. daemon operator channel ────────────────────────────────────────────

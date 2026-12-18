@@ -92,6 +92,233 @@ function xmlEscape(value) {
     .replace(/'/g, '&apos;');
 }
 
+const TASK_NAMESPACE = 'http://schemas.microsoft.com/windows/2004/02/mit/task';
+const TASK_VERSION = '1.3';
+const TASK_XML_DECLARATION = '<?xml version="1.0" encoding="UTF-16"?>';
+
+/**
+ * A minimal, strict XML parser for the task document this module builds.
+ * Returns the root element, or throws with the first well-formedness problem.
+ * Entities are decoded so validation sees the real text values.
+ */
+function parseTaskXml(text) {
+  const source = String(text ?? '');
+  let at = 0;
+  const stack = [];
+  let root = null;
+  const decode = (value) => value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#([0-9]+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&(amp|lt|gt|quot|apos);/g, (_, name) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[name]));
+
+  const pushText = (raw) => {
+    if (!raw) return;
+    if (stack.length === 0) {
+      if (raw.trim()) throw new Error('text outside the root element');
+      return;
+    }
+    if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/.test(raw)) {
+      throw new Error('an unescaped or unknown entity in the XML');
+    }
+    stack[stack.length - 1].children.push({ text: decode(raw) });
+  };
+
+  while (at < source.length) {
+    const lt = source.indexOf('<', at);
+    if (lt === -1) {
+      pushText(source.slice(at));
+      break;
+    }
+    pushText(source.slice(at, lt));
+    if (source.startsWith('<?', lt)) {
+      const end = source.indexOf('?>', lt + 2);
+      if (end === -1) throw new Error('an unterminated XML declaration');
+      const decl = source.slice(lt, end + 2);
+      if (stack.length > 0 || root) throw new Error('an XML declaration inside the document');
+      const match = /^<\?xml\s+version="1\.0"\s+encoding="([^"]+)"\?>$/.exec(decl);
+      if (!match) throw new Error(`an unexpected XML declaration: ${decl}`);
+      root = { declarationEncoding: match[1] };
+      at = end + 2;
+      continue;
+    }
+    if (source.startsWith('<!--', lt)) {
+      const end = source.indexOf('-->', lt + 4);
+      if (end === -1) throw new Error('an unterminated comment');
+      at = end + 3;
+      continue;
+    }
+    const gt = source.indexOf('>', lt + 1);
+    if (gt === -1) throw new Error('an unterminated tag');
+    const raw = source.slice(lt + 1, gt);
+    if (!raw) throw new Error('an empty tag');
+    at = gt + 1;
+
+    if (raw.startsWith('/')) {
+      const name = raw.slice(1).trim();
+      const open = stack.pop();
+      if (!open || open.name !== name) throw new Error(`mismatched closing tag </${name}>`);
+      continue;
+    }
+
+    const selfClosing = raw.endsWith('/');
+    const body = selfClosing ? raw.slice(0, -1).trimEnd() : raw;
+    const nameMatch = /^([A-Za-z_][\w.-]*)/.exec(body);
+    if (!nameMatch) throw new Error(`an invalid tag <${raw}>`);
+    const name = nameMatch[1];
+    const attrs = {};
+    let rest = body.slice(name.length);
+    const attrPattern = /^\s+([A-Za-z_][\w.-]*)="([^"]*)"/;
+    while (rest.trim()) {
+      const attrMatch = attrPattern.exec(rest);
+      if (!attrMatch) throw new Error(`an invalid attribute on <${name}>`);
+      if (/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/.test(attrMatch[2])) {
+        throw new Error(`an unescaped or unknown entity in an attribute of <${name}>`);
+      }
+      attrs[attrMatch[1]] = decode(attrMatch[2]);
+      rest = rest.slice(attrMatch[0].length);
+    }
+    const node = { name, attrs, children: [] };
+    if (stack.length > 0) stack[stack.length - 1].children.push(node);
+    else if (root && root.node) throw new Error('more than one root element');
+    else if (!root) root = { declarationEncoding: null, node };
+    else root.node = node;
+    if (!selfClosing) stack.push(node);
+  }
+  if (stack.length > 0) throw new Error(`unclosed element <${stack[stack.length - 1].name}>`);
+  if (!root?.node) throw new Error('no root element');
+  return root;
+}
+
+function elementChildren(node, name) {
+  return (node?.children ?? []).filter((child) => child.name === name);
+}
+
+function elementText(node, name) {
+  const child = elementChildren(node, name)[0];
+  if (!child) return null;
+  return child.children.filter((c) => typeof c.text === 'string').map((c) => c.text).join('');
+}
+
+const ISO_DURATION = /^P(?=\d|T)(?:\d+Y)?(?:\d+M)?(?:\d+D)?(?:T(?=\d)(?:\d+H)?(?:\d+M)?(?:\d+S)?)?$/;
+const BOOLEANS = new Set(['true', 'false']);
+
+/**
+ * Validates the generated task XML against the requirements this module
+ * relies on (the deployment suite additionally validates the same output
+ * against the official Task Scheduler XSD fixture). Never throws.
+ *
+ * @param {string} xml
+ * @returns {{ ok: boolean, problems: string[] }}
+ */
+export function validateHelperTaskXml(xml) {
+  const problems = [];
+  let parsed;
+  try {
+    parsed = parseTaskXml(xml);
+  } catch (error) {
+    return { ok: false, problems: [error?.message ?? String(error)] };
+  }
+  if (parsed.declarationEncoding !== 'UTF-16') {
+    problems.push('the XML declaration must say encoding="UTF-16"');
+  }
+  const task = parsed.node;
+  if (task.name !== 'Task') problems.push(`the root element must be Task, got ${task.name}`);
+  if (task.attrs.xmlns !== TASK_NAMESPACE) problems.push('the task namespace is missing or wrong');
+  if (task.attrs.version !== TASK_VERSION) problems.push(`the Task version must be ${TASK_VERSION}`);
+  const allowedRootChildren = new Set(['RegistrationInfo', 'Triggers', 'Principals', 'Settings', 'Data', 'Actions']);
+  for (const child of task.children) {
+    if (child.name && !allowedRootChildren.has(child.name)) {
+      problems.push(`unknown Task element ${child.name}`);
+    }
+  }
+
+  const principals = elementChildren(task, 'Principals')[0];
+  const principal = elementChildren(principals, 'Principal')[0];
+  if (!principal) problems.push('Principals/Principal is missing');
+  else {
+    if (principal.attrs.id !== 'Author') problems.push('Principal id must be Author');
+    const userId = elementText(principal, 'UserId');
+    if (!userId || !userId.trim()) problems.push('UserId must not be empty');
+    if (elementText(principal, 'LogonType') !== 'S4U') problems.push('LogonType must be S4U');
+    if (elementText(principal, 'RunLevel') !== 'LeastPrivilege') problems.push('RunLevel must be LeastPrivilege');
+  }
+
+  const bootstrap = elementChildren(elementChildren(task, 'Triggers')[0], 'BootTrigger')[0];
+  if (!bootstrap) problems.push('Triggers/BootTrigger is missing');
+
+  const settings = elementChildren(task, 'Settings')[0];
+  if (!settings) problems.push('Settings is missing');
+  else {
+    const allowedSettings = new Set([
+      'AllowStartOnDemand', 'RestartOnFailure', 'MultipleInstancesPolicy',
+      'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'AllowHardTerminate',
+      'StartWhenAvailable', 'NetworkProfileName', 'RunOnlyIfNetworkAvailable',
+      'WakeToRun', 'Enabled', 'Hidden', 'DeleteExpiredTaskAfter', 'IdleSettings',
+      'NetworkSettings', 'ExecutionTimeLimit', 'Priority', 'RunOnlyIfIdle',
+      'UseUnifiedSchedulingEngine', 'DisallowStartOnRemoteAppSession',
+    ]);
+    for (const node of settings.children) {
+      if (!node.name) continue;
+      if (!allowedSettings.has(node.name)) {
+        problems.push(`unknown Settings element ${node.name}`);
+        continue;
+      }
+      if (['DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'AllowHardTerminate', 'StartWhenAvailable',
+        'RunOnlyIfNetworkAvailable', 'AllowStartOnDemand', 'Enabled', 'Hidden', 'RunOnlyIfIdle', 'WakeToRun']
+        .includes(node.name)) {
+        const text = node.children.map((c) => c.text ?? '').join('');
+        if (!BOOLEANS.has(text)) problems.push(`Settings/${node.name} must be lowercase true or false`);
+      }
+    }
+    const priority = String(elementText(settings, 'Priority') ?? '').trim();
+    if (!/^(?:10|[0-9])$/.test(priority)) problems.push('Settings/Priority must be a number from 0 to 10');
+    const policy = elementText(settings, 'MultipleInstancesPolicy');
+    if (policy !== 'IgnoreNew') problems.push('MultipleInstancesPolicy must be IgnoreNew');
+    const limit = elementText(settings, 'ExecutionTimeLimit');
+    if (!limit || !ISO_DURATION.test(limit)) problems.push('ExecutionTimeLimit must be an ISO 8601 duration (PT0S)');
+    const restart = elementChildren(settings, 'RestartOnFailure')[0];
+    if (!restart) problems.push('Settings/RestartOnFailure is missing');
+    else {
+      const interval = elementText(restart, 'Interval');
+      if (!interval || !ISO_DURATION.test(interval)) problems.push('RestartOnFailure/Interval must be an ISO 8601 duration');
+      const count = elementText(restart, 'Count');
+      if (!/^(?:[1-9]|[1-9]\d|1\d\d|2[0-4]\d|25[0-5])$/.test(String(count ?? ''))) {
+        problems.push('RestartOnFailure/Count must be a number from 1 to 255');
+      }
+    }
+  }
+
+  const actions = elementChildren(task, 'Actions')[0];
+  const exec = elementChildren(actions, 'Exec')[0];
+  if (!actions) problems.push('Actions is missing');
+  else if (!exec) problems.push('Actions/Exec is missing');
+  else {
+    if (actions.attrs.Context !== 'Author') problems.push('Actions Context must be Author');
+    const command = elementText(exec, 'Command');
+    if (!command || !command.trim()) problems.push('Exec/Command must not be empty');
+    else if (command.length > 260) problems.push('Exec/Command must be at most 260 characters (pathType)');
+    const args = elementText(exec, 'Arguments');
+    if (!args || !args.trim()) problems.push('Exec/Arguments must not be empty');
+    if (argumentsQuoted(args) === false) problems.push('Exec/Arguments must quote the entry script path');
+    const cwd = elementText(exec, 'WorkingDirectory');
+    if (cwd !== null && !cwd.trim()) problems.push('Exec/WorkingDirectory must not be empty when present');
+    if (cwd !== null && cwd.length > 260) problems.push('Exec/WorkingDirectory must be at most 260 characters (pathType)');
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+function argumentsQuoted(args) {
+  if (typeof args !== 'string') return false;
+  return /^"[^"]+" _operator-helper$/.test(args);
+}
+
+/** UTF-16 LE with a BOM: the encoding schtasks.exe /Create /XML reads. */
+export function encodeHelperTaskXml(xml) {
+  const text = String(xml ?? '');
+  const body = text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text;
+  return Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(body, 'utf16le')]);
+}
+
 function safeKeyPath(value) {
   const text = String(value ?? '');
   if (!text || /["\x00-\x1f]/.test(text)) {
@@ -153,10 +380,22 @@ export function helperLaunchTargets({ dataDir, deps = {} } = {}) {
 export function buildHelperTaskXml({ nodeExe, entryScript, operatorUserId, workingDir = neutralCwd() }) {
   const user = operatorUserId ?? '';
   const cwd = workingDir ?? neutralCwd();
+  if (typeof nodeExe !== 'string' || !nodeExe.trim()) {
+    throw new Error('the operator helper task needs a node.exe path');
+  }
+  if (typeof entryScript !== 'string' || !entryScript.trim()) {
+    throw new Error('the operator helper task needs the entry script path');
+  }
+  if (typeof user !== 'string' || !user.trim()) {
+    throw new Error('the operator helper task needs the operator account');
+  }
+  if (typeof cwd !== 'string' || !cwd.trim()) {
+    throw new Error('the operator helper task needs a working directory');
+  }
   const args = `"${entryScript}" _operator-helper`;
   return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+    TASK_XML_DECLARATION,
+    `<Task version="${TASK_VERSION}" xmlns="${TASK_NAMESPACE}">`,
     '  <RegistrationInfo>',
     '    <Description>Easy DevOps operator helper: runs allow-listed PM2, npm and git commands for the background service.</Description>',
     '  </RegistrationInfo>',
@@ -681,6 +920,66 @@ export async function installOperatorHelper({ dataDir, log = () => {}, deps = {}
     };
   }
 
+  const paths = operatorHelperPaths(dataDir);
+  let xml;
+  try {
+    xml = buildHelperTaskXml({
+      nodeExe: targets.nodeExe,
+      entryScript: targets.entryScript,
+      operatorUserId: operator.name || operator.sid,
+      workingDir: targets.workingDir,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'task_xml_invalid',
+      reason: `could not build the operator helper task XML: ${error?.message ?? error}`,
+      fix: 'Run ezz service repair from an Administrator PowerShell, then run ezz operator install again.',
+    };
+  }
+  const validation = validateHelperTaskXml(xml);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      code: 'task_xml_invalid',
+      reason: `the operator helper task XML failed validation: ${validation.problems.join('; ')}. Nothing was registered.`,
+      fix: 'Run ezz operator install --dry-run from an Administrator PowerShell to print the task definition.',
+    };
+  }
+  const xmlBytes = encodeHelperTaskXml(xml);
+  const launchHash = crypto.createHash('sha256').update(xml).digest('hex');
+
+  // Snapshot what already exists so a registration failure removes only what
+  // this attempt created and never a working helper's files.
+  const keyExisted = fs.existsSync(paths.keyPath);
+  const scriptExisted = fs.existsSync(paths.scriptPath);
+  let previousScript = null;
+  if (scriptExisted) {
+    try { previousScript = fs.readFileSync(paths.scriptPath); } catch { previousScript = null; }
+  }
+  let hadTask = false;
+
+  const rollbackHalfInstall = async () => {
+    if (!keyExisted) {
+      try { fs.rmSync(paths.keyPath, { force: true }); } catch { /* report through session below */ }
+    }
+    if (!scriptExisted) {
+      try { fs.rmSync(paths.scriptPath, { force: true }); } catch { /* report through session below */ }
+    } else if (previousScript) {
+      try { fs.writeFileSync(paths.scriptPath, previousScript); } catch { /* pre-existing script kept as-is */ }
+    }
+    if (!hadTask) {
+      let present = false;
+      try { present = (await queryTask({ runFile, deps })).installed === true; } catch { present = false; }
+      if (present) {
+        try {
+          await runFile(systemTool('schtasks.exe'), ['/Delete', '/TN', HELPER_TASK_NAME, '/F'], { timeout: 30_000 });
+        } catch { /* the task is not half-installed either way */ }
+      }
+    }
+    try { fs.rmdirSync(paths.dir); } catch { /* not empty or absent */ }
+  };
+
   const key = await ensureHelperKey({
     dataDir,
     operatorSid: operator.sid,
@@ -699,49 +998,54 @@ export async function installOperatorHelper({ dataDir, log = () => {}, deps = {}
 
   const copied = copyHelperScript({ dataDir, deps });
   if (!copied.ok) {
+    await rollbackHalfInstall();
     return {
       ok: false,
       code: 'script_copy_failed',
       reason: copied.reason,
+      restored: true,
       fix: 'Check that the data directory is writable, then run ezz operator install from an Administrator PowerShell again.',
     };
   }
 
-  const paths = operatorHelperPaths(dataDir);
-  const xml = buildHelperTaskXml({
-    nodeExe: targets.nodeExe,
-    entryScript: targets.entryScript,
-    operatorUserId: operator.name || operator.sid,
-    workingDir: targets.workingDir,
-  });
+  // Snapshot whether the task already exists only now, right before
+  // registration, so failures before this point never touch Task Scheduler.
+  try { hadTask = (await queryTask({ runFile, deps })).installed === true; } catch { hadTask = false; }
+
   const tempXml = path.join(paths.dir, `.operator-helper-${process.pid}-${crypto.randomBytes(4).toString('hex')}.xml`);
   const schtasks = systemTool('schtasks.exe');
   const version = currentVersion(deps);
-  let created;
+  let created = null;
+  let createError = null;
   try {
     fs.mkdirSync(paths.dir, { recursive: true });
-    fs.writeFileSync(tempXml, xml, { mode: 0o600, flag: 'wx' });
+    fs.writeFileSync(tempXml, xmlBytes, { mode: 0o600, flag: 'wx' });
     created = await runFile(
       schtasks,
       ['/Create', '/TN', HELPER_TASK_NAME, '/XML', tempXml, '/F'],
       { timeout: 30_000 },
     );
   } catch (error) {
-    return {
-      ok: false,
-      code: 'task_create_failed',
-      reason: `could not register the operator helper task: ${error?.message ?? error}`,
-      fix: 'Check Task Scheduler, then run ezz operator install from an Administrator PowerShell again.',
-    };
+    createError = error?.message ?? String(error);
   } finally {
     try { fs.rmSync(tempXml, { force: true }); } catch { /* temp file */ }
   }
-  if (!created?.success) {
+  if (createError !== null || !created?.success) {
+    const output = createError !== null ? createError : (outputOf(created) || 'schtasks /Create failed');
+    const kept = keepFailedTaskXml({ dataDir, bytes: xmlBytes, log });
+    log(`operator helper task registration failed: ${output}`);
+    if (kept.ok) log(`The generated task XML was kept at ${kept.path}`);
+    else log(`warning: the operator helper task XML could not be kept at ${kept.path}: ${kept.error}`);
+    await rollbackHalfInstall();
     return {
       ok: false,
       code: 'task_create_failed',
-      reason: `could not register the operator helper task: ${firstLine(outputOf(created)) || 'schtasks /Create failed'}`,
-      fix: 'Check Task Scheduler, then run ezz operator install from an Administrator PowerShell again.',
+      reason: `could not register the operator helper task: ${output}. The generated XML was kept at ${kept.path}. Nothing was left behind.`,
+      output,
+      failedXmlPath: kept.path,
+      keptXml: kept.ok,
+      restored: true,
+      fix: `Inspect the Task Scheduler error and the kept XML at ${kept.path} (ezz operator install --dry-run prints the same task definition), fix the cause, then run ezz operator install from an Administrator PowerShell again.`,
     };
   }
 
@@ -751,7 +1055,7 @@ export async function installOperatorHelper({ dataDir, log = () => {}, deps = {}
     version,
     user: operator.name ?? null,
     sid: operator.sid,
-    launchHash: crypto.createHash('sha256').update(xml).digest('hex'),
+    launchHash,
   });
 
   let started = null;
@@ -776,6 +1080,120 @@ export async function installOperatorHelper({ dataDir, log = () => {}, deps = {}
 
   const status = await helperStatus({ dataDir, deps });
   return { ok: true, installed: true, status, version };
+}
+
+/**
+ * The failed-registration XML artifact lives in the data directory's logs
+ * folder (C:\ProgramData\easy-devops\logs in Server mode). It contains no
+ * key, secret or password — only the task definition.
+ */
+function keepFailedTaskXml({ dataDir, bytes, log = () => {} }) {
+  const target = path.join(dataDir, 'logs', 'operator-task-failed.xml');
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, bytes, { mode: 0o600 });
+    return { ok: true, path: target };
+  } catch (error) {
+    const message = error?.message ?? String(error);
+    try { log(`warning: could not keep the failed operator task XML at ${target}: ${message}`); } catch { /* ignore */ }
+    return { ok: false, path: target, error: message };
+  }
+}
+
+/**
+ * `ezz operator install --dry-run`: builds, validates and returns the task
+ * definition and account without creating a key, script, task or record.
+ * Needs no elevation; Windows Server only.
+ */
+export async function dryRunOperatorInstall({ dataDir, deps = {} } = {}) {
+  const windows = valueOrCall(deps.isWindows, isWindows);
+  const server = valueOrCall(deps.isServerMode, isServerMode);
+  if (!windows || !server) {
+    return {
+      ok: false,
+      code: 'unsupported',
+      reason: 'The operator helper is only available on Windows Server in Server mode. Nothing was changed.',
+      fix: 'Use PM2 from your own account (ezz processes) on this machine.',
+    };
+  }
+  let operator = deps.operator;
+  if (!operator) {
+    try {
+      operator = await (deps.resolveOperator ?? resolveOperator)({});
+    } catch {
+      operator = null;
+    }
+  }
+  if (!operator || !isAccountSid(operator.sid)) {
+    return {
+      ok: false,
+      code: 'operator_not_recorded',
+      reason: 'No operator account with a SID is recorded yet, so no task definition can be built.',
+      fix: 'Run ezz service repair from an Administrator PowerShell while signed in as the operator account, then run ezz operator install --dry-run again.',
+    };
+  }
+  const targets = helperLaunchTargets({ dataDir, deps });
+  if (!targets.ok) {
+    return {
+      ok: false,
+      code: 'runtime_missing',
+      reason: targets.reason,
+      fix: 'Run ezz service repair from an Administrator PowerShell to refresh the runtime copy, then run ezz operator install --dry-run again.',
+    };
+  }
+  let xml;
+  try {
+    xml = buildHelperTaskXml({
+      nodeExe: targets.nodeExe,
+      entryScript: targets.entryScript,
+      operatorUserId: operator.name || operator.sid,
+      workingDir: targets.workingDir,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'task_xml_invalid',
+      reason: `could not build the operator helper task XML: ${error?.message ?? error}`,
+      fix: 'Run ezz service repair from an Administrator PowerShell, then try again.',
+    };
+  }
+  const validation = validateHelperTaskXml(xml);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      code: 'task_xml_invalid',
+      reason: `the operator helper task XML failed validation: ${validation.problems.join('; ')}`,
+      problems: validation.problems,
+      xml,
+      fix: 'Report this output; nothing was registered.',
+    };
+  }
+  const bytes = encodeHelperTaskXml(xml);
+  return {
+    ok: true,
+    dryRun: true,
+    valid: true,
+    taskName: HELPER_TASK_NAME,
+    account: {
+      user: operator.name ?? null,
+      sid: operator.sid,
+      userId: operator.name || operator.sid,
+    },
+    launch: {
+      nodeExe: targets.nodeExe,
+      entryScript: targets.entryScript,
+      arguments: `"${targets.entryScript}" _operator-helper`,
+      workingDir: targets.workingDir,
+    },
+    registration: {
+      method: 'schtasks.exe /Create /XML',
+      encoding: 'UTF-16 LE with BOM',
+      declaration: TASK_XML_DECLARATION,
+      byteLength: bytes.length,
+    },
+    xml,
+    note: 'Dry run — nothing was created, registered or changed.',
+  };
 }
 
 async function requireTaskAction(action, dataDir, deps = {}) {
@@ -992,36 +1410,57 @@ export async function refreshOperatorHelper({ dataDir, log = () => {}, deps = {}
       return { ok: false, reason: copied.reason };
     }
 
-    const xml = buildHelperTaskXml({
-      nodeExe: targets.nodeExe,
-      entryScript: targets.entryScript,
-      operatorUserId: operator.name || operator.sid,
-      workingDir: targets.workingDir,
-    });
+    let xml;
+    try {
+      xml = buildHelperTaskXml({
+        nodeExe: targets.nodeExe,
+        entryScript: targets.entryScript,
+        operatorUserId: operator.name || operator.sid,
+        workingDir: targets.workingDir,
+      });
+    } catch (error) {
+      const reason = `could not build the operator helper task XML: ${error?.message ?? error}`;
+      log(`warning: ${reason}`);
+      return { ok: false, reason };
+    }
+    const validation = validateHelperTaskXml(xml);
+    if (!validation.ok) {
+      const reason = `the operator helper task XML failed validation: ${validation.problems.join('; ')}`;
+      log(`warning: ${reason}`);
+      return { ok: false, reason };
+    }
     const xmlHash = crypto.createHash('sha256').update(xml).digest('hex');
+    const xmlBytes = encodeHelperTaskXml(xml);
     const paths = operatorHelperPaths(dataDir);
     const tempXml = path.join(paths.dir, `.operator-helper-${process.pid}-${crypto.randomBytes(4).toString('hex')}.xml`);
     const schtasksTool = systemTool('schtasks.exe');
-    let created;
+    let created = null;
+    let createError = null;
     try {
       fs.mkdirSync(paths.dir, { recursive: true });
-      fs.writeFileSync(tempXml, xml, { mode: 0o600, flag: 'wx' });
+      fs.writeFileSync(tempXml, xmlBytes, { mode: 0o600, flag: 'wx' });
       created = await runFile(
         schtasksTool,
         ['/Create', '/TN', HELPER_TASK_NAME, '/XML', tempXml, '/F'],
         { timeout: 30_000 },
       );
     } catch (error) {
-      const reason = `could not update the operator helper task: ${error?.message ?? error}`;
-      log(`warning: ${reason}`);
-      return { ok: false, reason };
+      createError = error?.message ?? String(error);
     } finally {
       try { fs.rmSync(tempXml, { force: true }); } catch { /* temp file */ }
     }
-    if (!created?.success) {
-      const reason = `could not update the operator helper task: ${firstLine(outputOf(created)) || 'schtasks /Create failed'}`;
-      log(`warning: ${reason}`);
-      return { ok: false, reason };
+    if (createError !== null || !created?.success) {
+      const output = createError !== null ? createError : (outputOf(created) || 'schtasks /Create failed');
+      const kept = keepFailedTaskXml({ dataDir, bytes: xmlBytes, log });
+      log(`warning: could not update the operator helper task: ${output}`);
+      log(kept.ok
+        ? `The generated task XML was kept at ${kept.path}`
+        : `warning: the operator helper task XML could not be kept at ${kept.path}: ${kept.error}`);
+      return {
+        ok: false,
+        reason: `could not update the operator helper task: ${output}. The generated XML was kept at ${kept.path}.`,
+        failedXmlPath: kept.path,
+      };
     }
 
     const launchChanged = record.launchHash !== xmlHash;

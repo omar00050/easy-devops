@@ -79,6 +79,8 @@ import type {
   RenewResult,
   ServiceActionResponse,
   ServiceStatus,
+  ServerFeatureActionResult,
+  ServerFeaturesSnapshot,
   Settings,
   SettingsUpdate,
   SettingsUpdateResult,
@@ -515,6 +517,24 @@ export const api = {
       request<OperatorHelperLogs>('/service/operator-helper/logs', {
         signal,
         query: { lines },
+      }),
+  },
+
+  server: {
+    features: (signal?: AbortSignal) => request<ServerFeaturesSnapshot>('/server/features', { signal }),
+    enableAll: (confirm: boolean) =>
+      request<ServerFeatureActionResult>('/server/features/enable-all', {
+        method: 'POST',
+        body: { confirm },
+        // Elevation refusals are shown in the panel's ElevationCallout, never
+        // the global origin-guard banner.
+        skipAuthEvents: true,
+      }),
+    undo: (confirm: boolean) =>
+      request<ServerFeatureActionResult>('/server/features/undo', {
+        method: 'POST',
+        body: { confirm },
+        skipAuthEvents: true,
       }),
   },
 

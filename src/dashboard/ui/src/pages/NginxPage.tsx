@@ -209,6 +209,11 @@ export function NginxPage() {
   };
 
   const running = Boolean(status?.running);
+  const stateBadge = status?.error
+    ? { tone: 'bad' as const, label: 'Error' }
+    : running
+      ? { tone: 'ok' as const, label: 'Running' }
+      : { tone: 'neutral' as const, label: 'Stopped' };
   const statusReady = status !== null || statusResource.error !== null;
   const logsValue = logs.lines.join('\n');
 
@@ -296,19 +301,17 @@ export function NginxPage() {
                   />
                   <CardBody className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                     <div className="flex items-center gap-3.5">
-                      <div className="relative flex size-11 shrink-0 items-center justify-center rounded-lg border border-line bg-raised">
+                      <div className="flex size-11 shrink-0 items-center justify-center rounded-lg border border-line bg-raised">
                         <Server className="size-5 text-ink" aria-hidden="true" />
-                        <StatusDot
-                          tone={running ? 'ok' : 'bad'}
-                          pulse={running}
-                          className="absolute -right-0.5 -top-0.5 ring-2 ring-surface"
-                        />
                       </div>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h2 className="text-base font-semibold text-ink">
                             {running ? 'nginx is running' : 'nginx is stopped'}
                           </h2>
+                          <Badge tone={stateBadge.tone} dot>
+                            {stateBadge.label}
+                          </Badge>
                           {status?.pid !== null && status?.pid !== undefined && running && (
                             <Badge tone="neutral" className="tabular-nums">
                               pid {status.pid}

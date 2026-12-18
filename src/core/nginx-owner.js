@@ -1071,9 +1071,58 @@ function safeFileStem(name) {
 }
 
 /**
+ * `schtasks.exe /Create /XML` reads the task file as UTF-16 LE with a BOM, so
+ * an exported task XML must be saved that way for a later restore to register.
+ */
+function taskXmlBytes(raw) {
+  let text = String(raw ?? '').replace(/^\uFEFF/, '').trimStart();
+  const declaration = '<?xml version="1.0" encoding="UTF-16"?>';
+  if (/^<\?xml[^>]*\?>/.test(text)) {
+    text = text.replace(/^<\?xml[^>]*\?>/, declaration);
+  } else {
+    text = `${declaration}\n${text}`;
+  }
+  return Buffer.concat([Buffer.from([0xFF, 0xFE]), Buffer.from(text, 'utf16le')]);
+}
+
+/** Where cleanupNginxStartup records what it moved/disabled, for restore. */
+export function startupManifestPath(dataDir) {
+  return path.join(dataDir, 'nginx-backups', 'startup', 'restore-manifest.json');
+}
+
+function manifestKey(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (entry.kind === 'shortcut' || entry.kind === 'script') {
+    return `${entry.kind}:${String(entry.originalPath ?? '').toLowerCase()}`;
+  }
+  return `${entry.kind}:${String(entry.name ?? '').toLowerCase()}`;
+}
+
+function readStartupManifest(dataDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(startupManifestPath(dataDir), 'utf8'));
+    return Array.isArray(parsed?.entries) ? parsed.entries.filter((e) => e && typeof e === 'object') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStartupManifest(dataDir, entries) {
+  const target = startupManifestPath(dataDir);
+  if (entries.length === 0) {
+    try { fs.rmSync(target, { force: true }); } catch { /* nothing to keep */ }
+    return;
+  }
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `${JSON.stringify({ version: 1, at: new Date().toISOString(), entries }, null, 2)}\n`, 'utf8');
+}
+
+/**
  * Moves detected Startup shortcuts/scripts to the backup folder (never
  * deletes) and disables scheduled tasks / services after exporting their XML
- * or service config. Anything that fails is put back.
+ * or service config. Anything that fails is put back. A successful move or
+ * disable is recorded in `<dataDir>/nginx-backups/startup/restore-manifest.json`
+ * so `restoreNginxStartup` can put the 1.4.11 state back.
  */
 export async function cleanupNginxStartup({ confirm = false, entries = null, deps = {} } = {}) {
   const list = Array.isArray(entries)
@@ -1112,6 +1161,17 @@ export async function cleanupNginxStartup({ confirm = false, entries = null, dep
   const restoreSteps = [];
   const moved = [];
   const warnings = [];
+  const addedKeys = [];
+  const manifestPath = startupManifestPath(dataDir);
+  let manifest = readStartupManifest(dataDir);
+
+  const recordManifest = (entry) => {
+    const key = manifestKey(entry);
+    manifest = manifest.filter((existing) => manifestKey(existing) !== key);
+    manifest.push(entry);
+    addedKeys.push(key);
+    writeStartupManifest(dataDir, manifest);
+  };
 
   const failure = async (error, fix) => {
     let restored = true;
@@ -1122,6 +1182,11 @@ export async function cleanupNginxStartup({ confirm = false, entries = null, dep
       } catch {
         restored = false;
       }
+    }
+    if (restored) {
+      const added = new Set(addedKeys);
+      manifest = manifest.filter((entry) => !added.has(manifestKey(entry)));
+      try { writeStartupManifest(dataDir, manifest); } catch { /* keeps the earlier record rather than losing it */ }
     }
     return {
       ok: false,
@@ -1158,6 +1223,12 @@ export async function cleanupNginxStartup({ confirm = false, entries = null, dep
           fsApi.writeFileSync(file, bytes);
           return true;
         });
+        recordManifest({
+          kind: entry.kind,
+          name: base,
+          originalPath: file,
+          backupPath: target,
+        });
       } else if (entry.kind === 'task') {
         const name = entry.name ?? entry.path;
         if (!name) continue;
@@ -1167,7 +1238,7 @@ export async function cleanupNginxStartup({ confirm = false, entries = null, dep
           throw new Error(`Could not export the task ${name}: ${combineOutput(query) || 'schtasks /Query failed'}`);
         }
         const xml = String(query.stdout ?? query.output ?? '');
-        fsApi.writeFileSync(target, xml, 'utf8');
+        fsApi.writeFileSync(target, taskXmlBytes(xml));
         restoreSteps.push(async () => {
           const result = await runFile('schtasks.exe', ['/Create', '/TN', String(name), '/XML', target, '/F']);
           return commandOk(result);
@@ -1177,6 +1248,7 @@ export async function cleanupNginxStartup({ confirm = false, entries = null, dep
           throw new Error(`Could not disable the task ${name}: ${combineOutput(change) || 'schtasks /Change failed'}`);
         }
         moved.push(String(name));
+        recordManifest({ kind: 'task', name: String(name), backupPath: target });
       } else if (entry.kind === 'service') {
         const name = entry.name;
         if (!name) continue;
@@ -1197,6 +1269,7 @@ export async function cleanupNginxStartup({ confirm = false, entries = null, dep
           throw new Error(`Could not disable the service ${name}: ${combineOutput(change) || 'sc.exe config failed'}`);
         }
         moved.push(String(name));
+        recordManifest({ kind: 'service', name: String(name), backupPath: qcFile, originalStart });
       }
     }
   } catch (error) {
@@ -1206,6 +1279,130 @@ export async function cleanupNginxStartup({ confirm = false, entries = null, dep
   return {
     ok: true,
     moved,
+    manifestPath,
+    backupDir,
     ...(warnings.length ? { warnings } : {}),
+  };
+}
+
+/**
+ * Restores the Startup entries recorded by cleanupNginxStartup (files back to
+ * their Startup folders byte-verified; tasks re-created from the exported XML;
+ * services back to their previous start type). Never overwrites a file the
+ * user recreated with different content; failed entries remain in the manifest.
+ */
+export async function restoreNginxStartup({ confirm = false, dataDir: dataDirArg = null, deps = {} } = {}) {
+  const dataDir = dataDirArg ?? deps.dataDir ?? getDataDir();
+  const manifestPath = startupManifestPath(dataDir);
+
+  if (confirm !== true) {
+    const pending = readStartupManifest(dataDir).length;
+    return {
+      ok: false,
+      code: 'needs_confirmation',
+      message: 'The Startup entries moved by cleanup will be restored from the backup folder. Nothing is deleted.',
+      fix: 'Retry with confirm: true (CLI: ezz server enable-all --undo --confirm).',
+      pending,
+    };
+  }
+  const elevated = await checkElevated(deps);
+  if (!elevated) {
+    return {
+      ok: false,
+      code: 'elevation_required',
+      needsElevation: true,
+      command: 'ezz server enable-all --undo --confirm',
+      shell: 'Administrator PowerShell',
+      error: 'Restoring Startup entries, tasks and services needs an Administrator PowerShell.',
+      fix: 'Run "ezz server enable-all --undo --confirm" from an Administrator PowerShell.',
+    };
+  }
+
+  const entries = readStartupManifest(dataDir);
+  if (entries.length === 0) {
+    return {
+      ok: true,
+      restored: [],
+      failed: [],
+      remaining: 0,
+      skipped: true,
+      manifestPath,
+      message: 'No moved nginx Startup entries to restore.',
+    };
+  }
+
+  const runFile = typeof deps.runFile === 'function' ? deps.runFile : defaultRunFile;
+  const restored = [];
+  const failed = [];
+  const remaining = [];
+
+  for (const entry of entries) {
+    const label = entry.name ?? entry.originalPath ?? '(entry)';
+    try {
+      if (entry.kind === 'shortcut' || entry.kind === 'script') {
+        if (!entry.originalPath || !entry.backupPath) {
+          throw new Error(`The manifest entry for ${label} is incomplete.`);
+        }
+        if (!fs.existsSync(entry.backupPath)) {
+          throw new Error(`The backup copy ${entry.backupPath} is missing.`);
+        }
+        const bytes = fs.readFileSync(entry.backupPath);
+        if (fs.existsSync(entry.originalPath)) {
+          const existing = fs.readFileSync(entry.originalPath);
+          if (Buffer.compare(Buffer.from(existing), Buffer.from(bytes)) === 0) {
+            restored.push(entry.originalPath);
+            continue;
+          }
+          throw new Error(`${entry.originalPath} already exists with different content; it was not overwritten.`);
+        }
+        fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
+        fs.writeFileSync(entry.originalPath, bytes, { flag: 'wx' });
+        const written = fs.readFileSync(entry.originalPath);
+        if (Buffer.compare(Buffer.from(written), Buffer.from(bytes)) !== 0) {
+          throw new Error(`Restoring ${entry.originalPath} did not verify.`);
+        }
+        restored.push(entry.originalPath);
+      } else if (entry.kind === 'task') {
+        if (!entry.name || !entry.backupPath) {
+          throw new Error(`The manifest entry for ${label} is incomplete.`);
+        }
+        if (!fs.existsSync(entry.backupPath)) {
+          throw new Error(`The exported task XML ${entry.backupPath} is missing.`);
+        }
+        const result = await runFile('schtasks.exe', ['/Create', '/TN', String(entry.name), '/XML', entry.backupPath, '/F']);
+        if (!commandOk(result)) {
+          throw new Error(`Could not restore the task ${entry.name}: ${combineOutput(result) || 'schtasks /Create failed'}`);
+        }
+        restored.push(String(entry.name));
+      } else if (entry.kind === 'service') {
+        if (!entry.name || !entry.originalStart) {
+          throw new Error(`The manifest entry for ${label} is incomplete.`);
+        }
+        const result = await runFile('sc.exe', ['config', String(entry.name), 'start=', entry.originalStart]);
+        if (!commandOk(result)) {
+          throw new Error(`Could not restore the service ${entry.name}: ${combineOutput(result) || 'sc.exe config failed'}`);
+        }
+        restored.push(String(entry.name));
+      } else {
+        throw new Error(`Unknown Startup entry kind: ${entry.kind}`);
+      }
+    } catch (error) {
+      failed.push({ entry, error: error?.message ?? String(error) });
+      remaining.push(entry);
+    }
+  }
+
+  try { writeStartupManifest(dataDir, remaining); } catch { /* entries keep the earlier record */ }
+
+  return {
+    ok: failed.length === 0,
+    restored,
+    failed,
+    remaining: remaining.length,
+    manifestPath,
+    ...(failed.length > 0 ? {
+      error: `${failed.length} Startup ${failed.length === 1 ? 'entry was' : 'entries were'} not restored: ${failed[0].error}`,
+      fix: 'Check the reported entry and the backup folder, fix the cause, then run ezz server enable-all --undo --confirm again.',
+    } : {}),
   };
 }

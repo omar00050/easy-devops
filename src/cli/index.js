@@ -58,6 +58,8 @@ function parseArgs(argv) {
     'purge', 'yes',
     // 1.4.10 CLI subcommands.
     'json', 'allow-stop', 'all', 'overwrite', 'disable-distro-default', 'confirm',
+    // 1.4.12: operator install --dry-run, server enable-all --undo.
+    'dry-run', 'undo',
     // With `service install`: what to do with an earlier Server-mode install's
     // data in C:\ProgramData\easy-devops when the Server-mode marker is gone.
     'adopt-existing-data', 'set-aside-existing-data',
@@ -131,8 +133,15 @@ Commands:
                     restart, logs, repair
   operator <action> Windows Server operator helper (optional): runs PM2, npm
                     and git for the service and relays nginx control to it.
-                    Actions: status, install, start, stop, restart, logs,
-                    uninstall (install/uninstall need an Administrator PowerShell)
+                    Actions: status, install [--dry-run], start, stop, restart,
+                    logs, uninstall (install/uninstall need an Administrator PowerShell;
+                    --dry-run validates and prints the task XML without changes)
+  server <action>   Windows Server features (not needed on Linux/Personal).
+                    Actions: status (each feature on/off),
+                    enable-all [--undo] [--confirm] (operator helper,
+                    service-owned nginx with start at boot, nginx owner fix,
+                    and Startup cleanup — steps run independently; --undo
+                    restores the 1.4.11 state; --yes never confirms)
   runtime <action>  The Node runtime the service is pinned to.
                     Actions: status, update
   update            Update Easy DevOps itself, then restart the service.
@@ -209,7 +218,14 @@ Options:
   --lines N         With "deploy logs" or "processes logs": number of lines.
   --confirm         With "nginx owner-fix|startup-cleanup" or "nginx conflicts
                     resolve" (and "ssl take-over"): confirm the action instead
-                    of being asked. Never implied by --yes.
+                    of being asked. With "server enable-all": confirm enabling
+                    or --undo. Never implied by --yes.
+  --undo            With "server enable-all": undo every Windows Server
+                    feature and restore the 1.4.11 state (restores moved
+                    Startup entries, turns the nginx settings off, uninstalls
+                    the operator helper).
+  --dry-run         With "operator install": validate and print the task XML
+                    and account without registering or changing anything.
   --adopt-existing-data
   --set-aside-existing-data
                     With "service install", when C:\ProgramData\easy-devops
@@ -537,7 +553,7 @@ try {
     }
     const { runDashboard } = await import('./dash.js');
     await runDashboard();
-  } else if (['domains', 'ssl', 'nginx', 'deploy', 'processes', 'notifications', 'operator'].includes(command)) {
+  } else if (['domains', 'ssl', 'nginx', 'deploy', 'processes', 'notifications', 'operator', 'server'].includes(command)) {
     const { runCommand } = await import('./commands/index.js');
     process.exit(await runCommand(command, args, {
       flags,

@@ -17,6 +17,7 @@ import hubRouter from './routes/hub.js';
 import processesRouter from './routes/processes.js';
 import deploymentsRouter from './routes/deployments.js';
 import updateRouter from './routes/update.js';
+import serverRouter from './routes/server.js';
 import { ensureCode as ensureSetupCode, describe as describeSetupCode } from '../core/setupCode.js';
 import { warmProbes } from './controllers/processesController.js';
 import { stopSslController } from './controllers/sslController.js';
@@ -194,6 +195,7 @@ app.use('/api/hub', hubRouter);
 app.use('/api', processesRouter);
 app.use('/api/deployments', deploymentsRouter);
 app.use('/api', updateRouter);
+app.use('/api/server', serverRouter);
 
 /**
  * True for a build asset whose NAME carries a content hash.

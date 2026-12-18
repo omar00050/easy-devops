@@ -80,6 +80,9 @@ import type {
   PermissionMap,
   ProcessAction,
   ProcessesResponse,
+  ServerFeaturePlan,
+  ServerFeaturesSnapshot,
+  ServerFeaturesState,
   ServerNameConflict,
   ServiceAction,
   ServiceOperatorHelper,
@@ -193,6 +196,7 @@ interface MockState {
   accessLog: string[];
   processes: ProcessesResponse;
   service: ServiceStatus;
+  serverFeatures: ServerFeaturesSnapshot;
   /** `service-pending`: /service stays pending until this moment, so the
    *  first (StrictMode-doubled) reads all see the unfinished-probe shape. */
   pendingUntil: number | null;
@@ -294,6 +298,190 @@ function unsupportedOperatorHelper(): ServiceOperatorHelper {
     lastError: null,
     fix: null,
     text: 'The operator helper is only for Windows Server installs.',
+  };
+}
+
+/** 1.4.12 Part C: Windows Server features snapshot (all on by default in the mock). */
+function createServerFeaturesSnapshot(on: boolean): ServerFeaturesSnapshot {
+  const features: ServerFeaturesState = on
+    ? {
+        operatorHelper: {
+          on: true,
+          state: 'running',
+          installed: true,
+          running: true,
+          version: '1.4.12',
+          expectedVersion: '1.4.12',
+          lastError: null,
+          text: 'on — running (v1.4.12)',
+          fix: null,
+        },
+        nginxManagedByService: { on: true, text: 'on' },
+        nginxStartWithService: { on: true, effective: true, text: 'on' },
+        nginxOwner: {
+          on: true,
+          running: true,
+          owner: 'service',
+          ownerName: 'NT SERVICE\\EasyDevOps',
+          isService: true,
+          text: 'on — owned by NT SERVICE\\EasyDevOps',
+          fix: null,
+        },
+        startupEntries: {
+          on: true,
+          count: 0,
+          moved: 0,
+          entries: [],
+          text: 'on — no nginx Startup entries found',
+          fix: null,
+        },
+      }
+    : {
+        operatorHelper: {
+          on: false,
+          state: 'not_installed',
+          installed: false,
+          running: false,
+          version: null,
+          expectedVersion: '1.4.12',
+          lastError: null,
+          text: 'off — not installed',
+          fix: 'Run ezz operator install from an Administrator PowerShell.',
+        },
+        nginxManagedByService: { on: false, text: 'off — only the service controls nginx' },
+        nginxStartWithService: { on: false, effective: false, text: 'off' },
+        nginxOwner: {
+          on: false,
+          running: true,
+          owner: 'user',
+          ownerName: 'OPS\\deploy',
+          isService: false,
+          text: 'off — running as OPS\\deploy, not the service',
+          fix: 'Run ezz server enable-all --confirm from an Administrator PowerShell to move nginx under the service.',
+        },
+        startupEntries: {
+          on: true,
+          count: 0,
+          moved: 0,
+          entries: [],
+          text: 'on — no nginx Startup entries found',
+          fix: null,
+        },
+      };
+
+  const lines = [
+    `  Operator helper: ${features.operatorHelper.text}`,
+    `  nginx is managed by the service: ${features.nginxManagedByService.on ? 'on' : 'off'}`,
+    `  Start nginx with the service: ${features.nginxStartWithService.on ? 'on' : 'off'}`,
+    `  nginx owner: ${features.nginxOwner.text}`,
+    `  nginx Startup entries: ${features.startupEntries.text}`,
+    on
+      ? 'All Windows Server features are on.'
+      : 'Not all Windows Server features are on — run ezz server enable-all --confirm from an Administrator PowerShell.',
+  ];
+
+  const plan = (undo: boolean): ServerFeaturePlan => {
+    const steps = undo
+      ? [
+          {
+            id: 'startup-restore',
+            title: 'Restore the moved nginx Startup entries from the backup folder',
+            willRun: false,
+            detail: 'No moved Startup entries to restore.',
+          },
+          {
+            id: 'nginx-owner-restore',
+            title: 'Hand nginx back to your account — sites down a few seconds',
+            willRun: on,
+            detail: on
+              ? 'nginx will be stopped for a few seconds and started directly by your administrator account.'
+              : 'nginx is not running under the service; nothing to hand back.',
+          },
+          {
+            id: 'nginx-settings',
+            title: 'Turn off "nginx is managed by the service" and "Start nginx with the service"',
+            willRun: on,
+            detail: on
+              ? 'Both settings are turned off; the service stops controlling nginx.'
+              : 'Both settings are already off.',
+          },
+          {
+            id: 'operator-helper',
+            title: 'Uninstall the operator helper',
+            willRun: on,
+            detail: on
+              ? 'Ends and deletes the task and removes the helper key and script; PM2 apps, nginx and certificates are untouched.'
+              : 'The operator helper is not installed.',
+          },
+        ]
+      : [
+          {
+            id: 'operator-helper',
+            title: 'Install and start the operator helper',
+            willRun: !on,
+            detail: on
+              ? 'Already on — running (v1.4.12).'
+              : 'Creates the locked-down pipe host task and key; the helper runs as your account with least privilege.',
+          },
+          {
+            id: 'nginx-settings',
+            title: 'Turn on "nginx is managed by the service" and "Start nginx with the service"',
+            willRun: !on,
+            detail: on ? 'Already on.' : 'Lets the background service control nginx and start it at boot.',
+          },
+          {
+            id: 'nginx-owner',
+            title: 'Move nginx under the Easy DevOps service — sites down a few seconds',
+            willRun: !on,
+            detail: on
+              ? 'Already owned by the service.'
+              : 'Currently running as OPS\\deploy; nginx will be stopped for a few seconds while it is moved.',
+          },
+          {
+            id: 'startup-cleanup',
+            title: 'Move nginx Startup shortcuts/scripts into the backup folder (never deleted)',
+            willRun: false,
+            detail: 'No nginx Startup entries found.',
+          },
+        ];
+    const heading = undo
+      ? 'Undo all Windows Server features (restore the 1.4.11 state):'
+      : 'Enable all Windows Server features:';
+    const planLines = [heading];
+    for (const step of steps) {
+      planLines.push(`  [${step.willRun ? 'run' : 'skip'}] ${step.title}`);
+      if (step.detail) planLines.push(`         ${step.detail}`);
+    }
+    const willRun = steps.filter((step) => step.willRun).length;
+    if (willRun === 0) {
+      planLines.push(
+        undo ? 'Nothing to undo — every feature is already off.' : 'Everything is already on.'
+      );
+    } else {
+      planLines.push('Steps run independently; a failed step never undoes or blocks the others.');
+    }
+    return {
+      action: undo ? 'undo' : 'enableAll',
+      supported: true,
+      steps,
+      lines: planLines,
+      summary: planLines.join('\n'),
+      willRun,
+    };
+  };
+
+  return {
+    ok: true,
+    supported: true,
+    needed: true,
+    platform: 'windows',
+    serverMode: true,
+    features,
+    allOn: on,
+    capabilities: { enableAll: true, undo: true },
+    text: `Windows Server features:\n${lines.join('\n')}`,
+    lines,
+    plans: { enableAll: plan(false), undo: plan(true) },
   };
 }
 
@@ -671,6 +859,7 @@ function createState(scenario: MockScenario): MockState {
     accessLog: seedAccessLog(),
     processes: { ...seedProcesses(), apps },
     service,
+    serverFeatures: createServerFeaturesSnapshot(true),
     pendingUntil: scenario === 'service-pending' ? Date.now() + 1_200 : null,
     settings: {
       ...settings,
@@ -746,6 +935,7 @@ function getState(): MockState {
         parsed.settings.nginxManagedByService ??= false;
         parsed.settings.nginxStartWithService ??= false;
         parsed.service ??= serviceForScenario(scenario);
+        parsed.serverFeatures ??= createServerFeaturesSnapshot(true);
         parsed.nginxOwner ??= parsed.service.nginxOwner ?? seedUnsupportedNginxOwner();
         parsed.pendingNginxApply ??= null;
         parsed.conflicts ??= seedConflicts();
@@ -2820,6 +3010,93 @@ function handle(
       action,
       output: `service ${action}: ok`,
       backgroundService: clone(s.service.backgroundService),
+    };
+  }
+
+  // ── Windows Server features (1.4.12 Part C) ─────────────────────────────
+  if (path === '/server/features' && method === 'GET') return s.serverFeatures;
+
+  const serverFeatureAction = /^\/server\/features\/(enable-all|undo)$/.exec(path);
+  if (serverFeatureAction && method === 'POST') {
+    const undo = serverFeatureAction[1] === 'undo';
+    const action = undo ? 'undo' : 'enableAll';
+    const plan = undo ? s.serverFeatures.plans.undo : s.serverFeatures.plans.enableAll;
+
+    if (data.confirm !== undefined && typeof data.confirm !== 'boolean') {
+      fail(400, 'bad_request', {
+        ok: false,
+        code: 'bad_request',
+        action,
+        error: 'confirm must be true or false.',
+        fix: 'Send { "confirm": true } after showing the summary.',
+      });
+    }
+    if (data.confirm !== true) {
+      fail(400, 'needs_confirmation', {
+        ok: false,
+        supported: true,
+        code: 'needs_confirmation',
+        action,
+        message: undo
+          ? 'Undo all Windows Server features? Review the summary and confirm.'
+          : 'Enable all Windows Server features? Review the summary and confirm.',
+        fix: `Run ezz server enable-all${undo ? ' --undo' : ''} --confirm from an Administrator PowerShell.`,
+        summary: plan.summary,
+        steps: plan.steps,
+        willRun: plan.willRun,
+        status: clone(s.serverFeatures),
+      });
+    }
+
+    const steps = plan.steps.map((entry) => {
+      if (!entry.willRun) {
+        return {
+          id: entry.id,
+          title: entry.title,
+          status: 'skipped' as const,
+          message: entry.detail || 'Already in the requested state.',
+          fix: null,
+        };
+      }
+      let message = 'Done.';
+      if (!undo && entry.id === 'operator-helper') {
+        message = 'Installed and running (v1.4.12).';
+      } else if (!undo && entry.id === 'nginx-settings') {
+        message = 'Both settings are on.';
+      } else if (!undo && entry.id === 'nginx-owner') {
+        message = 'nginx is now owned by the service (NT SERVICE\\EasyDevOps).';
+      } else if (undo && entry.id === 'nginx-owner-restore') {
+        message = 'nginx was handed back to your account and is running.';
+      } else if (undo && entry.id === 'nginx-settings') {
+        message = 'Both settings are off.';
+      } else if (undo && entry.id === 'operator-helper') {
+        message = 'The operator helper was uninstalled.';
+      }
+      return {
+        id: entry.id,
+        title: entry.title,
+        status: 'ok' as const,
+        message,
+        fix: null,
+      };
+    });
+
+    const nextOn = !undo;
+    s.settings.nginxManagedByService = nextOn;
+    s.settings.nginxStartWithService = nextOn;
+    s.service.operatorHelper = nextOn ? runningOperatorHelper('1.4.12') : notInstalledOperatorHelper();
+    s.serverFeatures = createServerFeaturesSnapshot(nextOn);
+    const { plans: _plans, ...status } = s.serverFeatures;
+    persist();
+    return {
+      ok: true,
+      supported: true,
+      needed: true,
+      action,
+      steps,
+      failed: 0,
+      summary: plan.summary,
+      status,
     };
   }
 
