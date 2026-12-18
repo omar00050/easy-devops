@@ -74,6 +74,8 @@ import {
   remainingStageMs,
   runUninstallStage,
 } from './stageTimeout.js';
+import { suspendOperatorHelper, resumeOperatorHelper } from './helperControl.js';
+import { invalidateServiceIdentity } from './identity.js';
 
 /** Where the wrapper, its config and its logs live. Admin-writable only. */
 export function binDir() {
@@ -366,8 +368,8 @@ export function elevationMessage(command = 'ezz service install') {
     '',
     `  ${command}`,
     '',
-    'You will not be asked for a password: the service runs as the virtual',
-    'account NT SERVICE\\EasyDevOps, which Windows manages itself.',
+    'You will not be asked for a password: the service definition names a',
+    `service account (${SERVICE_ACCOUNT}) that Windows manages itself.`,
     `More: ${TROUBLESHOOTING_URL}#uac-unknown-publisher`,
   ].join('\n');
 }
@@ -707,7 +709,25 @@ async function removeObsoleteServiceFiles({
  *                     registrationFailed?: boolean, failedStep?: string,
  *                     installProgress?: Object|null }>}
  */
-export async function install({
+export async function install(options = {}) {
+  const dataDir = options?.dataDir;
+  try {
+    return await installCore(options);
+  } finally {
+    invalidateServiceIdentity();
+    if (dataDir) {
+      try {
+        await resumeOperatorHelper({
+          dataDir,
+          log: options?.log ?? (() => {}),
+          deps: options?.deps?.helperControlDeps ?? {},
+        });
+      } catch { /* the install result is what matters */ }
+    }
+  }
+}
+
+async function installCore({
   dataDir,
   appRoot,
   config = {},
@@ -868,6 +888,15 @@ export async function install({
     if (!released.ok) {
       return fail('runtime', `the service could not be stopped before its runtime was replaced: ${released.reason}\n`
         + 'Stop it with ezz service stop (or restart Windows), then run ezz service install again.');
+    }
+    const helperSuspended = await (deps.suspendOperatorHelper ?? suspendOperatorHelper)({
+      dataDir,
+      log,
+      deps: deps.helperControlDeps ?? {},
+    });
+    if (helperSuspended?.ok === false) {
+      return fail('runtime', `the operator helper could not be stopped before its runtime was replaced: ${helperSuspended?.reason ?? 'unknown error'}\n`
+        + 'Run ezz operator stop from an Administrator PowerShell, then run ezz service install again.');
     }
     const prepared = await (deps.prepareProtectedDir ?? prepareProtectedDir)({
       dir: runtimeDir(dataDir),
@@ -1229,7 +1258,15 @@ export async function install({
  * uninstall flow (decision 5), because the ProgramData directory holds the
  * live data and silently relocating it would be a surprise.
  */
-export async function uninstall({
+export async function uninstall(options = {}) {
+  try {
+    return await uninstallCore(options);
+  } finally {
+    invalidateServiceIdentity();
+  }
+}
+
+async function uninstallCore({
   dataDir,
   config = {},
   operator = null,
@@ -1238,6 +1275,7 @@ export async function uninstall({
   run = shellRun,
   runFile = shellRunFile,
   stageTimeoutMs = UNINSTALL_STAGE_TIMEOUT_MS,
+  deps = {},
 } = {}) {
   if (!isWindows) return { ok: false, reason: 'Server mode is Windows-only' };
 
@@ -1356,6 +1394,22 @@ export async function uninstall({
       }
     } else {
       notes.push('no service was registered, so there was nothing to stop or unregister');
+    }
+
+    if (dataDir) {
+      const helperStopped = await (deps.suspendOperatorHelper ?? suspendOperatorHelper)({
+        dataDir,
+        log,
+        remember: false,
+        deps: deps.helperControlDeps ?? {},
+      });
+      if (helperStopped?.ok === false) {
+        throw new Error(`the operator helper could not be stopped before its runtime was removed: ${helperStopped?.reason ?? 'unknown error'}. `
+          + 'Run ezz operator stop from an Administrator PowerShell, then run ezz service uninstall again.');
+      }
+      if (helperStopped?.wasRunning === true) {
+        notes.push('The operator helper was running; it was stopped and left stopped because the runtime copy was removed. After reinstalling the service, run ezz operator install from an Administrator PowerShell to start it again.');
+      }
     }
 
     if (operator?.sid) {
@@ -1681,7 +1735,7 @@ function recoveryAsSystem({ dataDir, roots }) {
     lines.push(`  icacls "${path.win32.join(dir, '*')}" /setowner *S-1-5-32-544 /T /C /L /Q`);
     lines.push(`  icacls "${path.win32.join(dir, '*')}" /reset /T /C /L /Q`);
     lines.push(`  icacls "${dir}" /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F `
-      + `*S-1-5-32-545:(OI)(CI)RX "NT SERVICE\\EasyDevOps:(OI)(CI)RX" /L /Q`);
+      + `*S-1-5-32-545:(OI)(CI)RX "${SERVICE_ACCOUNT}:(OI)(CI)RX" /L /Q`);
     lines.push(`  icacls "${dir}" /inheritance:r /L /Q`);
     lines.push(`  icacls "${path.win32.join(dir, '*')}" /reset /T /C /L /Q`);
   }
@@ -2326,7 +2380,25 @@ export function readLogs({
  * empty, copy, prove the copy runs, verify it ONCE, then grants, then start.
  * Any failure after the stop puts the previous copy back and starts it again.
  */
-export async function repair({
+export async function repair(options = {}) {
+  const dataDir = options?.dataDir;
+  try {
+    return await repairCore(options);
+  } finally {
+    invalidateServiceIdentity();
+    if (dataDir) {
+      try {
+        await resumeOperatorHelper({
+          dataDir,
+          log: options?.log ?? (() => {}),
+          deps: options?.deps?.helperControlDeps ?? {},
+        });
+      } catch { /* the repair result is what matters */ }
+    }
+  }
+}
+
+async function repairCore({
   dataDir,
   appRoot,
   config = {},
@@ -2392,6 +2464,21 @@ export async function repair({
     const alive = await waitForStart();
     return alive.alive ? { ok: true } : { ok: false, reason: 'the daemon did not report in' };
   };
+
+  const helperSuspended = await (deps.suspendOperatorHelper ?? suspendOperatorHelper)({
+    dataDir,
+    log,
+    deps: deps.helperControlDeps ?? {},
+  });
+  if (helperSuspended?.ok === false) {
+    const back = await startAgain();
+    return {
+      ok: false,
+      reason: `the operator helper could not be stopped before the runtime copy is replaced: ${helperSuspended?.reason ?? 'unknown error'}. `
+        + (back.ok ? 'The service was started again.' : `The service did not start again: ${back.reason}`)
+        + '\nRun ezz operator stop from an Administrator PowerShell, then run ezz service repair again.',
+    };
+  }
 
   let previousXml;
   try { previousXml = fs.readFileSync(serviceXmlPath()); } catch (error) {

@@ -14,18 +14,28 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 
 import { connectHelper } from './client.js';
 import { HELPER_PIPE_PATH } from './protocol.js';
 import { helperKeyPath } from '../service/operatorHelper.js';
+import { helperProcessPaths } from '../service/helperControl.js';
 import { packageVersion as helperPackageVersion } from './run.js';
+import { getDataDir } from '../platform.js';
 
 const INFO_CACHE_MS = 10_000;
 const RECONNECT_BASE_MS = 2_000;
 const RECONNECT_MAX_MS = 30_000;
+const STATUS_FRESH_MS = 30_000;
 
 let singleton = null;
 let singletonInjected = false;
+let activeLog = null;
+
+/** Sets the logger the persistent helper channel writes connect attempts to. */
+export function setServiceHelperLog(log) {
+  activeLog = typeof log === 'function' ? log : null;
+}
 
 function versionOf(deps = {}) {
   try {
@@ -54,6 +64,11 @@ function createServiceHelper({ deps = {} } = {}) {
   const getDataDir = deps.getDataDir;
   let dataDirValue = deps.dataDir ?? null;
   const now = () => (typeof deps.now === 'function' ? deps.now() : Date.now());
+  const logLine = (line) => {
+    const writer = typeof deps.log === 'function' ? deps.log : activeLog;
+    if (typeof writer !== 'function') return;
+    try { writer(`[operator-helper] ${line}`); } catch { /* logging cannot break the channel */ }
+  };
 
   let connection = null;
   let connecting = null;
@@ -142,12 +157,14 @@ function createServiceHelper({ deps = {} } = {}) {
         if (connection === conn) {
           connection = null;
           infoOk = false;
+          logLine('service connection closed; reconnecting.');
           scheduleReconnect();
         }
       }).catch(() => {
         if (connection === conn) {
           connection = null;
           infoOk = false;
+          logLine('service connection closed; reconnecting.');
           scheduleReconnect();
         }
       });
@@ -185,14 +202,17 @@ function createServiceHelper({ deps = {} } = {}) {
           });
         }
         if (result?.ok === true) {
+          logLine(`service connect: authenticated with operator helper v${result.helperVersion ?? version}.`);
           handleReady(result);
           return result;
         }
         failState(result);
+        logLine(`service connect failed: ${result?.code ?? 'helper_unreachable'}${result?.message ? ` - ${result.message}` : ''}`);
         scheduleReconnect();
         return null;
       } catch (error) {
         failState(failure('helper_unreachable', error?.message ?? String(error), helperFixForCode('helper_unreachable')));
+        logLine(`service connect failed: ${error?.message ?? error}`);
         scheduleReconnect();
         return null;
       } finally {
@@ -346,6 +366,92 @@ export function helperAvailable({ deps = {} } = {}) {
   } catch {
     return false;
   }
+}
+
+function reasonFromCode(code, lastError) {
+  if (code === 'version_mismatch') return lastError || 'helper version mismatch';
+  if (code === 'helper_access_denied') return 'the helper pipe refused this account (helper_access_denied)';
+  if (code === 'helper_closed') return 'the pipe host closed the connection before the handshake finished (helper_closed)';
+  if (code === 'helper_timeout') return 'the helper did not answer in time (helper_timeout)';
+  if (code === 'auth_failed') return 'the helper rejected the service handshake (auth_failed)';
+  if (code === 'key_missing') return 'the helper key could not be read (key_missing)';
+  if (lastError) return lastError;
+  if (code) return code;
+  return null;
+}
+
+/**
+ * Why the service is not connected to the helper, synchronously, for the PM2
+ * refusal. `running: true` means the helper itself is up (fresh status.json
+ * with pipeReady, or a connected controller that is not usable) and only the
+ * service channel is missing — the refusal then says so with `reason` instead
+ * of telling the user to install the helper.
+ *
+ * @param {{ dataDir?: string, deps?: Object }} [opts]
+ * @returns {{ running: boolean, reason: string|null }}
+ */
+export function helperConnectionFailure({ dataDir = null, deps = {} } = {}) {
+  if (deps.helperConnectionFailure !== undefined) {
+    try {
+      const given = typeof deps.helperConnectionFailure === 'function'
+        ? deps.helperConnectionFailure({ dataDir, deps })
+        : deps.helperConnectionFailure;
+      if (given && typeof given === 'object') {
+        return { running: given.running === true, reason: typeof given.reason === 'string' ? given.reason : null };
+      }
+    } catch { /* fall through */ }
+  }
+  let controllerState = null;
+  try {
+    controllerState = typeof deps.controllerState === 'function'
+      ? deps.controllerState()
+      : (deps.controller?.state?.() ?? singleton?.state?.() ?? null);
+  } catch {
+    controllerState = null;
+  }
+  const controllerReason = controllerState && controllerState.available !== true
+    ? reasonFromCode(controllerState.lastCode ?? controllerState.code, controllerState.lastError)
+    : null;
+
+  let dir = dataDir ?? deps.dataDir ?? null;
+  if (!dir) {
+    try { dir = getDataDir(); } catch { dir = null; }
+  }
+  let status = null;
+  if (typeof deps.readHelperStatus === 'function') {
+    try { status = deps.readHelperStatus({ dataDir: dir }); } catch { status = null; }
+  } else if (dir) {
+    try {
+      const raw = fs.readFileSync(helperProcessPaths(dir).statusPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      status = parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      status = null;
+    }
+  }
+  let fresh = false;
+  if (status && typeof status.at === 'string') {
+    const at = Date.parse(status.at);
+    const freshMs = Number.isFinite(deps.freshMs) ? deps.freshMs : STATUS_FRESH_MS;
+    fresh = Number.isFinite(at) && (Date.now() - at) <= freshMs;
+  }
+
+  if (controllerState?.connected === true) {
+    return {
+      running: true,
+      reason: controllerReason || 'the service channel is not answering yet',
+    };
+  }
+  if (status && fresh && status.pipeReady === true) {
+    const statusReason = typeof status.serviceReason === 'string' && status.serviceReason
+      ? status.serviceReason
+      : (typeof status.lastError === 'string' && status.lastError ? status.lastError : null);
+    return {
+      running: true,
+      reason: statusReason || controllerReason || 'the service has not authenticated with the helper yet',
+    };
+  }
+  return { running: false, reason: null };
 }
 
 /**

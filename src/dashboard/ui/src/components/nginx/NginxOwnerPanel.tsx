@@ -248,7 +248,7 @@ export function NginxOwnerPanel({
   const ownerSummary = !running
     ? 'nginx is not running'
     : service
-      ? `${owner.ownerName ?? 'NT SERVICE\\EasyDevOps'} (the Easy DevOps service)`
+      ? `${owner.ownerName ?? 'the Easy DevOps service'} (the Easy DevOps service)`
       : `${owner.ownerName ?? owner.owner ?? 'another account'} — not the Easy DevOps service`;
   const entries = Array.isArray(owner.startupEntries) ? owner.startupEntries : [];
 

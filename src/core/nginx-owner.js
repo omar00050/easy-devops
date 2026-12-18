@@ -33,6 +33,12 @@ import {
 import { run as defaultRun, runFile as defaultRunFile } from './shell.js';
 import { requestNginxControl, packageVersion } from './helper/client.js';
 import { OPERATOR_NGINX_COMMANDS } from './helper/protocol.js';
+import {
+  getServiceIdentity,
+  getServiceIdentitySync,
+  serviceAccountLabel,
+  accountsEqual,
+} from './service/identity.js';
 
 const ACTIONS = Object.freeze(['start', 'stop', 'restart', 'reload', 'test']);
 
@@ -96,12 +102,15 @@ const DESCRIBED_RE = /is owned by .*not the Easy DevOps service/;
  * @param {string|Object|null} [owner]
  * @returns {string|null}
  */
-export function describeNginxAccessDenied(output, owner = null) {
+export function describeNginxAccessDenied(output, owner = null, { serviceAccount = null } = {}) {
   const text = String(output ?? '');
   if (!ACCESS_DENIED_RE.test(text)) return null;
   if (DESCRIBED_RE.test(text) && /one-click owner fix/.test(text)) return text;
   const ownerName = extractOwnerName(owner);
-  return `nginx reload failed: Access is denied (OpenEvent). nginx is owned by ${ownerName}, not the Easy DevOps service (NT SERVICE\\EasyDevOps), so the service cannot signal it. Fix: turn on "nginx is managed by the service" (Settings → Service) and use the one-click owner fix (ezz nginx owner-fix from an Administrator PowerShell), or reload from the account that started nginx.`;
+  const account = typeof serviceAccount === 'string' && serviceAccount.trim()
+    ? serviceAccount.trim()
+    : serviceAccountLabel(getServiceIdentitySync({}), 'the Easy DevOps service');
+  return `nginx reload failed: Access is denied (OpenEvent). nginx is owned by ${ownerName}, not the Easy DevOps service (${account}), so the service cannot signal it. Fix: turn on "nginx is managed by the service" (Settings → Service) and use the one-click owner fix (ezz nginx owner-fix from an Administrator PowerShell), or reload from the account that started nginx.`;
 }
 
 function reportableOwner(owner) {
@@ -172,17 +181,49 @@ function normalizeProcessRows(value) {
   return data.filter((row) => row && typeof row === 'object');
 }
 
-function classifyProcessOwner(raw) {
+function classifyProcessOwner(raw, identity = null) {
   const name = typeof raw === 'string' ? raw.trim() : '';
   if (!name) return { owner: 'user', ownerName: 'another account' };
-  const lower = name.toLowerCase();
-  if (lower === 'nt service\\easydevops') {
-    return { owner: 'service', ownerName: 'NT SERVICE\\EasyDevOps' };
+  const serviceAccount = identity?.account ?? null;
+  if (serviceAccount && accountsEqual(name, serviceAccount)) {
+    return { owner: 'service', ownerName: name };
   }
-  if (lower === 'nt authority\\system' || lower === 'system') {
+  const lower = name.toLowerCase();
+  if (lower === 'nt authority\\system' || lower === 'system' || lower === 'localsystem') {
     return { owner: 'system', ownerName: name };
   }
   return { owner: 'user', ownerName: name };
+}
+
+function identityDepsOf(deps = {}) {
+  const picked = {};
+  for (const key of [
+    'isWindows', 'serviceIdentity', 'identityDeps', 'programData', 'xmlPath', 'fs',
+    'queryServiceAccount', 'currentToken', 'account', 'serviceProcess',
+    'underServiceManager', 'resolveSid',
+  ]) {
+    if (deps && Object.prototype.hasOwnProperty.call(deps, key)) picked[key] = deps[key];
+  }
+  if (picked.identityDeps && typeof picked.identityDeps === 'object') {
+    return { ...picked.identityDeps, ...picked };
+  }
+  return picked;
+}
+
+async function resolveNginxIdentity(deps = {}) {
+  if (deps.serviceIdentity && typeof deps.serviceIdentity === 'object') return deps.serviceIdentity;
+  const windows = deps.isWindows ?? isWindows;
+  const server = deps.isServerMode !== undefined ? boolOrCall(deps.isServerMode) : isServerMode();
+  // Windows Personal has no Easy DevOps service to ask about: do not spawn a
+  // service query there (unchanged Personal behaviour).
+  if (!windows || !server) {
+    return getServiceIdentitySync({ deps: { isWindows: windows } });
+  }
+  try {
+    return await getServiceIdentity({ dataDir: deps.dataDir, deps: identityDepsOf(deps) });
+  } catch {
+    return getServiceIdentitySync({ deps: { isWindows: windows } });
+  }
 }
 
 async function readDirSafe(fsApi, dir) {
@@ -417,6 +458,8 @@ export async function detectNginxOwner({ deps = {} } = {}) {
   };
   if (!windows) return empty;
 
+  const identity = await resolveNginxIdentity(deps);
+
   let processes = [];
   try {
     processes = await queryProcesses(deps);
@@ -428,7 +471,7 @@ export async function detectNginxOwner({ deps = {} } = {}) {
     const pid = Number(row.ProcessId ?? row.pid ?? row.processId);
     if (Number.isFinite(pid) && pid > 0 && !pids.includes(pid)) pids.push(pid);
     const rawOwner = row.Owner ?? row.owner ?? row.ownerName ?? row.User ?? row.user ?? null;
-    classified.push(classifyProcessOwner(rawOwner));
+    classified.push(classifyProcessOwner(rawOwner, identity));
   }
 
   let owner = 'none';
@@ -479,7 +522,9 @@ export function nginxOwnerStatusText(owner) {
   if (!owner || owner.running === false || owner.owner === 'none' || (!owner.running && !owner.owner)) {
     lines.push('Nginx owner: not running');
   } else if (owner.owner === 'service' || owner.isService === true) {
-    lines.push(`Nginx owner: ${owner.ownerName || 'NT SERVICE\\EasyDevOps'}`);
+    const account = owner.ownerName
+      || serviceAccountLabel(getServiceIdentitySync({}), 'the service account');
+    lines.push(`Nginx owner: ${account}`);
   } else {
     const fix = owner.fix ? ` — ${owner.fix}` : '';
     lines.push(`Nginx owner: ${owner.ownerName ?? 'another account'} (not the service${fix})`);
@@ -711,7 +756,10 @@ export async function describeNginxAccessDeniedFor(output, { deps = {}, owner = 
   if (DESCRIBED_RE.test(text) && /one-click owner fix/.test(text)) return text;
   let resolved = owner;
   if (resolved === null || resolved === undefined) resolved = await resolveOwnerForDiagnosis(deps, owner);
-  return describeNginxAccessDenied(text, resolved);
+  const identity = await resolveNginxIdentity(deps);
+  return describeNginxAccessDenied(text, resolved, {
+    serviceAccount: identity?.account ?? null,
+  });
 }
 
 function detectionDepsOf(deps = {}) {
@@ -719,6 +767,7 @@ function detectionDepsOf(deps = {}) {
   for (const key of [
     'isWindows', 'queryProcesses', 'queryStartupTasks', 'startupFolders',
     'startupEntries', 'fs', 'programData', 'usersRoot', 'runFile',
+    'serviceIdentity', 'identityDeps',
   ]) {
     if (deps && Object.prototype.hasOwnProperty.call(deps, key)) picked[key] = deps[key];
   }
@@ -807,7 +856,9 @@ export async function handleServiceNginxRequest({
 
   if (ACCESS_DENIED_RE.test(output) || ACCESS_DENIED_RE.test(String(result?.stderr ?? ''))) {
     const owner = await resolveServiceNginxOwnerForDiagnosis(deps);
-    const described = describeNginxAccessDenied(output || String(result?.stderr ?? ''), owner);
+    const rawOutput = output || String(result?.stderr ?? '');
+    const described = await describeNginxAccessDeniedFor(rawOutput, { deps, owner })
+      ?? describeNginxAccessDenied(rawOutput, owner);
     if (described) output = described;
   }
   return { ok: false, code: 'command_failed', output };

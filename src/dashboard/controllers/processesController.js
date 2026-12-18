@@ -276,6 +276,9 @@ function normalizeOperatorHelper(status) {
     version: s.version ?? null,
     expectedVersion: s.expectedVersion ?? null,
     serviceConnected: s.serviceConnected === true,
+    serviceReason: s.serviceReason ?? null,
+    serviceAccount: s.serviceAccount ?? null,
+    serviceSid: s.serviceSid ?? null,
     lastError: s.lastError ?? null,
     fix: s.fix ?? null,
     text: typeof s.text === 'string' ? s.text : '',
@@ -669,6 +672,9 @@ class ProcessesController {
         operatorHelper,
         nginxOwner,
         pendingNginxApply,
+
+        // ── 1.4.13 (additive) ─────────────────────────────────────────────
+        serviceAccount: native.serviceAccount ?? null,
       });
     } catch (err) {
       res.status(500).json({ error: 'Internal server error' });

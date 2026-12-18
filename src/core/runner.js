@@ -35,7 +35,8 @@ import {
   neutralCwd,
 } from './platform.js';
 import { dbGet } from './db.js';
-import { helperAvailable, helperExecCommand, getServiceHelper } from './helper/exec.js';
+import { helperAvailable, helperExecCommand, helperConnectionFailure, getServiceHelper } from './helper/exec.js';
+import { getServiceIdentitySync, serviceAccountLabel } from './service/identity.js';
 
 /** PM2 can be slow to answer while the daemon is starting up. */
 const PM2_TIMEOUT_MS = 60_000;
@@ -97,11 +98,15 @@ export function pm2Access({ deps = {} } = {}) {
   if (!windows || !serverMode) return { ok: true };
 
   const account = valueOrCall(deps.account, currentAccount());
-  if (account?.serviceAccount !== true) return { ok: true };
+  const injectedHelper = typeof deps.helperAvailable === 'function' || deps.helperAvailable !== undefined;
+  // Only a service process connects to the helper pipe as the service role;
+  // an operator CLI/dashboard must not attempt a service handshake it cannot
+  // complete. An injected helperAvailable (tests) is always honoured.
+  if (account?.serviceAccount !== true && !injectedHelper) return { ok: true };
 
-  // 1.4.11: when the operator helper is installed, authenticated, version
-  // matched and its service channel is fresh, the service reaches the
-  // operator's PM2 through it. Otherwise the 1.4.10 refusal stands.
+  // 1.4.11/1.4.13: when the operator helper is installed, authenticated,
+  // version matched and its service channel is fresh, the service reaches the
+  // operator's PM2 through it — whatever account the service really runs as.
   let helperOk = false;
   try {
     if (typeof deps.helperAvailable === 'function') helperOk = Boolean(deps.helperAvailable({ deps }));
@@ -111,13 +116,54 @@ export function pm2Access({ deps = {} } = {}) {
     helperOk = false;
   }
   if (helperOk) return { ok: true, via: 'helper' };
+  if (account?.serviceAccount !== true) return { ok: true };
+
+  const identity = getServiceIdentitySync({
+    ...(typeof deps.dataDir === 'string' ? { dataDir: deps.dataDir } : {}),
+    deps: {
+      ...(deps.isWindows !== undefined ? { isWindows: deps.isWindows } : {}),
+      ...(deps.account !== undefined ? { account: deps.account } : {}),
+      ...(deps.serviceIdentity ? { serviceIdentity: deps.serviceIdentity } : {}),
+      ...(deps.identityDeps && typeof deps.identityDeps === 'object' ? deps.identityDeps : {}),
+    },
+  });
+  const serviceAccount = serviceAccountLabel(identity);
 
   const operator = readOperatorRecord(deps);
   const user = typeof operator?.user === 'string' && operator.user.trim() ? operator.user.trim() : null;
 
+  let helperFailure = null;
+  try {
+    if (typeof deps.helperConnectionFailure === 'function') {
+      helperFailure = deps.helperConnectionFailure({ deps });
+    } else if (deps.helperConnectionFailure && typeof deps.helperConnectionFailure === 'object') {
+      helperFailure = deps.helperConnectionFailure;
+    } else {
+      helperFailure = helperConnectionFailure({
+        dataDir: typeof deps.dataDir === 'string' ? deps.dataDir : null,
+        deps,
+      });
+    }
+  } catch {
+    helperFailure = null;
+  }
+
+  if (helperFailure?.running === true) {
+    const reason = typeof helperFailure.reason === 'string' && helperFailure.reason.trim()
+      ? helperFailure.reason.trim()
+      : 'the service has not authenticated with the helper yet';
+    const message = user
+      ? `PM2 runs under the user ${user}; the Easy DevOps service (${serviceAccount}) cannot see it: the operator helper is running but the service is not connected: ${reason}.`
+      : `PM2 runs under the account that started it; the Easy DevOps service (${serviceAccount}) cannot see it: the operator helper is running but the service is not connected: ${reason}.`;
+    const fix = user
+      ? `Check ezz operator status and the helper log, then reconnect with ezz operator restart from an Administrator PowerShell; or manage the apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list).`
+      : 'Check ezz operator status and the helper log, then reconnect with ezz operator restart from an Administrator PowerShell.';
+    return { ok: false, reason: 'service_account', user, message, fix };
+  }
+
   const message = user
-    ? `PM2 runs under the user ${user}; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.`
-    : 'PM2 runs under the account that started it; the Easy DevOps service (NT SERVICE\\EasyDevOps) cannot see it.';
+    ? `PM2 runs under the user ${user}; the Easy DevOps service (${serviceAccount}) cannot see it.`
+    : `PM2 runs under the account that started it; the Easy DevOps service (${serviceAccount}) cannot see it.`;
   const fix = user
     ? `Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them.`
     : 'Install the operator helper: ezz operator install from an Administrator PowerShell (optional), or manage the apps on the server as the user.';

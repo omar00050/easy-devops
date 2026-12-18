@@ -1072,11 +1072,19 @@ async function main() {
       && /unexpected Allow ACE/.test(text)
       && /missing the Allow ACE/.test(text)
       && /exit 2/.test(text));
-    check('identifies clients with GetImpersonationUserName and resolves the operator SID account',
+    check('identifies clients by SID with GetImpersonationUserName and logs refused clients',
       /GetImpersonationUserName\(/.test(text)
-      && /Translate\(\[System\.Security\.Principal\.NTAccount\]\)/.test(text)
-      && /-ieq \$ServiceAccount/.test(text)
-      && /-ieq \$OperatorAccount/.test(text));
+      && /Resolve-ClientSid/.test(text)
+      && /Translate\(\[System\.Security\.Principal\.SecurityIdentifier\]\)/.test(text)
+      && /\$serviceSidSet\.ContainsKey\(\[string\]\$clientSid\)/.test(text)
+      && /-ieq \[string\]\$OperatorSid/.test(text)
+      && /refused pipe client /.test(text)
+      && !/-ieq \$ServiceAccount/.test(text));
+    check('accepts the live service SIDs passed at start in addition to NT SERVICE\\EasyDevOps',
+      /-ServiceSids/.test(text)
+      && /\[string\]\$ServiceSids -split ';'/.test(text)
+      && /NT SERVICE\\EasyDevOps/.test(text)
+      && /display name for logs only/.test(text));
     check('supports concurrent connections with a RunspacePool and per-connection reader',
       /RunspacePool/.test(text)
       && /WaitForConnection/.test(text)
@@ -1084,7 +1092,7 @@ async function main() {
       && /AddScript\(\$ReaderScript\)/.test(text));
     check('emits connected/closed/line frames with conn ids and relays stdin lines',
       /ordered\]@\{ conn = \[int\]\$Entry\.Id; line = \[string\]\$line \}/.test(text)
-      && /ordered\]@\{ conn = \[int\]\$nextId; event = 'connected'; role = \[string\]\$role \}/.test(text)
+      && /ordered\]@\{ conn = \[int\]\$nextId; event = 'connected'; role = \[string\]\$role; sid = \[string\]\$clientSid; name = \[string\]\$clientName \}/.test(text)
       && /ordered\]@\{ conn = \[int\]\$Entry\.Id; event = 'closed' \}/.test(text)
       && /WriteLine\(\[string\]\$msg\.line\)/.test(text));
     check('checks only that the key file exists and never prints it; no shell or expression invocation',

@@ -92,6 +92,7 @@ import {
   recordOperatorHelper,
 } from './operatorHelper.js';
 import { migrateCertPathStorage } from './postUpdate.js';
+import { getServiceIdentity } from './identity.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2214,6 +2215,9 @@ export const PROBE_KEYS = Object.freeze({
   // Who owns nginx on Windows Server (Part B). A PowerShell process query on
   // the cold path, cached like the other subprocess probes.
   nginxOwner: 'service:nginxOwner',
+  // The account the service really runs as (1.4.13): own token inside the
+  // service, Win32_Service.StartName / sc qc outside it.
+  serviceAccount: 'service:serviceAccount',
 });
 
 /**
@@ -2250,6 +2254,9 @@ export const PROBE_TTL_MS = Object.freeze({
   // nginx ownership changes only when someone fixes it; a minute is a
   // reasonable backstop and owner-fix invalidates probes explicitly.
   [PROBE_KEYS.nginxOwner]: 60_000,
+  // The service account changes only when the service is reinstalled or
+  // reconfigured; install/repair/uninstall invalidate probes.
+  [PROBE_KEYS.serviceAccount]: 60_000,
 });
 
 /** Drops every cached probe. See the note in core/probeCache.js. */
@@ -2437,6 +2444,39 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     }
   };
 
+  const serviceAccountProbe = async () => {
+    if (deps.serviceAccount && typeof deps.serviceAccount === 'object') return deps.serviceAccount;
+    const notSupported = {
+      supported: false,
+      ok: false,
+      account: null,
+      sid: null,
+      source: 'unsupported',
+      configuredAccount: null,
+      differsFromConfigured: false,
+      error: null,
+    };
+    if (!isWindows) return notSupported;
+    if (cheapMech.mode !== MODES.SERVER) return notSupported;
+    try {
+      const identity = await (deps.getServiceIdentity ?? getServiceIdentity)({
+        dataDir,
+        fresh: deps.serviceAccountFresh === true,
+        deps: {
+          ...(deps.identityDeps ?? {}),
+          ...(deps.isWindows !== undefined ? { isWindows: deps.isWindows } : {}),
+        },
+      });
+      return identity ?? notSupported;
+    } catch (error) {
+      return {
+        ...notSupported,
+        source: 'error',
+        error: error?.message ?? String(error),
+      };
+    }
+  };
+
   const nginxOwnerProbe = async () => {
     const windows = deps.isWindows ?? isWindows;
     if (!windows) return { supported: false };
@@ -2554,6 +2594,7 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     legacyRead,
     operatorHelperRead,
     nginxOwnerRead,
+    serviceAccountRead,
   ] = await Promise.all([
     read(PROBE_KEYS.manager, managerProducer(cheapMech)),
     read(PROBE_KEYS.registration, registrationProbe),
@@ -2562,6 +2603,7 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     read(PROBE_KEYS.legacy, legacyProbe),
     read(PROBE_KEYS.operatorHelper, operatorHelperProbe),
     read(PROBE_KEYS.nginxOwner, nginxOwnerProbe),
+    read(PROBE_KEYS.serviceAccount, serviceAccountProbe),
   ]);
 
   // Fold what the live probes learned into the synchronous facts, then decide
@@ -2609,6 +2651,15 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
   out.operatorHelper = operatorHelperRead.value
     ?? operatorHelperServiceState({ supported: false, installed: false, state: 'unsupported' });
   out.nginxOwner = nginxOwnerRead.value ?? { supported: false };
+  out.serviceAccount = serviceAccountRead.value ?? {
+    supported: false,
+    ok: false,
+    account: null,
+    sid: null,
+    source: 'unsupported',
+    configuredAccount: null,
+    differsFromConfigured: false,
+  };
   if (out.nginxOwner?.supported !== false
     && out.nginxOwner?.running === true
     && out.nginxOwner?.owner !== 'service'
@@ -2701,8 +2752,9 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
       const missing = Array.isArray(liveGrants.missing) ? liveGrants.missing : [];
       if (missing.length > 0) {
         const paths = missing.map((entry) => entry.path).filter(Boolean);
+        const liveAccount = out.serviceAccount?.account ?? null;
         out.warnings.push(
-          `The service account (NT SERVICE\\EasyDevOps) has no access to ${paths.join(', ')}. `
+          `The service account${liveAccount ? ` (${liveAccount})` : ''} has no access to ${paths.join(', ')}. `
           + 'Run `ezz service repair` from an Administrator PowerShell to restore it.',
         );
       }

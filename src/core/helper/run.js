@@ -34,6 +34,7 @@ import {
   isAllowedExecEnvName,
 } from './protocol.js';
 import { replaceStateFile, renameWithRetry } from '../atomicState.js';
+import { getServiceIdentity } from '../service/identity.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,10 +42,27 @@ const __dirname = path.dirname(__filename);
 const HEARTBEAT_MS = 10_000;
 const RESTART_BASE_MS = 2_000;
 const RESTART_MAX_MS = 30_000;
+const IDENTITY_CHECK_MS = 60_000;
 const MAX_LOG_BYTES = 1024 * 1024;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
 const MAX_EXEC_TIMEOUT_MS = 15 * 60_000;
 const MUTATING_PM2 = new Set(['start', 'stop', 'restart', 'reload', 'delete', 'resurrect']);
+
+function serviceSidListFor(identity) {
+  const sids = [];
+  const push = (sid) => {
+    if (typeof sid !== 'string' || !/^S-1-\d+(?:-\d+)+$/.test(sid.trim())) return;
+    const value = sid.trim();
+    if (!sids.includes(value)) sids.push(value);
+  };
+  if (identity && typeof identity === 'object') {
+    push(identity.sid);
+    push(identity.configuredSid);
+    push(identity.virtualAccountSid);
+    for (const sid of Array.isArray(identity.serviceSids) ? identity.serviceSids : []) push(sid);
+  }
+  return sids;
+}
 
 /** This package's version, read relative to this file. */
 export function packageVersion() {
@@ -146,6 +164,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
   let operator = deps.operator ?? null;
   let serviceAccount = deps.serviceAccount ?? null;
   let scriptPath = deps.scriptPath ?? null;
+  let serviceIdentity = deps.serviceIdentity ?? null;
 
   const status = {
     pid: process.pid,
@@ -155,6 +174,9 @@ export function createOperatorHelper({ deps = {} } = {}) {
     pipeReady: false,
     serviceConnected: false,
     serviceVersion: null,
+    serviceReason: null,
+    serviceAccount: serviceIdentity?.account ?? null,
+    serviceSid: serviceIdentity?.sid ?? null,
     lastError: null,
   };
 
@@ -168,6 +190,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
   let restartDelayMs = RESTART_BASE_MS;
   let restartTimer = null;
   let heartbeatTimer = null;
+  let identityTimer = null;
   let heartbeatMs = deps.heartbeatMs ?? HEARTBEAT_MS;
   let bootRestoreDone = false;
   let bootRestorePromise = null;
@@ -195,6 +218,65 @@ export function createOperatorHelper({ deps = {} } = {}) {
     const mod = await import('../service/winsw.js');
     serviceAccount = mod.SERVICE_ACCOUNT;
     return serviceAccount;
+  };
+
+  const resolveIdentity = async ({ fresh = false } = {}) => {
+    const injected = deps.serviceIdentity;
+    if (injected && typeof injected === 'object' && (injected.account || injected.sid || injected.supported === false)) {
+      serviceIdentity = injected;
+      return injected;
+    }
+    try {
+      const identity = await getServiceIdentity({
+        dataDir,
+        fresh,
+        deps: deps.identityDeps ?? {},
+      });
+      if (identity && typeof identity === 'object' && identity.supported !== false) {
+        let resolved = identity;
+        if (!resolved.sid || resolved.source === 'fallback' || resolved.source === 'configured') {
+          // The elevated install/repair recorded the live identity; use it
+          // when a non-elevated query could not read the service.
+          try {
+            const recorded = (await import('../db.js')).dbGet('service-state')?.operatorHelper ?? null;
+            if (recorded && typeof recorded.serviceSid === 'string' && /^S-1-\d+(?:-\d+)+$/.test(recorded.serviceSid)) {
+              const sids = Array.isArray(resolved.serviceSids) ? [...resolved.serviceSids] : [];
+              if (!sids.includes(recorded.serviceSid)) sids.push(recorded.serviceSid);
+              resolved = {
+                ...resolved,
+                account: resolved.source === 'configured' && resolved.account
+                  ? resolved.account
+                  : (recorded.serviceAccount ?? resolved.account),
+                sid: resolved.sid ?? recorded.serviceSid,
+                source: resolved.source === 'configured' ? 'configured' : 'recorded',
+                serviceSids: sids,
+              };
+            }
+          } catch { /* the query answer stays */ }
+        }
+        serviceIdentity = resolved;
+        return resolved;
+      }
+    } catch { /* fall back to the configured account */ }
+    const fallback = {
+      supported: true,
+      ok: true,
+      account: deps.serviceAccount ?? await loadServiceAccount(),
+      sid: null,
+      source: 'fallback',
+      configuredAccount: await loadServiceAccount(),
+      configuredSid: null,
+      virtualAccountSid: null,
+      serviceSids: [],
+    };
+    serviceIdentity = fallback;
+    return fallback;
+  };
+
+  const applyIdentity = (identity) => {
+    if (!identity || typeof identity !== 'object') return;
+    status.serviceAccount = identity.account ?? status.serviceAccount;
+    status.serviceSid = identity.sid ?? status.serviceSid;
   };
 
   // ── command execution ─────────────────────────────────────────────────────
@@ -430,14 +512,17 @@ export function createOperatorHelper({ deps = {} } = {}) {
       serviceConnId = null;
       status.serviceConnected = false;
       status.serviceVersion = null;
+      status.serviceReason = 'the Easy DevOps service connection closed';
+      log('[operator-helper] the Easy DevOps service disconnected.');
       failPendingOperators();
     }
     if (notifyPipe) closePipeConnection(connId);
   };
 
-  const onConnected = async (connId, role) => {
+  const onConnected = async (connId, role, meta = {}) => {
     if (!Number.isInteger(connId)) return;
     if (role !== 'service' && role !== 'operator') {
+      log(`[operator-helper] refused a pipe connection with unknown role "${String(role)}".`);
       closePipeConnection(connId);
       return;
     }
@@ -448,6 +533,8 @@ export function createOperatorHelper({ deps = {} } = {}) {
       nonceH,
       authenticated: false,
       closed: false,
+      name: typeof meta.name === 'string' ? meta.name : null,
+      sid: typeof meta.sid === 'string' ? meta.sid : null,
     };
     connections.set(connId, conn);
     // Hello goes to both roles: the operator client checks the helper version
@@ -463,6 +550,11 @@ export function createOperatorHelper({ deps = {} } = {}) {
   };
 
   const onClosed = (connId) => {
+    const conn = connections.get(connId);
+    if (conn && conn.role === 'service' && !conn.authenticated && !conn.handshakeFailed) {
+      status.serviceReason = 'a service connection closed before authentication';
+      log(`[operator-helper] service handshake failed: connection ${connId} closed before authentication.`);
+    }
     dropConnection(connId);
     writeStatus();
   };
@@ -472,14 +564,18 @@ export function createOperatorHelper({ deps = {} } = {}) {
       const clientVersion = typeof msg.version === 'string' && msg.version ? msg.version : version;
       if (clientVersion !== version) {
         status.lastError = 'version_mismatch';
-        log(`[operator-helper] version mismatch: the Easy DevOps service is v${clientVersion} but this helper is v${version}; run ezz service repair from an Administrator PowerShell (it refreshes the operator helper).`);
+        status.serviceReason = `service version mismatch (service v${clientVersion}, helper v${version})`;
+        conn.handshakeFailed = true;
+        log(`[operator-helper] service handshake failed: version mismatch: the Easy DevOps service is v${clientVersion} but this helper is v${version}; run ezz service repair from an Administrator PowerShell (it refreshes the operator helper).`);
         dropConnection(conn.id, { notifyPipe: true });
         writeStatus();
         return;
       }
       if (typeof msg.nonceS !== 'string' || !/^[a-f0-9]{32}$/i.test(msg.nonceS) || typeof msg.proof !== 'string') {
         status.lastError = 'auth_failed';
-        log('[operator-helper] rejected a service connection: malformed auth message.');
+        status.serviceReason = 'service handshake failed: malformed auth message';
+        conn.handshakeFailed = true;
+        log('[operator-helper] service handshake failed: rejected a service connection: malformed auth message.');
         dropConnection(conn.id, { notifyPipe: true });
         writeStatus();
         return;
@@ -487,7 +583,9 @@ export function createOperatorHelper({ deps = {} } = {}) {
       const expected = clientProof(key, conn.nonceH, msg.nonceS, version);
       if (!proofsMatch(msg.proof, expected)) {
         status.lastError = 'auth_failed';
-        log('[operator-helper] rejected a service connection: the auth proof did not match the helper key. Run ezz operator install from an Administrator PowerShell to refresh the helper key.');
+        status.serviceReason = 'service handshake failed: the auth proof did not match the helper key';
+        conn.handshakeFailed = true;
+        log('[operator-helper] service handshake failed: rejected a service connection: the auth proof did not match the helper key. Run ezz operator install from an Administrator PowerShell to refresh the helper key.');
         dropConnection(conn.id, { notifyPipe: true });
         writeStatus();
         return;
@@ -502,17 +600,18 @@ export function createOperatorHelper({ deps = {} } = {}) {
       serviceConnId = conn.id;
       status.serviceConnected = true;
       status.serviceVersion = clientVersion;
+      status.serviceReason = null;
       status.lastError = null;
       sendToConn(conn.id, {
         type: 'auth-ok',
         proof: helperProof(key, msg.nonceS, conn.nonceH, version),
       });
-      log('[operator-helper] the Easy DevOps service authenticated.');
+      log(`[operator-helper] the Easy DevOps service authenticated${conn.sid ? ` (${conn.name ?? 'unknown'}, ${conn.sid})` : ''}.`);
       writeStatus();
       return;
     }
     if (!conn.authenticated) {
-      log(`[operator-helper] ignored "${String(msg.type)}" before authentication on connection ${conn.id}.`);
+      log(`[operator-helper] service handshake failed: ignored "${String(msg.type)}" before authentication on connection ${conn.id}.`);
       return;
     }
     if (msg.type === 'exec') {
@@ -660,7 +759,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     if (!outer || typeof outer !== 'object') return;
     const connId = outer.conn;
     if (outer.event === 'connected') {
-      await onConnected(connId, outer.role);
+      await onConnected(connId, outer.role, outer);
       return;
     }
     if (outer.event === 'closed') {
@@ -736,13 +835,17 @@ export function createOperatorHelper({ deps = {} } = {}) {
     const platform = await import('../platform.js');
     const cwd = deps.cwd ?? platform.neutralCwd();
     const powershell = deps.powershellPath ?? (await import('../shell.js')).getShell().shell;
-    const account = await loadServiceAccount();
+    const identity = await resolveIdentity({ fresh: true });
+    applyIdentity(identity);
+    const account = deps.serviceAccount ?? identity.account ?? await loadServiceAccount();
+    const serviceSids = serviceSidListFor(identity);
     const args = [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-File', scriptPath,
       '-PipeName', HELPER_PIPE_NAME,
       '-KeyFile', paths.keyPath,
       '-OperatorSid', operator.sid,
+      ...(serviceSids.length > 0 ? ['-ServiceSids', serviceSids.join(';')] : []),
       '-ServiceAccount', account,
       '-Version', version,
     ];
@@ -766,7 +869,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
           });
         },
         onExit: (info) => {
-          if (generation !== hostGeneration && host !== null) return;
+          if (generation !== hostGeneration) return;
           handleHostExit(spawnedHandle, info);
         },
       });
@@ -788,6 +891,47 @@ export function createOperatorHelper({ deps = {} } = {}) {
     hostStartedAt = now();
     status.pipeReady = true;
     writeStatus();
+  };
+
+  const restartHost = async () => {
+    const old = host;
+    host = null;
+    hostGeneration += 1;
+    status.pipeReady = false;
+    status.serviceConnected = false;
+    status.serviceVersion = null;
+    serviceConnId = null;
+    connections.clear();
+    pendingOperator.clear();
+    if (old && typeof old.kill === 'function') {
+      try { old.kill(); } catch { /* already gone */ }
+    }
+    writeStatus();
+    await startHost();
+  };
+
+  /** Re-reads the live service identity; restarts the pipe host when it changed. */
+  const refreshIdentity = async () => {
+    if (stopping) return { changed: false };
+    const before = serviceIdentity;
+    let detected;
+    try {
+      detected = await resolveIdentity({ fresh: true });
+    } catch {
+      return { changed: false };
+    }
+    if (!detected || typeof detected !== 'object') return { changed: false };
+    const sidChanged = (detected.sid ?? null) !== (before?.sid ?? null);
+    const accountChanged = String(detected.account ?? '').toLowerCase() !== String(before?.account ?? '').toLowerCase();
+    if (!sidChanged && !accountChanged) {
+      applyIdentity(detected);
+      return { changed: false, identity: detected };
+    }
+    log(`[operator-helper] the Easy DevOps service account is now ${detected.account ?? 'unknown'}${detected.sid ? ` (${detected.sid})` : ''}; restarting the pipe host to accept it.`);
+    applyIdentity(detected);
+    writeStatus();
+    await restartHost();
+    return { changed: true, identity: detected };
   };
 
   // ── startup and boot restore ──────────────────────────────────────────────
@@ -876,12 +1020,22 @@ export function createOperatorHelper({ deps = {} } = {}) {
     status.pipeReady = false;
     status.serviceConnected = false;
     status.serviceVersion = null;
+    status.serviceReason = null;
     status.lastError = null;
     writeStatus();
 
     await startHost();
     if (heartbeatMs > 0) {
       heartbeatTimer = setInterval(() => { writeStatus(); }, heartbeatMs);
+    }
+    const identityCheckMs = deps.identityCheckMs ?? IDENTITY_CHECK_MS;
+    if (identityCheckMs > 0) {
+      identityTimer = setInterval(() => {
+        refreshIdentity().catch((err) => {
+          log(`[operator-helper] identity refresh failed: ${err?.message ?? err}`);
+        });
+      }, identityCheckMs);
+      if (typeof identityTimer.unref === 'function') identityTimer.unref();
     }
     bootRestorePromise = runBootRestoreOnce().catch((err) => {
       log(`[operator-helper] boot restore error: ${err?.message ?? err}`);
@@ -893,6 +1047,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     if (stopping) return;
     stopping = true;
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    if (identityTimer) { clearInterval(identityTimer); identityTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
     const target = host;
     host = null;
@@ -905,6 +1060,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     status.pipeReady = false;
     status.serviceConnected = false;
     status.serviceVersion = null;
+    status.serviceReason = null;
     status.lastError = null;
     writeStatus();
     if (stoppedResolve) stoppedResolve();
@@ -923,6 +1079,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     handleHostLine,
     writeHeartbeat() { writeStatus(); },
     runBootRestoreOnce,
+    refreshIdentity,
   };
 }
 

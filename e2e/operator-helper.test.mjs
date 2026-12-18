@@ -122,6 +122,8 @@ function makeSystemFake({
         return ok(`TaskName: \\EasyDevOps-OperatorHelper\r\nStatus: ${queryRunning ? 'Running' : 'Ready'}\r\n`);
       }
     }
+    if (base === 'powershell.exe') return ok('[]');
+    if (base === 'taskkill.exe') return ok('SUCCESS: The process has been terminated.');
     return bad(`unexpected command ${file} ${args.join(' ')}`);
   };
   return { runFile, calls };
@@ -239,14 +241,29 @@ async function main() {
       && s2.text === `Operator helper: failed — version mismatch (helper v1.0.0, service v${VERSION}). Fix: run ezz service repair from an Administrator PowerShell.`
       && /ezz service repair/.test(s2.fix), s2.text);
 
-    writeStatusFile(dataDir, { version: VERSION, pipeReady: true, at: new Date(1_000_000).toISOString(), lastError: null });
+    writeStatusFile(dataDir, { version: VERSION, pipeReady: true, serviceConnected: true, at: new Date(1_000_000).toISOString(), lastError: null });
     const s3 = await helper.helperStatus({
       dataDir,
       deps: { ...baseDeps, runFile: mismatchFake.runFile, now: () => 1_000_000 },
     });
-    check('fresh heartbeat + pipeReady is running with exact text',
-      s3.state === 'running' && s3.running === true
-      && s3.text === `Operator helper: running (v${VERSION})`, s3.text);
+    check('fresh heartbeat + pipeReady + service connected is running with exact text',
+      s3.state === 'running' && s3.running === true && s3.serviceConnected === true
+      && s3.text === `Operator helper: running, service connected (v${VERSION})`, s3.text);
+
+    writeStatusFile(dataDir, {
+      version: VERSION, pipeReady: true, serviceConnected: false,
+      serviceReason: 'the Easy DevOps service has not connected yet',
+      at: new Date(1_000_000).toISOString(), lastError: null,
+    });
+    const s3b = await helper.helperStatus({
+      dataDir,
+      deps: { ...baseDeps, runFile: mismatchFake.runFile, now: () => 1_000_000 },
+    });
+    check('fresh heartbeat without the service says running, service not connected: reason',
+      s3b.state === 'running' && s3b.serviceConnected === false
+      && s3b.serviceReason === 'the Easy DevOps service has not connected yet'
+      && s3b.text === 'Operator helper: running, service not connected: the Easy DevOps service has not connected yet',
+      s3b.text);
 
     writeStatusFile(dataDir, { version: VERSION, pipeReady: false, at: new Date(0).toISOString(), lastError: 'pipe_host_exited' });
     const s4 = await helper.helperStatus({

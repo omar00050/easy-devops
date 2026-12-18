@@ -40,7 +40,7 @@ import {
 } from '../platform.js';
 import { run as shellRun } from '../shell.js';
 import { dbGet, dbSet } from '../db.js';
-import { getServiceHelper } from '../helper/exec.js';
+import { getServiceHelper, setServiceHelperLog } from '../helper/exec.js';
 import { OPERATOR_NGINX_COMMANDS } from '../helper/protocol.js';
 import { startNginxWithService } from '../nginx-owner.js';
 import { startJobs } from '../jobs/index.js';
@@ -129,10 +129,16 @@ async function defaultHandleOperatorNginxRequest({ cmd, dataDir }) {
  */
 export function startHelperChannel({ dataDir, log = () => {}, deps = {} } = {}) {
   try {
+    const helperDeps = {
+      ...(deps.helperDeps ?? {}),
+      log: typeof deps.helperDeps?.log === 'function'
+        ? deps.helperDeps.log
+        : (line) => { try { log(line); } catch { /* logging cannot fail the channel */ } },
+    };
     const get = deps.getServiceHelper
       ?? ((opts) => getServiceHelper({
         deps: {
-          ...(deps.helperDeps ?? {}),
+          ...helperDeps,
           ...(opts?.dataDir ? { dataDir: opts.dataDir } : {}),
         },
       }));
@@ -355,9 +361,18 @@ export async function startDaemon({
     return { ok: false, reason: jobs.reason, lock: jobs.lock };
   }
 
+  try { setServiceHelperLog((line) => log(line)); } catch { /* logging only */ }
+
   log(`Easy DevOps daemon v${version}`);
   log(`  data directory : ${dataDir}`);
   log(`  pid            : ${process.pid}`);
+
+  // 1.4.13: prime the live service identity from this process's own token so
+  // synchronous callers (runner.pm2Access) use the real account, not a guess.
+  try {
+    const { getServiceIdentity } = await import('../service/identity.js');
+    await getServiceIdentity({ dataDir, fresh: true });
+  } catch { /* identity is best effort; status reports it */ }
 
   // This process holds the lock, so a stop request written BEFORE now is
   // spent: it belongs to a daemon that has already gone. Clearing it here is

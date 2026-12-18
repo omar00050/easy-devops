@@ -42,6 +42,7 @@ import { markReloadFailed, markReloadOk } from '../nginx-apply.js';
 import { readPendingApply } from '../nginx-pending.js';
 import { listUnmanagedCertificates } from '../unmanaged-certs.js';
 import { helperStatus as defaultHelperStatus } from '../service/operatorHelper.js';
+import { getServiceIdentity } from '../service/identity.js';
 import { serverFeatureStatus, enableAllServerFeatures } from '../server-features.js';
 import {
   actionLogPath,
@@ -520,9 +521,6 @@ async function pushChannelsList({ target = socket } = {}) {
   } catch { /* non-fatal */ }
 }
 
-/** The Windows service's virtual account, as the Hub should display it. */
-const SERVICE_ACCOUNT_RUN_AS = 'NT SERVICE\\EasyDevOps';
-
 /** PM2 states that mean PM2 is installed on this machine. */
 const PM2_INSTALLED_STATES = new Set(['available', 'empty', 'not_running']);
 
@@ -578,6 +576,7 @@ export const PM2_HELPER_PLANNED_NOTE = PM2_HELPER_INSTALL_NOTE;
 
 export function withPm2HelperNote(fix, reason) {
   if (reason !== 'service_account' || typeof fix !== 'string' || !fix.trim()) return fix ?? null;
+  if (/operator helper is running/i.test(fix) || /ezz operator restart/i.test(fix)) return fix;
   if (fix.includes(PM2_HELPER_INSTALL_NOTE.trim())) return fix;
   return `${fix}${PM2_HELPER_INSTALL_NOTE}`;
 }
@@ -723,9 +722,21 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
       : (installed === false ? false : null);
 
     const account = deps.account ?? currentAccount();
-    const runAs = isWindows && (s.runningAsService === true || account?.serviceAccount === true)
-      ? SERVICE_ACCOUNT_RUN_AS
-      : (account?.user ?? null);
+    const runsAsService = isWindows && (s.runningAsService === true || account?.serviceAccount === true);
+    let runAs = account?.user ?? null;
+    if (runsAsService) {
+      try {
+        const identity = await (deps.getServiceIdentity ?? getServiceIdentity)({
+          dataDir: deps.dataDir ?? s.dataDir ?? null,
+          deps: {
+            isWindows: true,
+            ...(deps.serviceIdentity ? { serviceIdentity: deps.serviceIdentity } : {}),
+            ...(deps.identityDeps && typeof deps.identityDeps === 'object' ? deps.identityDeps : {}),
+          },
+        });
+        runAs = identity?.account ?? runAs;
+      } catch { /* keep the account name */ }
+    }
 
     // Inside the daemon the installed CLI cannot always be read (the service
     // account has no per-user npm prefix), so drift is UNKNOWN — null, never

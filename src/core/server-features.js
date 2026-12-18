@@ -111,7 +111,7 @@ function ownerFeature(owner) {
   const on = running && isService;
   let text;
   if (!running) text = 'off — nginx is not running';
-  else if (isService) text = `on — owned by ${o.ownerName ?? 'NT SERVICE\\EasyDevOps'}`;
+  else if (isService) text = `on — owned by ${o.ownerName ?? 'the service account'}`;
   else text = `off — running as ${o.ownerName ?? 'another account'}, not the service`;
   const effectivelyOut = running && !isService;
   return {
@@ -628,7 +628,7 @@ export async function enableAllServerFeatures({
           },
         });
         if (result?.ok === true) {
-          markOk(ownerStep, `nginx is now owned by the service (${result.owner?.ownerName ?? 'NT SERVICE\\EasyDevOps'}).`);
+          markOk(ownerStep, `nginx is now owned by the service (${result.owner?.ownerName ?? 'the service account'}).`);
         } else {
           markFailed(ownerStep, result?.error ?? result?.message ?? result?.reason ?? 'The nginx owner fix failed.', result?.fix);
         }

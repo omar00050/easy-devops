@@ -29,6 +29,12 @@ import { runtimeNodePath, runtimeDir } from './runtime.js';
 import { SERVICE_ACCOUNT } from './winsw.js';
 import * as windowsService from './windowsService.js';
 import { resolveOperator, isAccountSid } from './operator.js';
+import { getServiceIdentity, serviceAccountLabel } from './identity.js';
+import {
+  stopHelperProcesses,
+  clearHelperSuspension,
+  isHelperSuspended,
+} from './helperControl.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PIPE_HOST_SOURCE = path.resolve(HERE, '..', 'helper', 'pipe-host.ps1');
@@ -42,6 +48,27 @@ export const helperPaths = operatorHelperPaths;
 
 export function helperKeyPath(dataDir) {
   return operatorHelperPaths(dataDir).keyPath;
+}
+
+function identityDepsFor(deps = {}) {
+  const picked = {};
+  for (const key of [
+    'isWindows', 'serviceIdentity', 'identityDeps', 'queryServiceAccount', 'currentToken',
+    'resolveSid', 'virtualAccountSid', 'identityRunFile', 'identityRun', 'account',
+    'serviceProcess', 'underServiceManager', 'programData', 'xmlPath', 'fsApi', 'now',
+  ]) {
+    if (deps && Object.prototype.hasOwnProperty.call(deps, key)) picked[key] = deps[key];
+  }
+  return picked;
+}
+
+async function resolveLiveIdentity(dataDir, deps = {}) {
+  if (deps.serviceIdentity && typeof deps.serviceIdentity === 'object') return deps.serviceIdentity;
+  try {
+    return await getServiceIdentity({ dataDir, fresh: true, deps: identityDepsFor(deps) });
+  } catch {
+    return null;
+  }
 }
 
 export function helperStatusPath(dataDir) {
@@ -508,11 +535,37 @@ export async function ensureHelperKey({ dataDir, operatorSid, operatorName = nul
     : (typeof deps.serviceAccount === 'string' && deps.serviceAccount.trim()
       ? deps.serviceAccount.trim()
       : SERVICE_ACCOUNT);
+
+  const serviceTrustees = [];
+  const addServiceTrustee = (value) => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (!text) return;
+    if (!serviceTrustees.some((entry) => normalizeTrustee(entry) === normalizeTrustee(text))) {
+      serviceTrustees.push(text);
+    }
+  };
+  addServiceTrustee(SERVICE_ACCOUNT);
+  addServiceTrustee(serviceTrustee);
+  if (deps.serviceIdentity && typeof deps.serviceIdentity === 'object') {
+    if (deps.serviceIdentity.sid) addServiceTrustee(`*${deps.serviceIdentity.sid}`);
+    if (deps.serviceIdentity.configuredAccount) addServiceTrustee(deps.serviceIdentity.configuredAccount);
+  }
+  const fullTrustees = new Set(['S-1-5-18', 'S-1-5-32-544']);
+  const readTrustees = [];
+  const coveredServiceTrustees = [];
+  for (const trustee of [...serviceTrustees, `*${operatorSid}`]) {
+    const key = normalizeTrustee(trustee);
+    if (!key) continue;
+    if (fullTrustees.has(key)) {
+      if (trustee !== `*${operatorSid}` && !coveredServiceTrustees.includes(key)) coveredServiceTrustees.push(key);
+      continue;
+    }
+    if (!readTrustees.some((entry) => normalizeTrustee(entry) === key)) readTrustees.push(trustee);
+  }
   const grants = [
     '*S-1-5-18:F',
     '*S-1-5-32-544:F',
-    `${serviceTrustee}:R`,
-    `*${operatorSid}:R`,
+    ...readTrustees.map((trustee) => `${trustee}:R`),
   ];
 
   const cleanup = () => {
@@ -559,9 +612,19 @@ export async function ensureHelperKey({ dataDir, operatorSid, operatorName = nul
   const aces = entry?.aces ?? [];
   const systemNames = ['NT AUTHORITY\\SYSTEM', 'SYSTEM', 'S-1-5-18', '*S-1-5-18'];
   const adminNames = ['BUILTIN\\Administrators', 'Administrators', 'S-1-5-32-544', '*S-1-5-32-544'];
-  const serviceNames = [serviceTrustee, SERVICE_ACCOUNT, ...(deps.serviceAccountSid ? [`*${deps.serviceAccountSid}`, deps.serviceAccountSid] : [])];
+  const serviceNames = [
+    ...serviceTrustees,
+    ...serviceTrustees.map((trustee) => (trustee.startsWith('*') ? trustee.slice(1) : `*${trustee}`)),
+    SERVICE_ACCOUNT,
+    ...(deps.serviceAccountSid ? [`*${deps.serviceAccountSid}`, deps.serviceAccountSid] : []),
+    ...(coveredServiceTrustees.includes('S-1-5-18') ? systemNames : []),
+    ...(coveredServiceTrustees.includes('S-1-5-32-544') ? adminNames : []),
+  ];
   const operatorNames = [`*${operatorSid}`, operatorSid, ...(operatorName ? [operatorName] : [])];
   const allAllowed = [...systemNames, ...adminNames, ...serviceNames, ...operatorNames];
+  const liveLabel = serviceAccountLabel(deps.serviceIdentity && typeof deps.serviceIdentity === 'object'
+    ? deps.serviceIdentity
+    : { configuredAccount: SERVICE_ACCOUNT }, SERVICE_ACCOUNT);
 
   let problem = null;
   if (!entry || aces.length === 0) {
@@ -571,7 +634,7 @@ export async function ensureHelperKey({ dataDir, operatorSid, operatorName = nul
   } else if (!hasAllowAce(aces, adminNames, /^(?:F|GA)$/i)) {
     problem = 'the helper key does not give Administrators full control';
   } else if (!hasAllowAce(aces, serviceNames, /^(?:R|RX|M|F|GA)$/i)) {
-    problem = `the helper key does not give ${SERVICE_ACCOUNT} read access`;
+    problem = `the helper key does not give ${liveLabel} read access`;
   } else if (!hasAllowAce(aces, operatorNames, /^(?:R|RX|M|F|GA)$/i)) {
     problem = `the helper key does not give the operator (${operatorSid}) read access`;
   }
@@ -679,11 +742,17 @@ async function queryTask({ runFile, deps = {} } = {}) {
   }
 }
 
-function helperText({ state, version, expectedVersion, lastError, fix }) {
+function helperText({ state, version, expectedVersion, lastError, fix, serviceConnected = false, serviceReason = null }) {
   if (state === 'not_installed') {
     return 'Operator helper: not installed (optional) — install with ezz operator install from an Administrator PowerShell (Settings → Service also offers it).';
   }
-  if (state === 'running') return `Operator helper: running (v${version ?? expectedVersion})`;
+  if (state === 'running') {
+    if (serviceConnected) return `Operator helper: running, service connected (v${version ?? expectedVersion})`;
+    const reason = typeof serviceReason === 'string' && serviceReason.trim()
+      ? serviceReason.trim()
+      : 'the Easy DevOps service has not connected yet';
+    return `Operator helper: running, service not connected: ${reason}`;
+  }
   if (state === 'stopped') return 'Operator helper: stopped — start it with ezz operator start (Administrator PowerShell).';
   if (state === 'failed') return `Operator helper: failed — ${lastError}. Fix: ${fix}`;
   if (state === 'version_mismatch') {
@@ -721,6 +790,9 @@ export async function helperStatus({ dataDir, deps = {} } = {}) {
     version: null,
     expectedVersion,
     serviceConnected: false,
+    serviceReason: null,
+    serviceAccount: null,
+    serviceSid: null,
     lastError: null,
     fix: null,
     text: '',
@@ -751,6 +823,15 @@ export async function helperStatus({ dataDir, deps = {} } = {}) {
       ? status.lastError
       : (typeof status?.lastError === 'string' ? status.lastError : null);
     const serviceConnected = status?.serviceConnected === true;
+    const serviceReason = typeof status?.serviceReason === 'string' && status.serviceReason
+      ? status.serviceReason
+      : null;
+    const serviceAccount = typeof status?.serviceAccount === 'string' && status.serviceAccount
+      ? status.serviceAccount
+      : null;
+    const serviceSid = typeof status?.serviceSid === 'string' && status.serviceSid
+      ? status.serviceSid
+      : null;
     const running = task.running === true || (fresh && status?.pipeReady === true);
 
     let state;
@@ -766,7 +847,15 @@ export async function helperStatus({ dataDir, deps = {} } = {}) {
     else if (state === 'failed') fix = failureFix(lastError);
     else if (state === 'version_mismatch') fix = 'run ezz service repair from an Administrator PowerShell.';
 
-    const text = helperText({ state, version, expectedVersion, lastError, fix });
+    const text = helperText({
+      state,
+      version,
+      expectedVersion,
+      lastError,
+      fix,
+      serviceConnected,
+      serviceReason,
+    });
     return {
       supported: true,
       installed,
@@ -776,6 +865,9 @@ export async function helperStatus({ dataDir, deps = {} } = {}) {
       version,
       expectedVersion,
       serviceConnected,
+      serviceReason,
+      serviceAccount,
+      serviceSid,
       lastError: lastError || null,
       fix,
       text,
@@ -797,6 +889,9 @@ export function operatorHelperServiceState(status) {
     version: s.version ?? null,
     expectedVersion: s.expectedVersion ?? currentVersion(),
     serviceConnected: s.serviceConnected === true,
+    serviceReason: s.serviceReason ?? null,
+    serviceAccount: s.serviceAccount ?? null,
+    serviceSid: s.serviceSid ?? null,
     lastError: s.lastError ?? null,
     fix: s.fix ?? null,
     text: typeof s.text === 'string' ? s.text : '',
@@ -980,11 +1075,16 @@ export async function installOperatorHelper({ dataDir, log = () => {}, deps = {}
     try { fs.rmdirSync(paths.dir); } catch { /* not empty or absent */ }
   };
 
+  const identity = await resolveLiveIdentity(dataDir, deps);
   const key = await ensureHelperKey({
     dataDir,
     operatorSid: operator.sid,
     operatorName: operator.name ?? null,
-    deps,
+    deps: {
+      ...deps,
+      ...(identity ? { serviceIdentity: identity } : {}),
+      ...(identity?.sid ? { serviceAccountSid: identity.sid } : {}),
+    },
   });
   if (!key.ok) {
     return {
@@ -1055,6 +1155,8 @@ export async function installOperatorHelper({ dataDir, log = () => {}, deps = {}
     version,
     user: operator.name ?? null,
     sid: operator.sid,
+    serviceAccount: identity?.account ?? null,
+    serviceSid: identity?.sid ?? null,
     launchHash,
   });
 
@@ -1251,24 +1353,29 @@ export async function startOperatorHelper({ dataDir, log = () => {}, deps = {} }
 export async function stopOperatorHelper({ dataDir, log = () => {}, deps = {} } = {}) {
   const check = await requireTaskAction('stop', dataDir, deps);
   if (check.error) return check.error;
-  const result = await schtasks(check.runFile, ['/End', '/TN', HELPER_TASK_NAME], deps);
-  if (!result.success) {
+  const stopped = await stopHelperProcesses({ dataDir, log, deps });
+  if (!stopped.ok) {
     return {
       ok: false,
-      code: 'task_stop_failed',
-      reason: `could not stop the operator helper task: ${firstLine(outputOf(result)) || 'schtasks /End failed'}`,
-      fix: 'Check Task Scheduler, then run ezz operator stop from an Administrator PowerShell again.',
+      code: stopped.code ?? 'task_stop_failed',
+      reason: stopped.reason ?? 'could not stop the operator helper processes',
+      remaining: stopped.remaining ?? [],
+      fix: 'Run ezz operator stop from an Administrator PowerShell again, or end the listed processes in Task Manager.',
+      status: await helperStatus({ dataDir, deps }),
     };
   }
-  return { ok: true, status: await helperStatus({ dataDir, deps }) };
+  clearHelperSuspension(dataDir, { deps });
+  return { ok: true, killed: stopped.killed, status: await helperStatus({ dataDir, deps }) };
 }
 
 export async function restartOperatorHelper({ dataDir, log = () => {}, deps = {} } = {}) {
   const check = await requireTaskAction('restart', dataDir, deps);
   if (check.error) return check.error;
-  // Ending a task that is not running can fail harmlessly; the Run below is
-  // what decides whether the task exists and starts.
-  await schtasks(check.runFile, ['/End', '/TN', HELPER_TASK_NAME], deps);
+  clearHelperSuspension(dataDir, { deps });
+  // Ending a task that is not running can fail harmlessly; the process stop
+  // makes sure the old node.exe and pipe host are really gone before the new
+  // helper starts (and re-reads the live service identity).
+  await stopHelperProcesses({ dataDir, log, deps });
   const run = await schtasks(check.runFile, ['/Run', '/TN', HELPER_TASK_NAME], deps);
   if (!run.success) {
     return {
@@ -1293,14 +1400,23 @@ export async function restartOperatorHelper({ dataDir, log = () => {}, deps = {}
 }
 
 /**
- * Removes the helper: ends and deletes the scheduled task, removes the helper
- * directory's key, script and status, and records `installed:false`. Never
- * touches PM2 apps, nginx or certificates.
+ * Removes the helper: stops its processes, deletes the scheduled task, removes
+ * the helper directory's key, script, status and markers, and records
+ * `installed:false`. Never touches PM2 apps, nginx or certificates.
  */
 export async function uninstallOperatorHelper({ dataDir, log = () => {}, deps = {} } = {}) {
   const check = await requireTaskAction('uninstall', dataDir, deps);
   if (check.error) return check.error;
-  await schtasks(check.runFile, ['/End', '/TN', HELPER_TASK_NAME], deps);
+  const stopped = await stopHelperProcesses({ dataDir, log, deps });
+  if (!stopped.ok) {
+    return {
+      ok: false,
+      code: stopped.code ?? 'task_stop_failed',
+      reason: stopped.reason ?? 'could not stop the operator helper processes before uninstalling',
+      remaining: stopped.remaining ?? [],
+      fix: 'Run ezz operator stop from an Administrator PowerShell, then run ezz operator uninstall again.',
+    };
+  }
   const deleted = await schtasks(check.runFile, ['/Delete', '/TN', HELPER_TASK_NAME, '/F'], deps);
   const deleteText = outputOf(deleted);
   if (!deleted?.success && !/(?:cannot find|does not exist|not found|error:\s*the system cannot find)/i.test(deleteText)) {
@@ -1312,9 +1428,10 @@ export async function uninstallOperatorHelper({ dataDir, log = () => {}, deps = 
     };
   }
 
+  clearHelperSuspension(dataDir, { deps });
   const paths = operatorHelperPaths(dataDir);
   const removed = [];
-  for (const file of [paths.keyPath, paths.scriptPath, paths.statusPath]) {
+  for (const file of [paths.keyPath, paths.scriptPath, paths.statusPath, path.join(paths.dir, 'suspended.json')]) {
     try {
       if (fs.existsSync(file)) {
         fs.rmSync(file, { force: true });
@@ -1398,10 +1515,38 @@ export async function refreshOperatorHelper({ dataDir, log = () => {}, deps = {}
       return { ok: false, reason };
     }
 
+    const identity = await resolveLiveIdentity(dataDir, deps);
+    const liveSid = identity?.sid ?? null;
+    const liveAccount = identity?.account ?? null;
+    const identityChanged = Boolean(
+      liveSid
+      && (String(record.serviceSid ?? '') !== String(liveSid)
+        || (record.serviceAccount && liveAccount && record.serviceAccount !== liveAccount)),
+    );
+
     const targets = helperLaunchTargets({ dataDir, deps });
     if (!targets.ok) {
       log(`warning: ${targets.reason}`);
       return { ok: false, reason: targets.reason };
+    }
+
+    if (identityChanged) {
+      const key = await ensureHelperKey({
+        dataDir,
+        operatorSid: operator.sid,
+        operatorName: operator.name ?? null,
+        deps: {
+          ...deps,
+          ...(identity ? { serviceIdentity: identity } : {}),
+          ...(liveSid ? { serviceAccountSid: liveSid } : {}),
+        },
+      });
+      if (!key.ok) {
+        const reason = `the operator helper key could not be updated for ${serviceAccountLabel(identity, SERVICE_ACCOUNT)}: ${key.reason}`;
+        try { recordOperatorHelper({ lastRefreshError: reason, lastRefreshAt: new Date().toISOString() }); } catch { /* advisory */ }
+        log(`warning: ${reason}`);
+        return { ok: false, reason };
+      }
     }
 
     const copied = copyHelperScript({ dataDir, deps });
@@ -1465,9 +1610,16 @@ export async function refreshOperatorHelper({ dataDir, log = () => {}, deps = {}
 
     const launchChanged = record.launchHash !== xmlHash;
     const versionChanged = record.version !== version;
-    const needRestart = launchChanged || versionChanged;
+    const wasSuspended = isHelperSuspended(dataDir, { deps });
+    const needRestart = launchChanged || versionChanged || identityChanged || wasSuspended;
     if (needRestart) {
-      await schtasks(runFile, ['/End', '/TN', HELPER_TASK_NAME], deps);
+      const stopped = await stopHelperProcesses({ dataDir, log, deps });
+      if (!stopped.ok) {
+        const reason = stopped.reason ?? 'could not stop the operator helper processes';
+        try { recordOperatorHelper({ lastRefreshError: reason, lastRefreshAt: new Date().toISOString() }); } catch { /* advisory */ }
+        log(`warning: ${reason}`);
+        return { ok: false, code: stopped.code ?? 'helper_not_running', reason };
+      }
       const run = await schtasks(runFile, ['/Run', '/TN', HELPER_TASK_NAME], deps);
       if (!run.success) {
         const reason = `could not restart the operator helper task: ${firstLine(outputOf(run)) || 'schtasks /Run failed'}`;
@@ -1481,6 +1633,7 @@ export async function refreshOperatorHelper({ dataDir, log = () => {}, deps = {}
         log(`warning: ${ready.reason}`);
         return { ok: false, code: 'helper_not_running', reason: ready.reason };
       }
+      clearHelperSuspension(dataDir, { deps });
     }
 
     try {
@@ -1489,6 +1642,8 @@ export async function refreshOperatorHelper({ dataDir, log = () => {}, deps = {}
         version,
         user: operator.name ?? record.user ?? null,
         sid: operator.sid,
+        serviceAccount: liveAccount ?? record.serviceAccount ?? null,
+        serviceSid: liveSid ?? record.serviceSid ?? null,
         launchHash: xmlHash,
         refreshedAt: new Date().toISOString(),
         lastRefreshError: null,

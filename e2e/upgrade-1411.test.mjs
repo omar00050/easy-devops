@@ -48,7 +48,7 @@ const ENTRY = path.join(ROOT, 'src', 'cli', 'index.js');
 const FAKE_ICACLS = path.join(__dirname, 'lib', 'fake-icacls.mjs');
 const require = createRequire(import.meta.url);
 const TARGET_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
-const EXPECTED_TARGET_VERSION = '1.4.12';
+const EXPECTED_TARGET_VERSION = '1.4.13';
 const PIPELINED_NODE_VERSION = process.version;
 const NGINX_149_DIR = path.join(__dirname, 'fixtures', 'nginx-1.4.9');
 const HELPER_SCRIPT_SOURCE = path.join(ROOT, 'src', 'core', 'helper', 'pipe-host.ps1');
@@ -699,6 +699,7 @@ function createWindowsWorld(fixture, {
     if (command.includes('IsInRole')) return ok('True\r\n');
     if (command.includes('GetCurrent()')) return ok(`${CURRENT_USER.sid}|${CURRENT_USER.name}\r\n`);
     if (/windowsEdition|ProductType|OperatingSystem/i.test(command)) return ok(`${edition}\r\n`);
+    if (command.includes('Win32_Process') && command.includes('_operator-helper')) return ok('[]');
     return fail(`unexpected PowerShell command: ${command.slice(0, 120)}`);
   };
 
@@ -1989,7 +1990,7 @@ async function main() {
   if (TARGET_VERSION !== EXPECTED_TARGET_VERSION) {
     process.stderr.write(
       `\nupgrade-1411: package.json version is ${TARGET_VERSION}, expected ${EXPECTED_TARGET_VERSION}. `
-      + 'This proof only runs against the 1.4.12 tree.\n',
+      + 'This proof only runs against the 1.4.13 tree.\n',
     );
     process.exit(1);
   }

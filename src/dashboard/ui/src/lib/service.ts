@@ -58,7 +58,7 @@ const MECHANISM_LABEL: Record<ServiceMechanism, string> = {
 
 const MECHANISM_DETAIL: Record<ServiceMechanism, string> = {
   personal: 'Startup supervisor · runs as you, starts at logon',
-  'windows-service': 'WinSW service · NT SERVICE\\EasyDevOps',
+  'windows-service': 'WinSW service',
   systemd: 'systemd unit · starts at boot',
   unknown: 'Not reported by this API',
 };
@@ -67,7 +67,7 @@ const INSTALL_GUIDANCE: Record<ServiceMechanism, string> = {
   personal:
     'No administrator needed — run it in a normal PowerShell. Personal mode starts at logon and stops when you sign out.',
   'windows-service':
-    'Run it in an Administrator PowerShell. It creates a Windows service that runs as NT SERVICE\\EasyDevOps and never asks for an account password.',
+    'Run it in an Administrator PowerShell. It creates a Windows service under a Windows-managed account and never asks for an account password.',
   systemd: 'Run it once with sudo; the unit then starts at boot.',
   unknown: 'Run it in a terminal with the rights your platform requires.',
 };

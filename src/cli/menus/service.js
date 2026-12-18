@@ -394,6 +394,15 @@ export function buildStatusLines(s = {}, {
   }
   lines.push(`  CLI version    ${s.cliVersion ? chalk.white(s.cliVersion) : chalk.gray('unknown')}`);
 
+  const serviceAccount = s.serviceAccount && typeof s.serviceAccount === 'object' ? s.serviceAccount : null;
+  if (serviceAccount?.account && s.mode === service.MODES.SERVER) {
+    const accountLine = `  Service account: ${chalk.white(serviceAccount.account)}`
+      + (serviceAccount.differsFromConfigured === true && serviceAccount.configuredAccount
+        ? chalk.gray(`  (configured as ${serviceAccount.configuredAccount}, running as ${serviceAccount.account})`)
+        : '');
+    lines.push(accountLine);
+  }
+
   // Server mode: who may start/stop it and use the data without elevation.
   // Both halves come from the same live field, so they cannot contradict.
   if (s.mode === service.MODES.SERVER && view.registered === true) {

@@ -1,6 +1,6 @@
 # Easy DevOps — Dashboard API Contract
 
-**Contract version: 2.18.0** · Last updated: 2026-11-24 · Derived from the code in
+**Contract version: 2.22.0** · Last updated: 2026-12-18 · Derived from the code in
 `src/dashboard/`, not from any earlier plan.
 
 > ## The rule
@@ -77,6 +77,40 @@ defensible option rather than an open door.
 
 **Auth column values used below:** `public` (no session needed, ever) ·
 `session` (session required in `password` mode).
+
+### Local action log (1.4.10, P1)
+
+A mutating `/api` request (`POST`, `PUT`, `DELETE`) that finishes with a `2xx`
+response is recorded in `<dataDir>/action-log.jsonl` after an explicit route
+table matches it. The entry carries `{ id, at, source: "dashboard", action,
+target? , actor? }`; `target` is only the matched route parameter and a
+request body is never logged. Auth routes and unlisted routes are never
+recorded, and neither are failed or read-only requests. Recorded action ids:
+`nginx.reload|restart|start|stop|test|reject-unknown`, `nginx.config.save|restore`,
+`domains.create|edit|delete|toggle|reload|notifications`, `ssl.issue|issue-confirm|issue-cancel|renew|renew-all|delete|fix-challenge`,
+`processes.start|stop|restart|reload`, `service.start|stop|restart`,
+`pm2.install`, `server.enable-all|undo`, and `deploy.run|rollback|start|stop|restart|create|edit|delete|move|link-domain|unlink-domain|release-delete|hook-settings|hook-token|hook-token-revoke|key|key-test|key-github|github-apply`.
+`actor` is the session's username when one exists.
+
+### Permission errors (1.4.10, G.2)
+
+When an nginx or SSL operation on the dashboard cannot access the configured
+folders (`EACCES`/`EPERM`), the route answers `403`:
+
+```json
+{
+  "error": "elevation_required",
+  "code": "elevation_required",
+  "message": "EACCES: permission denied …",
+  "command": "ezz --dash",
+  "shell": "Administrator PowerShell",
+  "fix": "Run the same command from an Administrator PowerShell (ezz --dash), or once: ezz service repair from an Administrator PowerShell, which gives your account access."
+}
+```
+
+On Linux `command` is `sudo ezz --dash`, `shell` is `a terminal with sudo`, and
+`fix` names sudo or `Settings → Linux Permissions`. The same shape is used by
+the service lifecycle endpoints with their own command and shell.
 
 ---
 
@@ -191,11 +225,14 @@ shell access to the server.
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/api/domains` | session | List domains (v2 schema, migrated on read) |
+| GET | `/api/domains/:name` | session | One domain with the same list-item fields (1.4.11) |
 | POST | `/api/domains` | session | Create a domain and write its nginx config |
 | PUT | `/api/domains/:name` | session | Update a domain and regenerate its config |
 | DELETE | `/api/domains/:name` | session | Delete a domain and its config |
 | PUT | `/api/domains/:name/toggle` | session | Enable/disable without deleting |
 | POST | `/api/domains/:name/reload` | session | Test and reload nginx for one domain |
+| GET | `/api/domains/:name/config-status` | session | Settings vs nginx file status and diff (1.4.11) |
+| POST | `/api/domains/:name/rewrite-config` | session | Rewrite the nginx file from settings (`{ overwrite? }`, 1.4.11) |
 | GET | `/api/domains/:name/notifications` | session | Per-domain notification config |
 | PUT | `/api/domains/:name/notifications` | session | Replace that config |
 | GET | `/api/domains/:name/ssl-suggestion` | session | Existing certificate that could serve this domain |
@@ -204,9 +241,19 @@ Create/update bodies carry the v2 domain shape: `name` (create only — it is
 immutable and ignored on update), `port`, `backendHost`, `upstreamType`, `www`,
 `wildcard`, and the nested `ssl`, `performance`, `security`, `advanced` objects.
 On update every field is optional and is deep-merged over the stored domain;
-`configFile` is ignored, and a `notifications` object is written to the domain's
-notification config rather than into the domain object. Unspecified fields take
-`DOMAIN_DEFAULTS` on create.
+`configFile` is ignored, a `notifications` object is written to the domain's
+notification config rather than into the domain object, and `overwrite: true`
+is accepted on update to replace a hand-edited config file (the manual version
+is backed up first). Unspecified fields take `DOMAIN_DEFAULTS` on create.
+
+**Hand-edited configs (1.4.10).** `PUT /api/domains/:name` answers `409`
+`{ "error": "hand_edited", "code": "hand_edited", "message", "fix" }` when the
+domain's nginx config was edited by hand (no managed header, or its hash does
+not match) and the body does not send `overwrite: true`. Nothing is written or
+backed up on the refusal. With `overwrite: true` the manual file is kept in the
+nginx backup store and the generated config replaces it. `POST /api/domains`
+applies the same refusal if a hand-edited file already exists for the new
+name.
 
 Typed domain fields reject line breaks, semicolons and braces before nginx
 files are written. Use a hostname, IP address or HTTP(S) URL for the upstream,
@@ -226,9 +273,54 @@ delete response below. `PUT /api/domains/:name/toggle` takes **no body**: it
 flips the domain's current state, so two clients cannot disagree about the
 target.
 
-`DELETE /api/domains/:name` always removes the domain record and its nginx
-config. Without `?deleteCert=true`, or for a domain without SSL enabled, it
-answers:
+**Create, update, delete and toggle apply every nginx write (1.4.11, D.9/D.10).**
+Create and update normalise `ssl.certPath` and `ssl.keyPath` to forward slashes
+(`normalizeDomainCertPaths`) before validation and storage, and go through the
+shared write/test/reload pipeline (`writeConfWithTest`, which backs up, writes,
+runs `nginx -t`, reloads once and records a pending marker). Their response
+keeps the stored domain and `notifications` and adds:
+
+```json
+{
+  "applied": true, "saved": true, "reloaded": true,
+  "pendingApply": null, "warnings": []
+}
+```
+
+- **nginx stopped** — the file is written and tested; `201`/`200` carry
+  `applied: false`, `saved: true`, `reloaded: false`,
+  `pendingApply: { "reason": "nginx_stopped" }` and
+  `message: "Saved; nginx is not running, it will use this when it starts"`.
+- **reload failed after `nginx -t` passed (saved)** — the record IS saved and
+  the tested file stays on disk; `201`/`200` carry `applied: false`,
+  `saved: true`, `reloaded: false`,
+  `pendingApply: { "reason": "reload_failed" }`, `code: "reload_failed"` and
+  the exact `error` (including the Part B Access denied cause and fix). The
+  client must show the error, never "Applied".
+- **`nginx -t` failed** — the previous file is restored byte for byte, the
+  domain record is unchanged, and the answer is `500`:
+  `{ "error": "nginx -t failed", "details": "…", "restored": true, "output": "…", "warnings": [] }`.
+- **warnings** — when the saved domain has `behindCloudflare: true` and
+  `ssl.redirect: true`, `warnings` contains
+  `{ "code": "cloudflare_redirect_loop", "message": "This domain is behind Cloudflare with the HTTP → HTTPS redirect on. If Cloudflare's SSL/TLS mode is Flexible the redirect loops.", "fix": "Set Cloudflare SSL/TLS encryption mode to Full (strict)." }`.
+  It never blocks the save.
+- **toggle** — `PUT /api/domains/:name/toggle` runs one `nginx -t` and at most
+  one reload after renaming: success `200 { enabled, applied: true, saved: true, reloaded: true, pendingApply: null, warnings }`;
+  reload failure `200 { enabled, applied: false, saved: true, code: "reload_failed", error, pendingApply: { "reason": "reload_failed" } }`;
+  nginx stopped `200 { enabled, applied: false, pendingApply: { "reason": "nginx_stopped" }, message: "Saved; nginx is not running, it will use this when it starts" }`;
+  a failed test reverses the rename and answers `500 { error: "nginx -t failed", code: "nginx_test_failed", restored: true, output, warnings }`.
+- **delete** — goes through `removeConfWithApply` inside the certificate
+  lifecycle lock. A failed test restores the file and answers
+  `500 { error: "nginx -t failed", code: "nginx_test_failed", restored: true, output, warnings }`
+  while the domain record stays. When the removal is saved (applied or pending)
+  the record is removed, the certificate delete logic runs, and the response
+  adds `applied`, `saved`, `reloaded`, `pendingApply`, `warnings` and, when not
+  applied, `code`/`error` (`reload_failed` stays `200` with the record gone and
+  `pendingApply: { "reason": "reload_failed" }`).
+
+**`DELETE /api/domains/:name`** always removes the domain record and its nginx
+config when the write is saved. Without `?deleteCert=true`, or for a domain
+without SSL enabled, it answers:
 
 ```json
 { "deleted": "example.com", "certDeleted": false }
@@ -259,21 +351,47 @@ never full paths or configuration text. An unmanaged certificate is retained
 because it is not recorded as Easy DevOps-owned.
 
 Errors: `400` validation (including a toggle of a domain whose config file path
-was never recorded) · `404` `{ "error": "Domain not found: …" }` ·
+was never recorded) · `403 elevation_required` (see the permission error shape
+above) when the nginx or SSL folder cannot be accessed ·
+`404` `{ "error": "Domain not found: …" }` ·
 `409` `{ "error": "Domain already exists: <name>" }` when `POST` names a domain
 that is already stored — the check runs before anything is written, so the
-existing config is never overwritten ·
+existing config is never overwritten · `409 hand_edited` as described above ·
 `422` `{ "error": "cert_missing", "certPath", "keyPath", "hint" }` when SSL is
-on but the certificate files are absent · `500` with
-`{ "error", "details"|"output" }` when nginx rejects the generated config (the
-previous config is restored first).
+on but the certificate files are absent · `500` `{ "error": "nginx -t failed",
+"details", "restored", "output", "warnings" }` when nginx rejects the generated
+config (the previous config is restored first).
 
-An item from `GET /api/domains` may also carry `sslPathWarning: true` when its
-stored certificate paths contain backslashes — nginx on Windows can fail to
-load a config with those. The remedy is to open and save the domain, which
-regenerates the paths with forward slashes. The field name is kept as the
-backend produces it rather than renamed for the API, since the dashboard UI is
-its only consumer and renaming would break that for no gain.
+An item from `GET /api/domains` (and `GET /api/domains/:name`, same item shape)
+carries **additive** fields (1.4.11, D.4/D.10):
+
+- `sslPathWarning` is `true` only when the **real nginx file** (`conf.d/<name>.conf`)
+  contains a backslash in `ssl_certificate`/`ssl_certificate_key`
+  (`domainConfHasBackslashPaths(domain)`), never from the stored settings. A
+  config file that already uses forward slashes answers `false` even when the
+  saved paths still contain backslashes.
+- `configStatus` is `{ "matches": "ok" | "out-of-step" | "hand-edited" | "missing",
+  "matchesSettings": boolean }` from `confStatusForDomain()` (null-safe; `null`
+  when the classification could not run).
+
+**`GET /api/domains/:name/config-status`** returns the full
+`confStatusForDomain(domain)` result: `{ file, exists, status, matches,
+matchesSettings, diff, reason, certPathStyle? }`. `matches` is `ok` (managed
+file matches the config built from settings), `out-of-step` (managed file
+differs; `diff` is a unified diff), `hand-edited` or `missing`. `reason`
+explains the classification. `404 { error: "Domain not found: …" }` when the
+name is unknown.
+
+**`POST /api/domains/:name/rewrite-config`** takes `{ overwrite?: boolean }` and
+calls `rewriteDomainConfig(name, { overwrite })`: backup, write the config built
+from the stored settings, `nginx -t`, reload, restore on failed test, pending
+marker on failed reload. A hand-edited file is refused with the same `409
+hand_edited` body unless `overwrite: true`. Responses use the same apply fields
+as update (`ok`, `applied`, `saved`, `reloaded`, `pendingApply`, `warnings`,
+`diff`, `file`, `backupId`, plus `code`/`error` on a saved reload failure); a
+failed test is `500` with `{ error: "nginx -t failed", code: "nginx_test_failed",
+restored: true, details, output, warnings }`; an unknown name is `404
+{ ok: false, code: "not_found", error, fix }`.
 
 `GET`/`PUT /api/domains/:name/notifications` exchange a map keyed by
 `nginx_down` | `cert_expiry` | `domain_health`, each value
@@ -310,17 +428,45 @@ certificate is `200 { "found": false }`.
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
 | GET | `/api/ssl` | session | List certificates with expiry and status |
+| GET | `/api/ssl/unmanaged` | session | Certificates referenced by active nginx files from outside `sslDir` (1.4.11, D.6) |
+| POST | `/api/ssl/unmanaged/take-over` | session | `{ file, domain?, confirm? }` — issue a managed certificate and rewrite the nginx file (1.4.11, D.6) |
 | POST | `/api/ssl/create` | session | Issue a certificate |
 | POST | `/api/ssl/create-confirm` | session | Continue a DNS-01 issuance after the TXT record is in place |
 | POST | `/api/ssl/create-cancel` | session | Abandon a pending DNS-01 issuance |
+| GET | `/api/ssl/failing-renewals` | session | Certificates whose last automatic renewal failed (1.4.10) |
 | POST | `/api/ssl/renew/:domain` | session | Renew one certificate |
 | POST | `/api/ssl/renew-all` | session | Renew everything expiring within 30 days |
+| POST | `/api/ssl/fix-challenge/:domain` | session | Preview or apply the ACME challenge location fix (`{ confirm? }`) |
 | DELETE | `/api/ssl/:domain` | session | Delete a certificate, refusing while nginx configs still reference it |
 
-**`GET /api/ssl`** response `200` is an array; each item is:
+**`GET /api/ssl`** response `200` is an array, as before 1.4.10. Each item gains two
+additive fields in 1.4.10, `renewal` and `served`:
 ```json
-{ "domain": "example.com", "expiry": "2027-01-02T00:00:00.000Z", "daysLeft": 50, "status": "valid", "label": null }
+[
+  {
+    "domain": "example.com", "expiry": "2027-01-02T00:00:00.000Z", "daysLeft": 50,
+    "status": "valid", "label": null,
+    "autoRenew": "auto", "autoRenewDays": 7,
+    "lastAutoRenew": { "at": 1794000000000, "result": "failed", "error": "DNS problem: NXDOMAIN" },
+    "renewal": { "lastResult": "failed", "lastError": "DNS problem: NXDOMAIN", "failures": 2, "lastAttemptAt": 1794000000000 },
+    "served": { "notAfter": "2027-01-02T00:00:00.000Z", "fingerprintMatches": true }
+  }
+]
 ```
+`renewal` is the last automatic renewal attempt, or `null` when there has been none.
+`served` is the certificate this server's own nginx serves for the domain (a
+local TLS handshake with the domain's SNI, cached for 10 minutes). It is
+`null` when nothing answers. Show "served certificate expires on …" when
+`served.notAfter` differs from `expiry`.
+
+**`GET /api/ssl/failing-renewals`** (1.4.10) response `200`:
+```json
+{ "failingRenewals": [ { "domain": "example.com", "lastError": "DNS problem: NXDOMAIN", "failures": 2, "lastAttemptAt": 1794000000000, "lastResult": "failed" } ] }
+```
+It lists every certificate whose last automatic renewal failed. It is shown with
+or without a notification channel.
+
+Each item of `GET /api/ssl`:
 `status` is one of `valid` | `expiring` | `expired` | `not_issued` | `unreadable`:
 
 - `expiring` means fewer than 30 days remain.
@@ -364,8 +510,78 @@ The value is computed by the function the job itself uses
 (`autoRenewPlan()` in `core/cert-renewal.js`), so the list cannot promise a
 renewal the job will not perform.
 
+Since 1.4.10 each item also carries `renewal` and `served` (both always
+present): `renewal` is `{ lastResult, lastError, failures, lastAttemptAt }` from
+`sslAutoRenewState` (nulls and `failures: 0` when no run was recorded), and
+`served` is `{ notAfter, fingerprintMatches }` from a cached local handshake or
+`null`. Since 1.4.11 `served` may also carry `reason`
+(`no-https-server-block` | `other-file-serves` | `fingerprint-differs`) and
+`servingFile` explaining why the served certificate differs from disk. Each
+item also carries `configStatus: { "matches": "ok" | "out-of-step" |
+"hand-edited" | "missing", "matchesSettings": boolean } | null` from
+`confStatusForDomain()` for the matching stored domain record (`null` when no
+domain uses that name). `GET /api/ssl` stays an array.
+
+**`GET /api/ssl/unmanaged`** (1.4.11, D.6) answers
+`200 { "certificates": [ { "certFile", "keyFile", "names", "notAfter",
+"daysLeft", "expired", "nearExpiry", "usedBy": ["…"], "error"? } ] }`:
+every `ssl_certificate` path referenced by active nginx files that is **not**
+under `sslDir` (for example `C:/certbot/live/...`). `nearExpiry` is `daysLeft <=
+14`; `usedBy` lists the config files that reference it.
+
+**`POST /api/ssl/unmanaged/take-over`** takes `{ file, domain?, confirm? }`.
+Without `confirm: true` it changes nothing and answers `409` (or `400`)
+`{ "ok": false, "code": "needs_confirmation", "message", "fix", "domain" }`.
+With `confirm: true` it issues a managed certificate for the name through the
+existing issue path and points the file's `ssl_certificate`/
+`ssl_certificate_key` at the managed paths (backup, write, `nginx -t`, reload,
+restore on failed test; an issuance failure changes nothing). Success answers
+`200` `{ "ok": true, "domain", "certFile", "managedCertPath", "keyPath",
+"backupId", "reloaded": true }`. Failures answer `4xx`/`5xx`
+`{ "ok": false, "code", "error", "fix", "restored": boolean, "domain"? }` with
+`code` one of `missing_file`, `no_domain`, `unreadable_file`,
+`no_ssl_directive` (400), `needs_confirmation` (409), `issue_failed`,
+`backup_failed`, `write_failed`, `nginx_test_failed`, `nginx_reload_failed`
+(500). `restored: true` when nothing was changed (including an issuance
+failure) or the previous file is back.
+
 `POST /api/ssl/create` takes
-`{ domain, www?, validationMethod: "http"|"dns", email?, opId? }`.
+`{ domain, www?, validationMethod: "http"|"dns", email?, opId?, allowStop? }`.
+`allowStop` must be the boolean `true` to let a standalone fallback stop nginx
+for the challenge; it is never inferred from another field. Only explicit
+`true` counts.
+
+When a standalone fallback needs to stop a running nginx and `allowStop` is not
+`true`, create, renew and renew-all answer `409`:
+
+```json
+{
+  "error": "needs_stop_confirmation",
+  "code": "needs_stop_confirmation",
+  "reason": "Standalone mode stops nginx for a few seconds to answer the ACME HTTP-01 challenge for example.com.",
+  "fix": "Confirm the brief nginx stop (SSL page → Renew, confirm the brief stop; CLI: pass --allow-stop; API: allowStop: true), then retry.",
+  "opId": "…",
+  "preflight": [ "…" ]
+}
+```
+`renew-all` adds per-domain entries carrying `success: false`,
+`error: "needs_stop_confirmation"`, `code`, `reason` and `fix`; the response is
+`409` with the same top-level fields plus `results`. A certificate that needs a
+new challenge location is fixed with the next route.
+
+**`POST /api/ssl/fix-challenge/:domain`** takes `{ confirm?: boolean }`.
+Without `confirm: true` it only previews and writes nothing:
+
+```json
+{ "diff": "--- example.conf\n+++ example.conf\n…", "file": "/etc/nginx/conf.d/example.com.conf", "mode": "insert", "changed": true }
+```
+`confirm: true` applies through `core/nginx-apply.js` (managed files are
+regenerated, hand-edited files get the challenge location inserted as the first
+line inside matching server blocks; the file is backed up, tested and reloaded,
+and restored plus reloaded on failure) and answers `200 { ok: true, diff, file,
+backupId, error: null }`. A failed apply answers `400` with
+`{ error: "fix_challenge_failed", code: "fix_challenge_failed", …result }`;
+permission failures answer `403 elevation_required`.
 
 `opId` (2.16.0) is optional and is the client's correlation id for live
 progress. When present it must match `/^[A-Za-z0-9_-]{8,64}$/`; otherwise the
@@ -379,14 +595,17 @@ server generates one. Every response — including the DNS-01 `202`, the final
   `create-confirm` or `create-cancel`.
 - `400` `{ "error": "email_required", "hint": … }` when no ACME email is set.
 
-`POST /api/ssl/renew/:domain` accepts the same optional `opId`, with the same
-validation and the same `opId` echoed in every response, including `409
-manual_renewal_required` and `500`.
+`POST /api/ssl/renew/:domain` accepts the same optional `opId` and `allowStop`
+(explicit boolean), with the same validation and the same `opId` echoed in
+every response, including `409 manual_renewal_required`, `409
+needs_stop_confirmation` and `500`.
 
-`POST /api/ssl/renew-all` accepts the same optional `opId`. The response stays
-an array; each per-domain result additionally carries `opId`, the same value
-for every item in that request. Stages for all domains share that opId and are
-told apart by the event's `domain`.
+`POST /api/ssl/renew-all` accepts the same optional `opId` and `allowStop`. The
+response stays an array when no stop confirmation is needed; each per-domain
+result additionally carries `opId`, the same value for every item in that
+request. Stages for all domains share that opId and are told apart by the
+event's `domain`. If any issuer asks for stop confirmation and `allowStop` is
+not `true`, the response is `409 needs_stop_confirmation` as documented above.
 
 `renew-all` returns an array of per-domain results, each with `domain`,
 `opId`, `success`, `certPath`, `keyPath`, `mode`, `fellBack`, `nginxDownMs`,
@@ -430,17 +649,32 @@ it scans the nginx configuration tree (`nginxDir`, recursively, over `*.conf`
 and `*.conf.disabled` files including the main `nginx.conf`) for lines that
 point into that directory.
 
+Since 1.4.10 it accepts `inUse` (`"refuse"` default, `"remove-https"` or
+`"replace"`) and `replacement` (a certificate directory name) from the JSON
+body or query string. `remove-https` backs up the affected configs and domain
+record, disables SSL on those domains, regenerates, tests and reloads nginx,
+then deletes the certificate; `replace` points them at the replacement
+certificate after checking it covers every affected name. Any failure restores
+everything byte for byte, reloads nginx and keeps the certificate. On success
+the response also carries `action` and `changedDomains` when one of those modes
+ran.
+
 - `200` `{ "deleted": "broken.example.com", "directory": "/etc/easy-devops/ssl/broken.example.com" }`.
 - `404` `{ "error": "Certificate '<domain>' not found" }` when the certificate
   directory does not exist. The name is looked up among the direct children of
   `sslDir` (unreadable and not-yet-issued directories included), never joined
   from the URL, so a traversal name is simply not found (1.4.2).
-- `409` when a config still references the certificate; nothing is deleted:
+- `409` when a config still references the certificate and `inUse` is omitted
+  or `"refuse"`; nothing is deleted. The 1.4.9 `cert_in_use` code and `usedBy`
+  stay, and 1.4.10 adds `code`, `domains` and `choices`:
   ```json
   {
     "error": "cert_in_use",
+    "code": "cert_in_use",
     "directory": "/etc/easy-devops/ssl/app.example.com",
     "usedBy": ["app.example.com"],
+    "domains": ["app.example.com"],
+    "choices": ["renew", "replace", "remove-https"],
     "references": [
       {
         "file": "/etc/nginx/conf.d/app.example.com.conf",
@@ -456,12 +690,39 @@ point into that directory.
   (1.4.2) lists the enabled domains with SSL on whose certificate lives in that
   directory; either a non-empty `usedBy` or any reference refuses the delete.
   The Hub agent deletes through the same check (`core/cert-usage.js`).
-- `409` `{ "error": "cert_not_managed", "detail": "…" }` when the certificate
-  has no matching managed-artifact ownership record, or has no files recorded
-  for it. Nothing is deleted.
+- `409` `{ "error": "cert_not_managed", "code": "cert_not_managed", "detail": "…" }`
+  when the certificate has no matching managed-artifact ownership record, or
+  has no files recorded for it. Nothing is deleted.
+- `409` `{ "error": "hand_edited", "code": "hand_edited", "domain", "directory", "files", "details", "message" }`
+  when `remove-https` or `replace` would rewrite a config edited by hand or
+  referenced by another non-managed config. Nothing is deleted.
+- `409` `{ "error": "replacement_mismatch", "code": "replacement_mismatch", "domain", "directory", "replacement", "uncovered", "mismatches", "message" }`
+  when the replacement is missing, unusable, the same certificate, or does not
+  cover every affected domain name.
+- `400` `{ "error": "invalid_option", "code": "invalid_option", "message" }`
+  for an unknown `inUse` value.
+- `409` with `{ "error": "nginx_test_failed" | "nginx_reload_failed", "code", "detail", "restored", "reloaded" }`
+  when detaching the domains fails nginx validation/reload; everything was
+  restored and the certificate kept. The D.9 apply fields returned by the core
+  (`applied`, `saved`, `pendingApply`, `warnings`, `code`, `error`) are passed
+  through. When a removal was saved but the reload failed
+  (`code: "reload_failed"`, `saved: true`, `applied: false`,
+  `pendingApply: { "reason": "reload_failed" }`) the answer is `200` with
+  `ok: false, applied: false, saved: true, code: "reload_failed", error,
+  pendingApply` and the `deleted`/`directory`/`action`/`changedDomains` fields —
+  never a body pretending success.
 - `500` `{ "error": "delete_failed", "detail": "…" }` when a recorded file no
   longer matches its ownership identity, a path is linked or unsafe, or the
   filesystem refuses the operation. Remaining unrelated content is kept.
+- `403 elevation_required` when the nginx or SSL folder cannot be accessed.
+
+`POST /api/ssl/fix-challenge/:domain` applies through `addChallengeLocation()`
+(D.9): success carries `applied`, `saved`, `reloaded`, `pendingApply`,
+`warnings`, `code`/`error`; a failed test restores and answers `400
+fix_challenge_failed` (with `restored: true`); a reload failure after a passed
+test keeps the file and answers `200 { ok: false, applied: false, saved: true,
+reloaded: false, code: "reload_failed", error, pendingApply }` instead of
+pretending success.
 
 **Renewal behaviour (2.3.0).** `renew/:domain`, `renew-all`, the CLI, the Hub
 command and the background job all go through `renewCertificate()` in
@@ -479,21 +740,179 @@ command and the background job all go through `renewCertificate()` in
   `{ "error": "manual_renewal_required", "detail": …, "hint": … }`, and
   `renew-all` reports that item with `success: false`,
   `error: "manual_renewal_required"`.
+- **Unused certificate (1.4.11, D.8).** When SSL is off for the domain or no
+  active file uses the certificate, `renew/:domain` answers `200`:
+  ```json
+  { "ok": true, "skipped": "unused", "notUsed": true, "domain": "example.com",
+    "message": "not used: SSL is off for this domain (or no file uses it)", "opId": "…" }
+  ```
+  This is not an error and writes no failure state or alert (`sslAutoRenewState`
+  is untouched). `renew-all` reports such a certificate as a skipped entry:
+  `{ domain, opId, ok: true, success: true, skipped: "unused", notUsed: true,
+  message: "not used: SSL is off for this domain (or no file uses it)",
+  certPath: null, keyPath: null, preflight, summary }` — never as a failed one
+  and never as a stop confirmation.
 
 ### 2.4 Nginx — `src/dashboard/routes/nginx.js` (mounted at `/api/nginx`)
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET | `/api/nginx/status` | session | `{ running, version, pid }` |
+| GET | `/api/nginx/status` | session | `{ running, version, pid, owner, pendingApply }` (1.4.11 additive fields) |
 | POST | `/api/nginx/start` | session | Start nginx |
 | POST | `/api/nginx/stop` | session | Stop nginx |
 | POST | `/api/nginx/restart` | session | Restart nginx |
-| POST | `/api/nginx/reload` | session | Graceful reload |
-| POST | `/api/nginx/test` | session | `nginx -t`, judged by `isNginxTestOk()` |
+| POST | `/api/nginx/reload` | session | Graceful reload; clears pending on success |
+| POST | `/api/nginx/test` | session | `nginx -t`, judged by `isNginxTestOk()`, with `warnings` |
+| GET | `/api/nginx/owner` | session | Who owns/started nginx and startup entries (1.4.11, D.3) |
+| POST | `/api/nginx/owner-fix` | session | `{ confirm?: boolean }` — move nginx under the service (1.4.11, D.3) |
+| POST | `/api/nginx/startup-cleanup` | session | `{ confirm?: boolean, entries? }` — back up/disable startup entries (1.4.11, D.3) |
+| GET | `/api/nginx/conflicts` | session | Conflicting `server_name` definitions (1.4.11, D.3) |
+| POST | `/api/nginx/conflicts/resolve` | session | `{ name, file, confirm? }` — move a legacy duplicate to backup (1.4.11, D.3) |
 | GET | `/api/nginx/configs` | session | List config filenames |
 | GET | `/api/nginx/config/:filename` | session | `{ content }` |
-| POST | `/api/nginx/config/:filename` | session | `{ content }` — written, tested, rolled back on failure |
+| POST | `/api/nginx/config/:filename` | session | `{ content }` — backed up, written, tested, reloaded; failure shapes below |
+| POST | `/api/nginx/config/:filename/preview` | session | `{ content }` → `{ diff, exists, status }`; writes nothing |
+| GET | `/api/nginx/config/:filename/backups` | session | Stored backups for that config, newest first |
+| POST | `/api/nginx/config/:filename/restore` | session | `{ id }` — restore a stored backup (backed up first, tested, reloaded) |
+| GET | `/api/nginx/reject-unknown` | session | Catch-all status and recently seen unknown hosts |
+| POST | `/api/nginx/reject-unknown` | session | `{ enabled, confirmDisableDistroDefault? }` — enable/disable the catch-all |
 | GET | `/api/nginx/logs` | session | Recent access/error lines |
+
+**Config editor safety (1.4.10, Part C / 1.4.11, D.9).** `POST
+/api/nginx/config/:filename` takes `{ content }`, writes a backup into
+`<dataDir>/nginx-backups/` before any change, writes the file, runs `nginx -t`,
+and restores the previous bytes (or removes a new file) when the test fails. A
+valid filename is required (`400 { error: "Invalid filename" }`). The answers
+are:
+
+- **success** — `200 { "success": true, "ok": true, "output", "backupId":
+  string|null, "reloaded": true, "applied": true, "warnings": [...] ,
+  "pendingApply": null }`.
+- **`nginx -t` failed** — `422` `{ "success": false, "error": "nginx -t
+  failed", "code": "nginx_test_failed", "restored": true, "details",
+  "output", "warnings": [...] }`; the previous bytes are restored (a new file
+  removed).
+- **reload failed after a passed test (saved)** — `200 { "ok": false,
+  "success": false, "code": "reload_failed", "saved": true, "applied": false,
+  "reloaded": false, "pendingApply": true, "error": "…", "output": "…" }`.
+  The tested file stays on disk and the pending marker records it; the UI must
+  show the exact error and never "Applied".
+
+`POST /api/nginx/config/:filename/preview` takes `{ content: string }` and
+answers `200 { diff, exists, status }` — `diff` is the unified diff, `exists`
+whether the file exists, and `status` the domain-config classification
+(`"managed"` | `"hand-edited"` | `null` for a non-domain file). Nothing is
+written.
+
+`GET /api/nginx/config/:filename/backups` answers an array, newest first, of
+`{ id, path, reason, at, size, sha256 }`. `POST
+/api/nginx/config/:filename/restore` takes `{ id }`, backs the current file up
+first, writes the restored bytes, tests and reloads. It maps exactly like save
+(`200` success with `ok/applied/reloaded/warnings/pendingApply`, `200
+reload_failed` with `saved: true`, `422 nginx_test_failed` with `restored:
+true`). A missing or malformed `id` is `400 { error }`; a backup-store error
+stays `400 { error }`. All config endpoints answer `403 elevation_required` when
+the nginx folder cannot be accessed.
+
+**Reload (1.4.11, D.9).** `POST /api/nginx/reload` clears the pending marker on
+success and answers `200 { "ok": true, "success": true, "output", "applied":
+true, "pendingApply": null }`. On failure it answers `500 { "ok": false,
+"success": false, "code": "reload_failed", "error", "output" }`; `error` is the
+core failure text including the Part B Access denied cause and the one-click
+owner-fix instruction when nginx belongs to another account.
+
+**Status and test (1.4.11, D.2/D.3).** `GET /api/nginx/status` keeps `{ running,
+version, pid }` and adds `owner` (the `detectNginxOwner()` result) and
+`pendingApply` (`readPendingApply()`: `{ pending: false }` or `{ pending: true,
+reason: "reload_failed" | "nginx_stopped" | "service_unreachable", detail,
+files, at }`). `POST /api/nginx/test` keeps `{ success, output }` and always
+includes `warnings: string[]` (the `[warn]` lines from nginx's output).
+
+**nginx owner and startup entries (1.4.11, Part B, D.3).**
+
+- `GET /api/nginx/owner` answers `200 { running, pids, owner, ownerName,
+  isService, startupEntries, managed, startWithService, fix, text }`.
+  `owner` is `service` (`NT SERVICE\EasyDevOps`), `system`, a user name, or
+  `none`; `startupEntries` lists `{ kind: "shortcut" | "script" | "task" |
+  "service", file|name, user?, path? }`; `managed` is whether nginx is managed
+  by the service and `startWithService` the `nginxStartWithService` setting;
+  `text` is a ready-to-show status line.
+- `POST /api/nginx/owner-fix` takes `{ confirm?: boolean }`. Without
+  `confirm === true` it changes nothing and answers `409 { "error":
+  "needs_confirmation", "code": "needs_confirmation", "message": "nginx will be
+  stopped for a few seconds while it is moved under the Easy DevOps service.",
+  "fix": "Retry with confirm: true (CLI: ezz nginx owner-fix --confirm)." }`.
+  On Windows when the process is not elevated it answers `403` with the shared
+  shape `{ "error": "elevation_required", "code": "elevation_required",
+  "message", "command": "ezz nginx owner-fix --confirm", "shell": "Administrator
+  PowerShell", "fix" }` before anything changes. Otherwise it calls
+  `fixNginxOwner({ confirm: true })`: success is `200 { "ok": true, … }` with
+  the core result; failure is `409`/`500` (403 for an elevation refusal)
+  `{ "ok": false, "code", "error", "restored": boolean, "fix" }` — on any
+  failure nginx is put back running as before and the previous settings are
+  restored.
+- `POST /api/nginx/startup-cleanup` takes `{ confirm?: boolean, entries? }`.
+  Without `confirm === true` it answers `409 { "ok": false, "error":
+  "needs_confirmation", "code": "needs_confirmation", "message", "fix" }` and
+  changes nothing. On non-elevated Windows it answers `403 elevation_required`
+  with `command: "ezz nginx startup-cleanup --confirm"`, `shell:
+  "Administrator PowerShell"`. Otherwise it calls
+  `cleanupNginxStartup({ confirm: true, entries? })` and answers `200` or
+  `4xx`/`5xx` with `{ "ok", "moved", "restored", "error", "fix", "code"? }`.
+  Moved entries are copied to `<dataDir>/nginx-backups/startup/<date>/`, never
+  deleted; a failure restores them.
+
+**Conflicting server names (1.4.11, D.3).**
+
+- `GET /api/nginx/conflicts` answers `200 { "conflicts": [ { "name", "port",
+  "definitions": [{ "file", "line", "managed", "legacy", "used" }],
+  "usedFile", "duplicates": [...] } ] }`.
+- `POST /api/nginx/conflicts/resolve` takes `{ name, file, confirm? }` and calls
+  `moveLegacyConflict({ name, file, confirm })`. Without `confirm: true` it
+  moves nothing and answers `409 { "ok": false, "code": "needs_confirmation",
+  "message", "fix" }`. With `confirm: true` success is `200 { "ok": true,
+  "movedTo", "reloaded": true, "warnings": [...] }` (the legacy duplicate is
+  moved to `<nginxDir>/conf/easy-devops-backup/<date>/<filename>`, tested and
+  reloaded); a failure is `409`/`500` `{ "ok": false, "code", "error",
+  "restored": boolean, "fix" }` (missing name/file is `400`, unknown/used/
+  non-legacy is `404`/`500` with its code). Nothing is ever deleted.
+
+**Reject unknown domains (1.4.10, Part B).**
+`GET /api/nginx/reject-unknown` answers `200`:
+
+```json
+{
+  "enabled": true, "setting": true, "notice": false, "mode": "reject_handshake",
+  "conflicts": [], "nginxVersion": "nginx/1.26.2",
+  "unknownHostsSeen": { "hosts": [{ "host": "bad.example", "count": 3, "lastSeen": "2026-12-14T10:00:00.000Z" }], "source": "…", "note": "" },
+  "hosts": [{ "host": "bad.example", "count": 3, "lastSeen": "2026-12-14T10:00:00.000Z" }],
+  "source": "…", "note": ""
+}
+```
+`enabled` is whether `00-easy-devops-catchall.conf` is present, `setting` is
+`rejectUnknownDomains`, `notice` is `rejectUnknownNotice`, `mode` is
+`reject_handshake` | `self_signed` | `null`, and `conflicts` lists other
+`default_server` files. `unknownHostsSeen` is the result of
+`unknownHostsSeen({ days: 7 })`; `hosts`, `source` and `note` repeat its fields
+at the top level for convenience.
+
+`POST /api/nginx/reject-unknown` takes `{ enabled: boolean,
+confirmDisableDistroDefault?: boolean }` (only literal `true` confirms) and
+calls the shared catch-all core. Success answers `200` with the core result
+(`ok: true`, `enabled`, `mode`, `file`, `logPath`, `disabledDistroDefaults`
+when enabling; `ok: true`, `enabled: false`, `removed`, `distroDefault`,
+`note` when disabling). Non-boolean `enabled` is `400`. Refusals carry `code`
+(and the same value in `error`), `message` and `fix` plus any core fields:
+
+- `409 default_server_conflict` — another non-distribution `default_server`
+  exists; `conflicts` and `fix` name the files to change.
+- `409 needs_confirmation` — only the distribution default site conflicts;
+  retry with `confirmDisableDistroDefault: true` (`file`, `conflicts`).
+- `403 needs_root` / `needs_permission` — the process cannot change the nginx
+  files; `fix` says how (run as administrator / with sudo).
+- `400 config_incomplete` or `500` for any other core failure (`nginx_test_failed`,
+  `nginx_reload_failed`, `config_save_failed`, `backup_failed`, …), always with
+  `fix`.
 
 **`GET /api/nginx/logs`** takes two optional query parameters and returns
 `{ lines: string[], file: "error" | "access" }`:
@@ -516,7 +935,9 @@ returned nothing at all on Linux before.
 
 Service actions return `{ success, output }`. On Linux a failure caused by
 missing sudoers rules returns a message naming
-`Settings → Setup Linux Permissions` rather than the raw error.
+`Settings → Setup Linux Permissions` rather than the raw error. A permission
+failure from a controller action answers `403 elevation_required` with
+`{ error, code, message, command, shell, fix }` (see Permission errors above).
 
 The `version` field in `GET /api/nginx/status` and in the `nginx:status` socket
 event (§3.1) already carries the `nginx/` prefix (e.g. `"nginx/1.26.2"`).
@@ -549,6 +970,9 @@ Clients must render it as-is and must not add their own prefix.
   "sslAutoRenewDays": 7,
   "sslAutoRenewDaysMin": 1,
   "sslAutoRenewDaysMax": 30,
+  "pm2RestoreAfterReboot": true,
+  "nginxManagedByService": false,
+  "nginxStartWithService": false,
   "deployDir": "/home/me/.config/easy-devops/ez_deploys",
   "deployDirDefault": "/home/me/.config/easy-devops/ez_deploys",
   "deployDirIsDefault": true,
@@ -565,8 +989,8 @@ Neither `dashboardPassword` nor `dashboardPasswordHash` is ever returned.
 
 **`POST /api/settings`** accepts any subset of `dashboardPort`,
 `dashboardPassword`, `dashboardAuth`, `dashboardBindAddress`, `dashboardUi`,
-`nginxDir`, `sslDir`, `acmeEmail`, `deployDir`, `sslAutoRenew` (boolean), `sslAutoRenewDays`
-(whole number, `sslAutoRenewDaysMin`–`sslAutoRenewDaysMax`; anything else is a
+`nginxDir`, `sslDir`, `acmeEmail`, `deployDir`, `sslAutoRenew` (boolean),
+`pm2RestoreAfterReboot` (boolean, 1.4.10), `sslAutoRenewDays` (whole number, `sslAutoRenewDaysMin`–`sslAutoRenewDaysMax`; anything else is a
 `400`). Response `200`:
 `{ "success": true, "needsRestart": boolean, "dashboardAuth": "…", "dashboardUi": "new" | "classic" }`.
 `needsRestart` is true when the port, bind address or UI choice changed —
@@ -577,6 +1001,24 @@ an absolute path, or `""` / `null` to go back to the default
 (`deployDirDefault`). The folder is created if it does not exist; `400` when it
 cannot be, or when the path contains characters a shell would act on. Existing
 apps are not moved — see §2.8.
+
+`pm2RestoreAfterReboot` (1.4.10, default `true`; a database without it reads as
+`true`): on Linux and Windows Personal the background service runs
+`pm2 resurrect` on its **first start after the server (OS) boots** when PM2 is
+not running and a saved list exists. Later daemon restarts in the same boot (an
+update, a service restart) never restore, so apps stopped on purpose stay
+stopped. `false` means never. It has no effect on Windows Server, where the
+service account cannot reach the operator's PM2. No restart needed: it is
+read at each daemon start.
+
+`nginxManagedByService` (1.4.11, default `false`) and `nginxStartWithService`
+(1.4.11, default `false`; only effective together with
+`nginxManagedByService`) are Windows Server only: they let the Easy DevOps
+service start, stop and reload nginx and start nginx at boot. Both are booleans
+on `GET` and accepted by `POST /api/settings`; a non-boolean value is `400
+{ "error": "nginxManagedByService must be true or false" }` (same for
+`nginxStartWithService`) and changes nothing. Linux and Windows Personal ignore
+them; a database without them reads as `false`.
 
 `sslAutoRenew` / `sslAutoRenewDays` (2.3.0) control the background renewal of
 HTTP-01 certificates and need no restart: the job reads them on each pass
@@ -821,6 +1263,8 @@ ignored, so a malformed request cannot widen access.
 | POST | `/api/service/start` | session | Start the background service |
 | POST | `/api/service/stop` | session | Stop it — temporarily |
 | POST | `/api/service/restart` | session | Stop then start it |
+| POST | `/api/service/operator-helper/:action` | session | Operator helper `install` \| `start` \| `stop` \| `restart` \| `uninstall` (1.4.11, Part A) |
+| GET | `/api/service/operator-helper/logs` | session | Operator helper log tail `{ lines, text }` (1.4.11, Part A) |
 | GET | `/api/processes` | session | PM2 process list |
 | GET | `/api/processes/:name/logs` | session | Recent lines for one process |
 | POST | `/api/processes/:name/:action` | session | `action` ∈ `start`, `stop`, `restart`, `reload` |
@@ -846,13 +1290,109 @@ ignored, so a malformed request cannot widen access.
 ```json
 {
   "backgroundService": { "…": "see below" },
-  "pm2": { "installed": true, "version": "6.0.14", "path": "C:\\…\\pm2.cmd" },
+  "pm2": { "installed": true, "version": "6.0.14", "path": "C:\\…\\pm2.cmd", "via": null },
   "dev": false,
   "dataDir": "C:\\Users\\me\\AppData\\Roaming\\easy-devops",
   "install": { "command": "ezz service install", "needsElevation": false, "shell": null },
-  "probes": { "ageMs": 2800, "fresh": true, "pending": false, "refreshing": false }
+  "probes": { "ageMs": 2800, "fresh": true, "pending": false, "refreshing": false },
+  "configDirAccess": {
+    "ok": true,
+    "failures": [],
+    "results": [{ "dir": "C:\\nginx", "status": "ok", "code": null, "op": null }],
+    "fix": null
+  },
+  "operatorConfigAccess": null,
+  "failingRenewals": [],
+  "pm2Boot": null,
+  "operatorHelper": {
+    "supported": true, "installed": true, "running": true, "state": "running",
+    "version": "1.4.13", "expectedVersion": "1.4.13", "serviceConnected": true,
+    "serviceReason": null, "serviceAccount": "NT AUTHORITY\\SYSTEM", "serviceSid": "S-1-5-18",
+    "lastError": null, "fix": null, "text": "Operator helper: running, service connected (v1.4.13)"
+  },
+  "serviceAccount": {
+    "supported": true, "ok": true, "account": "NT AUTHORITY\\SYSTEM", "sid": "S-1-5-18",
+    "source": "query", "rawAccount": "LocalSystem",
+    "configuredAccount": "NT SERVICE\\EasyDevOps", "configuredSid": "S-1-5-80-…",
+    "virtualAccountSid": "S-1-5-80-…", "serviceSids": ["S-1-5-18", "S-1-5-80-…"],
+    "differsFromConfigured": true, "error": null
+  },
+  "nginxOwner": {
+    "managed": false, "startWithService": false, "running": true, "owner": "user",
+    "ownerName": "DOMAIN\\me", "isService": false, "startupEntries": [],
+    "fix": null, "text": "nginx is running as DOMAIN\\me, not the Easy DevOps service."
+  },
+  "pendingNginxApply": { "pending": false }
 }
 ```
+The 1.4.10 fields are additive: `configDirAccess` is
+`checkConfigDirAccess({ nginxDir, sslDir })` on the live settings (write probe
++ listing; `failures` lists denied folders and `fix` names the remedy),
+`operatorConfigAccess` is the recorded `service-state.operatorConfigAccess`
+outcome or `null`, `failingRenewals` is the array from `failingRenewals()` (see
+`GET /api/ssl`), and `pm2Boot` is the recorded `"pm2-startup"` / `"daemon"` or
+`null`.
+
+The 1.4.11 fields are additive and present in both cold and cached reads:
+
+- `operatorHelper` — `{ supported, installed, running, state, version,
+  expectedVersion, serviceConnected, serviceReason, serviceAccount, serviceSid,
+  lastError, fix, text }` from
+  `service.status().operatorHelper` (or `helperStatus()`). On Linux/Windows
+  Personal `{ supported: false, installed: false, state: "unsupported", … }`.
+  `state` is `running` | `stopped` | `failed` | `version_mismatch` |
+  `not_installed` | `unsupported`; `text` is the exact line the Settings →
+  Service card shows. Since 1.4.13 (2.22.0) `serviceReason`, `serviceAccount`
+  and `serviceSid` are additive and `text` for a running helper reads
+  `Operator helper: running, service connected (v<x>)` or
+  `Operator helper: running, service not connected: <reason>`.
+- `serviceAccount` (additive, 1.4.13 / 2.22.0) — the live service identity from
+  `service.status().serviceAccount`: `{ supported, ok, account, sid, source,
+  rawAccount, configuredAccount, configuredSid, virtualAccountSid,
+  serviceSids, differsFromConfigured, error }`. `account` is the account the
+  service really runs as (e.g. `NT AUTHORITY\SYSTEM` on a LocalSystem service);
+  `configuredAccount` is the WinSW XML account. Information only — nothing is
+  changed. `{ supported: false, account: null, … }` on Linux/Windows Personal.
+- `nginxOwner` — `{ managed, startWithService, running, owner, ownerName,
+  isService, startupEntries, fix, text }` from `service.status().nginxOwner`
+  (Part B, D.3).
+- `pendingNginxApply` — `readPendingApply()`: `{ pending: false }` or
+  `{ pending: true, reason: "reload_failed" | "nginx_stopped" |
+  "service_unreachable", detail, files, at }` (D.9).
+- `pm2.via` (additive, 1.4.11) — `"helper"` when this service account reaches
+  PM2 through the operator helper, otherwise `null` (same field as
+  `service:state.pm2.via` in §3.5).
+
+**Operator helper actions (1.4.11, Part A).** `POST
+/api/service/operator-helper/:action` accepts `install`, `start`, `stop`,
+`restart` or `uninstall`; any other `action` is `400 { "error": "Unknown
+operator helper action: …", "code": "unknown_action", "fix" }`. On Windows,
+when the process is not elevated (all five actions need elevation) it answers
+`403` with the shared elevation shape before anything runs:
+
+```json
+{
+  "error": "elevation_required", "code": "elevation_required", "action": "install",
+  "message": "The operator helper 'install' action needs an Administrator PowerShell. Run: ezz operator install",
+  "command": "ezz operator install", "shell": "Administrator PowerShell",
+  "fix": "Open PowerShell with \"Run as administrator\" (Administrator PowerShell) and run: ezz operator install"
+}
+```
+
+When elevated (or on a platform where the action runs) the matching core
+action runs with the data directory. Success is `200 { "ok": true, "action",
+"status", "text" }`. A refusal/failure is `{ "ok": false, "action", "code",
+"error", "fix", … }` with `403` for `elevation_required`, `400` for
+`unsupported`, `404` for `not_found`, `409` for `needs_confirmation` /
+`operator_not_recorded` / `runtime_missing` / `helper_not_running` /
+`version_mismatch` / task/key refusals, and `500` only for operational failures
+— a refusal with a code is never a 500.
+
+`GET /api/service/operator-helper/logs` takes `?lines=N` (clamped to 1–500,
+default 100) and answers `200 { "lines": string[], "text": string }` from
+`readOperatorHelperLog()`. When the helper is not installed it answers `200
+{ "lines": [], "text": "", "note": "…" }`. A read failure is `500 { "error",
+"lines": [], "text": "" }`.
 
 `pm2`, `dev`, `dataDir` and `install` are what remains true: PM2 is still how
 the **user's own** applications run (the Processes page below), `dev` drives the
@@ -1605,6 +2145,50 @@ HTTP, `secure: false`) or `none` (not reachable from outside).
 
 ---
 
+### 2.9 Server features — `src/dashboard/routes/server.js` (mounted at `/api/server`)
+
+Added in 2.21.0 (1.4.12, Part C). Windows Server in Server mode only: on Linux and Windows Personal every answer says the features are not needed and changes nothing. Every route is behind the session auth gate.
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/api/server/features` | session | Each feature's state plus the enable and undo plans (summary before confirmation) |
+| POST | `/api/server/features/enable-all` | session | Enable every feature: each step runs independently |
+| POST | `/api/server/features/undo` | session | Undo every feature and restore the 1.4.11 state |
+
+**`GET /api/server/features`** response `200`:
+
+```json
+{
+  "ok": true, "supported": true, "needed": true, "platform": "windows", "serverMode": true,
+  "features": {
+    "operatorHelper": { "on": true, "state": "running", "installed": true, "running": true, "version": "1.4.12", "expectedVersion": "1.4.12", "lastError": null, "text": "on — running (v1.4.12)", "fix": null },
+    "nginxManagedByService": { "on": true, "text": "on" },
+    "nginxStartWithService": { "on": true, "effective": true, "text": "on" },
+    "nginxOwner": { "on": true, "running": true, "owner": "service", "ownerName": "NT SERVICE\\EasyDevOps", "isService": true, "text": "on — owned by NT SERVICE\\EasyDevOps", "fix": null },
+    "startupEntries": { "on": true, "count": 0, "moved": 0, "entries": [], "text": "on — no nginx Startup entries found", "fix": null }
+  },
+  "allOn": true,
+  "capabilities": { "enableAll": true, "undo": true },
+  "text": "Windows Server features:\n…",
+  "lines": ["…"],
+  "plans": {
+    "enableAll": { "action": "enableAll", "supported": true, "steps": [{ "id": "operator-helper", "title": "…", "willRun": false, "detail": "…" }], "lines": ["…"], "summary": "…", "willRun": 0 },
+    "undo": { "action": "undo", "supported": true, "steps": [], "lines": ["…"], "summary": "…", "willRun": 0 }
+  }
+}
+```
+
+On Linux and Windows Personal: `supported: false, needed: false, features: {}, allOn: false, capabilities: { enableAll: false, undo: false }` with the "not needed" message.
+
+**`POST /api/server/features/enable-all`** and **`POST /api/server/features/undo`** take `{ "confirm": true }` (the body is otherwise ignored):
+
+- `400 { ok: false, code: "needs_confirmation", action, summary, steps, willRun, status, error, fix }` — `confirm` was not `true`; the summary shown before posting. `400 { ok: false, code: "bad_request" }` when `confirm` is not a boolean.
+- `403 { ok: false, code: "elevation_required", needsElevation: true, error, command, shell, fix, summary, steps }` — the dashboard is not elevated. `command` is `ezz server enable-all --confirm` (or `ezz server enable-all --undo --confirm`), `shell` is `Administrator PowerShell`.
+- `200 { ok, action, steps: [{ id, title, status: "ok" | "skipped" | "failed", message, fix }], failed, summary, status, error?, fix? }` — the action ran; `ok` is false when any step failed and every independent step is still listed. Steps: `operator-helper`, `nginx-settings`, `nginx-owner`, `startup-cleanup` for enable-all; `startup-restore`, `nginx-owner-restore`, `nginx-settings`, `operator-helper` for undo.
+- Linux / Windows Personal: `200 { ok: true, supported: false, needed: false, action, steps: [], message, status }` — not needed, nothing changed.
+
+The local action log records `server.enable-all` and `server.undo`. The Settings → Service panel shows the summary in a confirmation dialog and renders every per-step result with its fix.
+
 ---
 
 ## 3. Socket.io events
@@ -1791,6 +2375,7 @@ carries it as `data`, and the stored result keeps it:
 | `hub:manageSSL` | `{ action: renew \| renewAll \| issue \| delete, … }` | `ssl.<action>` |
 | `hub:manageSSL` | `{ action: suggest, domain }` | none (read-only) |
 | `hub:manageProcess` | `{ action: start \| stop \| restart, name }` | `process.<action>` |
+| `hub:serverFeatures` | `{ action: enableAll \| undo, confirm: true }` (2.21.0) | `system.serverFeatures` |
 | `hub:getConfigs` | `{ filename? }` | `nginx.config.view` |
 | `hub:saveConfig` | `{ filename, content, reload? }` | `nginx.config.edit` |
 | `hub:getLogs` | `{ lines? }` | `nginx.logs.view` |
@@ -1836,6 +2421,8 @@ a separate process list per user, so that app is not controllable from here).
 `{ name, action, managed, output }`, where `managed` says whether Easy DevOps
 created the app.
 
+**`hub:serverFeatures`** (2.21.0, 1.4.12 Part C) accepts `{ action: "enableAll" | "undo", confirm: true }` and needs the permission `system.serverFeatures` (System group, grantable). It runs the same steps as `POST /api/server/features/enable-all` / `undo`. Success `data` is `{ ok: true, action, steps: [{ id, title, status: "ok" | "skipped" | "failed", message, fix }], status }`. A missing confirmation is refused with `code: "needs_confirmation"` and the `summary`/`steps` in `data`; not elevated is refused `elevation_required` with `command` (`ezz server enable-all --confirm` or `--undo --confirm`), `shell` and `fix`; Linux/Windows Personal is refused `unsupported` with `needed: false`; a failed step refuses with `ok: false` and the complete per-step `steps` in `data`.
+
 **Refused on a Windows Server service account (1.4.9).** When the agent runs as
 `NT SERVICE\EasyDevOps` in Server mode, PM2 belongs to the operator and the
 service account cannot reach it without spawning a second, service-owned daemon.
@@ -1876,7 +2463,7 @@ the push is skipped and the next reconnect re-sends the full state.
 | `domain:configs` | An explicit Hub projection of every stored domain. It always carries monitoring and ordinary editable fields such as `name`, `enabled`, `port`, `backendHost`, `upstreamType`, `www`, `wildcard`, `behindCloudflare`, safe nested SSL/performance/security values, `advanced.accessLog`, and notification routing. `backendHost` is `null` when a legacy stored value contains URL credentials. `certStatus` (`valid` \| `expiring` \| `expired` \| `not_issued` \| `unreadable`) and `certLabel` may also be present. With `nginx.config.view`, it additionally carries `ssl.certPath`, `ssl.keyPath`, `configFile`, and `advanced.customLocations`. It never carries certificate contents, credentials, or unknown stored fields | On connect, every 5 min, after a pairing/permission revision moves, and after any Hub domain command |
 | `channels:list` | `[{ id, name, type }]` — no webhook URL or bot token | On connect and every 5 min |
 | `cert:expiry` | `[{ domain, expiresAt, daysLeft, status?, label? }]` — `expiresAt` is an ISO string or `null`, `daysLeft` may be negative, and `status`/`label` use the same values as `domain:configs` | On connect and every 12 h, and after any Hub SSL command |
-| `service:state` | `{ installed, running, status, mechanism, mode, startsAt, stoppedByUser, jobsRunningHere, enabledOnBoot, dev, pm2Installed, pm2Version, uptimeMs, versionDrift, runningAsService, version, dataDir, serverMode, runAs, pm2 }` — see **Service state and PM2** below. `installed` is `boolean \| null`, where `null` means protected service files could not be inspected. **A field that is missing means unknown, not false**, which is how a Hub keeps working with an agent older than 1.4.9 | On connect, every 5 min, whenever the shared revision moves, and again as soon as the live service registration has been probed. It describes the **native** service; `pm2` is the user's own PM2, a different thing |
+| `service:state` | `{ installed, running, status, mechanism, mode, startsAt, stoppedByUser, jobsRunningHere, enabledOnBoot, dev, pm2Installed, pm2Version, uptimeMs, versionDrift, runningAsService, version, dataDir, serverMode, runAs, pm2 }` plus the additive 1.4.10–1.4.12 fields (`failingRenewals`, `operatorConfigAccess`, `pm2Boot`, `operatorHelper`, `nginxOwner`, `pendingNginxApply`, `serverFeatures`) — see **Service state and PM2** below. `installed` is `boolean \| null`, where `null` means protected service files could not be inspected. **A field that is missing means unknown, not false**, which is how a Hub keeps working with an agent older than 1.4.9 | On connect, every 5 min, whenever the shared revision moves, and again as soon as the live service registration has been probed. It describes the **native** service; `pm2` is the user's own PM2, a different thing |
 | `processes:list` | `{ daemonRunning, apps, pm2 }` — the same app objects as `GET /api/processes`, the `pm2` object below, and `daemonRunning` as `boolean \| null` (`null` = unknown). Sent on **every** cycle — connect, every 60 s, and after a process action — and never skipped, so an empty list always carries `pm2.reason`. It never starts a PM2 daemon and never runs two `jlist`s for one push. An agent older than 1.4.9 sends `{ daemonRunning, apps }` only | On connect, every 60 s, and after any process action |
 | `deploy:apps` | The **public** app array: `envKeys` (sorted names, never values) instead of `env`, and no credentials. Every `lastRun` is an explicit operational projection. `error`, `reason`, `warnings`, and `logTail` are null/empty unless `deploy.logs` is granted. See §6 | On connect, every 20 s, when any deployment begins or ends, and when a permission revision changes so a revocation takes effect promptly |
 | `deploy:progress` | `{ appId, runId, status, steps: [{ name, status }], stage, skippedStages: string[], lines: string[], skipped?, done, at }`. `steps` comes from the run record's `step` field; `stage` (2.17.0) is the canonical stage the run is in, or `null` when the record has none; `skippedStages` (2.17.0) is the record's own `skippedStages`, or `[]` when it has none. `at` is an ISO string. `lines` is empty unless `deploy.logs` is granted. See §6 | Every second while a run is active, and once with `done: true` when it ends (status no longer running or its lock is released) |
@@ -1918,6 +2505,7 @@ unknown, never `false`**.
 | `serverMode` | `boolean` | The Windows Server-mode marker is present. |
 | `runAs` | `string \| null` | The OS account this process runs as; `NT SERVICE\EasyDevOps` when `runningAsService` is true, otherwise the OS user. |
 | `pm2` | object | `{ state, reason, message, fix, user }`, below. |
+| `serverFeatures` | `object \| null` | 1.4.12 (2.21.0): `{ supported, needed, features, allOn, text, capabilities: { enableAll, undo } }`. `features` has the five entries of `GET /api/server/features` (`operatorHelper`, `nginxManagedByService`, `nginxStartWithService`, `nginxOwner`, `startupEntries`) with each `on`; `supported` is false on Linux/Windows Personal; `null` when the state could not be read. |
 
 The `pm2` object, in both events:
 
@@ -2015,6 +2603,204 @@ notification channel's credentials, a deploy token, an app's environment
 the local job bus after a Hub command, never sent to the Hub.
 
 ---
+
+### 3.6 Hub agent — 1.4.10 additions
+
+Every 1.4.10 change to the agent is additive: an older Hub ignores the new events
+and fields, and a missing field means "unknown". No field was renamed or removed.
+
+#### Agent events (§3.5)
+
+New in 1.4.10 (in addition to the §3.5 events table):
+
+| Event | Payload | Sent |
+|---|---|---|
+| `action:log` | `{ at, source, actor?, action, target? }` — exactly the five documented fields; `at` is an ISO string, `source` is `dashboard` or `cli`, and `actor`/`target` are omitted when absent | While connected, from the local action log (`<dataDir>/action-log.jsonl`). Tailing starts at the **current end of the file** on every connect (history is never replayed), polls every 5 s and watches the data directory, and dedupes by entry id with a bounded set of the last 500 ids. Hub-originated commands are never emitted |
+
+The `cert:expiry` row, as extended in 1.4.10:
+
+| Event | Payload | Sent |
+|---|---|---|
+| `cert:expiry` | `[{ domain, expiresAt, daysLeft, status?, label?, renewal, served }]` — the previous fields are unchanged. `renewal` is `{ lastResult, lastError, failures, lastAttemptAt }` from `sslAutoRenewState` (defaults `null`, `null`, `0`, `null` when never attempted). `served` is `{ notAfter, fingerprintMatches }` from a cached local handshake, or `null` when the handshake could not be measured | On connect, every 12 h, and after any Hub SSL command |
+
+The `service:state` payload gains `failingRenewals`, `operatorConfigAccess`,
+`pm2Boot`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `failingRenewals` | `object \| null` | `{ count, first }` where `first` lists at most five `{ domain, lastError }` entries from `failingRenewals()`. `null` only when the state could not be read |
+| `operatorConfigAccess` | `object \| null` | `{ ok, fix, dirs: [{ dir, status, reason }] }` from `service-state.operatorConfigAccess`, or `null` when no grant has been recorded |
+| `pm2Boot` | `string \| null` | `pm2-startup`, `daemon`, or `null` when not recorded |
+
+The `nginx:status` row, as extended in 1.4.10:
+
+| Event | Payload | Sent |
+|---|---|---|
+| `nginx:status` | `{ running, version, rejectUnknown }` (`version` may be `null`). `rejectUnknown` is additive: the fields of `catchAllStatus()` (`enabled`, `setting`, `notice`, `mode`, `conflicts`, `nginxVersion`) plus `unknownHosts`: the `{ hosts, source, note }` object from `unknownHostsSeen({ days: 7 })` (or `null` if unreadable) | Every 5 s, and on connect |
+
+The `command:progress` payload gains an optional `serverId`:
+
+| Event | Payload | Sent |
+|---|---|---|
+| `command:progress` | `{ requestId, serverId?, step, status, detail?, domain?, at }` — `serverId` is copied from the stored hub link record and omitted when unknown; the other fields are unchanged | Unchanged |
+
+The `service_account` fix texts in **Service state and PM2 (1.4.9)** are, from 1.4.10,
+append the same sentence:
+
+> ` The operator helper that lets the Hub control PM2 is planned for 1.4.11.`
+
+This applies to both `service_account` variants (operator known and unknown), in
+`service:state.pm2.fix`, `processes:list.pm2.fix`, the `hub:manageProcess`
+refusal and the `hub:manageDeploy` `start|stop|restart` refusal.
+
+#### Commands (§3.4)
+
+The command/permission table, as of 1.4.10:
+
+| Command | Payload | Permission |
+|---|---|---|
+| `hub:nginxAction` | `{ action: start \| stop \| restart \| reload \| test \| rejectUnknown, … }` | `nginx.<action>`; `rejectUnknown` needs `nginx.config.edit` **and** `nginx.reload` (it writes the catch-all and reloads) |
+| `hub:manageSSL` | `{ action: renew \| renewAll \| issue \| delete \| suggest \| fixChallenge, … }` | `ssl.<action>`; `suggest` → `nginx.config.view`; `fixChallenge` → `nginx.config.view` for a preview, `nginx.config.edit` **and** `nginx.reload` when `confirm === true`; `delete` → `ssl.delete`, plus `domains.edit` and `nginx.reload` when `inUse` is `remove-https` or `replace` |
+| `hub:manageDeploy` | `{ action: start \| stop \| restart, id }` | `process.start`, `process.stop`, `process.restart` (per app through `id`) |
+| `hub:saveConfig` | `{ filename, content, reload?, preview? }` | `nginx.config.view` when `preview === true`, otherwise `nginx.config.edit` |
+| `hub:configBackup` | `{ action: list \| restore, filename, id? }` | `list` → `nginx.config.view`; `restore` → `nginx.config.edit` **and** `nginx.reload` |
+
+**`hub:manageDeploy { action: "start" | "stop" | "restart", id }`** resolves the
+id in the deploy registry to the app's PM2 process name (`ez-<id>`, validated)
+and controls it through `core/runner.js`. `start` on an existing app is a
+restart, matching PM2. Success data: `{ id, action, name, managed, output }`.
+An unknown or malformed id is a 404-style refusal: `ok: false`, `error: "No app
+named \"<id>\"."`, `data: { ok: false, status: 404, code: "app_not_found",
+error }`; nothing is spawned. On a Windows Server service account the command
+is refused before any spawn with the same shape and wording as
+`hub:manageProcess` (`{ ok: false, reason: "service_account", message, fix,
+user }`, with the 1.4.11 sentence in `fix`).
+
+**`hub:nginxAction { action: "rejectUnknown", enabled, confirmDisableDistroDefault? }`**
+calls `enableCatchAll({ confirmDisableDistroDefault: confirmDisableDistroDefault
+=== true })` when `enabled` is `true` and `disableCatchAll()` when it is
+`false`. A non-boolean `enabled` is refused. Success data is
+`{ action: "rejectUnknown", ...result }` from `enableCatchAll()` /
+`disableCatchAll()`. A structured refusal (`default_server_conflict`,
+`needs_confirmation`, …) is returned as `ok: false` with the result in `data`
+and its `error`/`fix` in `error`.
+
+**`hub:saveConfig` with `preview: true`** calls `previewSave()` and writes
+nothing, takes no backup and does not reload. It needs only
+`nginx.config.view`. Success data: `{ filename, diff, exists, status }`. A
+normal save calls `saveConfig(filename, content, { reload: false })` and keeps
+its own reload behind the separate `nginx.reload` permission; its data adds
+`backupId` (`string | null`) beside the existing `filename`, `output`,
+`reloadRequested`, `reloaded`, `reloadDetail`.
+
+**`hub:configBackup`** lists or restores a file from the shared backup store.
+`list` success data: `{ filename, backups: [{ id, reason, at, size, sha256 }] }`
+(newest first; the server-local backup path is never sent). `restore` needs
+`{ filename, id }`, calls `restoreConfigBackup(filename, id)` (backup, write,
+test, reload, rollback on failure), and success data is `{ filename, id,
+output, backupId, reloaded }`. A rejected restore throws with nginx's output or
+the backup store's message.
+
+**`hub:manageSSL { action: "fixChallenge", domain, confirm }`** calls
+`addChallengeLocation(domain, { confirm: confirm === true })`. With `confirm`
+false/absent it only previews: success data `{ ok: true, domain, confirm: false,
+diff, mode, changed }` and nothing is written. With `confirm: true` success data
+is `{ ok: true, domain, confirm: true, diff, backupId }`; a failure is
+`{ ok: false, domain, confirm: true, code, diff, backupId, error }`.
+
+**`hub:manageSSL { action: "delete", domain, inUse?, replacement? }`** forwards
+`inUse` (`refuse` default, `remove-https`, `replace`) and `replacement` to
+`deleteCertificate()`. Success adds `action` and `changedDomains`/`domains` when
+present. The in-use refusal keeps the 1.4.9 `code: "cert_in_use"` and `usedBy`
+and adds `domains: [names]` and `choices: ["renew", "replace", "remove-https"]`
+(alongside the existing basename/line `references`). New refusal codes:
+`invalid_option`, `replacement_mismatch` (`replacement`, `uncovered`,
+`mismatches`), and `hand_edited`.
+
+**`hub:manageSSL` `renew`, `renewAll` and `issue`** accept `allowStop`. It is
+passed as `allowStop: true` **only** when the payload's `allowStop === true`
+(exact boolean); any other value passes `false`. When the issuer refuses because
+standalone mode would stop nginx, the failure result carries top-level `code:
+"needs_stop_confirmation"`, `reason` and `fix` beside its existing `error`
+shape, so the Hub can ask for confirmation and retry with `allowStop: true`.
+
+#### Hub agent — 1.4.11 additions (contract 2.20.0, 2026-12-16)
+
+All 1.4.11 agent-side changes are additive for an older Hub and for agents
+older than 1.4.11 (a missing field means unknown, never false; old Hubs ignore
+unknown fields).
+
+**§3.5 `nginx:status`** — `rejectUnknown` gains
+`capabilities: { "manage": true, "challengePath": boolean }` (D.11).
+`manage` is the literal `true` for 1.4.11. `challengePath` is `true` only when
+the catch-all config the agent would write or keep carries the ACME challenge
+location (`/.well-known/acme-challenge/`): `true` while the catch-all is absent
+and, for an existing `00-easy-devops-catchall.conf`, true only when its text
+contains that path (`catchAllStatus().challengePath`). The event also gains an
+additive `owner` object (D.3): `{ managed, startWithService, running, owner,
+ownerName, isService, startupEntries, fix, text }`.
+
+**§3.5 `service:state`** — gains (D.3/D.9):
+
+| Field | Shape |
+|---|---|
+| `operatorHelper` | `{ supported, installed, running, state, version, expectedVersion, serviceConnected, serviceReason, serviceAccount, serviceSid, lastError, fix, text }` (1.4.13 adds `serviceReason`, `serviceAccount`, `serviceSid`) |
+| `nginxOwner` | `{ managed, startWithService, running, owner, ownerName, isService, startupEntries, fix, text }` |
+| `pendingNginxApply` | `{ pending: false }` or `{ pending: true, reason: "reload_failed" \| "nginx_stopped" \| "service_unreachable", detail, files, at }` |
+| `pm2.via` | `"helper" \| null` — `"helper"` when PM2 runs through the operator helper; `null` otherwise |
+
+**§3.5 SSL certificate payload (`cert:expiry`)** — gains an additive
+`unmanaged` array (D.6), the same entries as `GET /api/ssl/unmanaged`:
+`{ certFile, keyFile, names, notAfter, daysLeft, expired, nearExpiry, usedBy
+}`. It is empty when no active nginx file references a certificate outside
+`sslDir`.
+
+**§3.4 `hub:nginxAction` (`rejectUnknown`, D.9/D.11)** — accepts optional
+`expectedEnabled: boolean | null`. `null`/absent means no check; a boolean that
+differs from `catchAllStatus().enabled` immediately before changing is refused
+without changing anything:
+
+```json
+{
+  "ok": false, "code": "state_changed",
+  "current": { "enabled": true, "setting": true, "notice": false,
+               "mode": "reject_handshake", "nginxVersion": "nginx/1.26.2" },
+  "error": "…", "fix": "…"
+}
+```
+
+The refusal is delivered as the command error `data`, like the other structured
+refusals. Success and refusal results carry `output` (the `nginx -t` output
+string), `reloaded` (boolean), `restored` (boolean on **every** failure: true
+when previous files are back or nothing was touched, false when a tested change
+stays pending) and optional `pendingApply` (D.9).
+
+**§3.4 `hub:manageDomain`** — new action
+`{ "action": "rewrite", "name": "example.com", "overwrite"?: boolean }`,
+requiring `domains.edit` + `nginx.reload`. It runs the same
+backup/write/`nginx -t`/reload/restore pipeline as
+`POST /api/domains/:name/rewrite-config` and returns its apply fields.
+
+**§3.4 `hub:manageSSL`** — new action
+`{ "action": "takeOverUnmanaged", "file", "domain"?, "confirm"?: boolean }`.
+With `confirm: true` it requires `ssl.issue`, `nginx.config.edit` and
+`nginx.reload`; a preview (`confirm` absent/false) requires
+`nginx.config.view`. It behaves like `POST /api/ssl/unmanaged/take-over`:
+confirm false returns `needs_confirmation`; issuance failure changes nothing;
+success rewrites the file and reloads.
+
+**§3.4 `hub:saveConfig`** — a reload failure after a passed `nginx -t` is a
+structured refusal, not a save error that restores the file:
+
+```json
+{ "ok": false, "code": "reload_failed", "saved": true, "restored": false,
+  "pendingApply": true, "error": "…", "output": "…" }
+```
+
+**§3.4 `hub:manageProcess` / `hub:manageDeploy { action: "start" | "stop" |
+"restart" }`** — work on Windows Server when the operator helper is usable and
+authenticated; they are refused with the existing `service_account` refusal
+when it is not (no behavior change for older agents or a missing helper).
 
 ## 4. Non-API routes
 

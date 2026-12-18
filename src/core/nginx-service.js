@@ -194,7 +194,9 @@ async function rewriteReloadAccessDenied(output, deps = {}) {
   if (owner === null || owner === undefined) {
     try { owner = await resolveNginxOwnerForDiagnosis({ deps }); } catch { owner = null; }
   }
-  return describeNginxAccessDenied(text, owner) ?? text;
+  return await describeNginxAccessDeniedFor(text, { deps, owner })
+    ?? describeNginxAccessDenied(text, owner)
+    ?? text;
 }
 
 async function finishReloadResult(normalized, deps = {}) {

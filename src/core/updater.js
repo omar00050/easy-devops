@@ -59,6 +59,10 @@ import { createRequire } from 'module';
 import { runFile } from './shell.js';
 import { getDataDir, isWindows, neutralCwd } from './platform.js';
 import { closeDb, initDb } from './db.js';
+import {
+  suspendOperatorHelper,
+  resumeOperatorHelper,
+} from './service/helperControl.js';
 import { detectInstallSource, describeUnmanaged } from './installSource.js';
 import { inspect as inspectLock } from './daemon/lock.js';
 import { loadConfig } from './config.js';
@@ -549,6 +553,34 @@ export async function prepareUpdate({
   // stopped, before npm or the new post-update command can change them.
   let transaction = { ok: true, root: null };
   if (state.serviceSteps) {
+    const helperSuspended = await (deps.suspendOperatorHelper ?? suspendOperatorHelper)({
+      dataDir,
+      log,
+      deps: deps.helperControlDeps ?? {},
+    });
+    if (helperSuspended?.ok === false) {
+      const back = await restoreStoppedService({
+        service,
+        dataDir,
+        verifyMs,
+        inspectLockFn: deps.inspectLock,
+        from,
+        log,
+      });
+      return {
+        ok: false,
+        failure: fail({
+          step: 'helper',
+          reason: `the operator helper could not be stopped before the runtime copy is replaced: ${helperSuspended?.reason ?? 'unknown error'}. `
+            + 'Run ezz operator stop from an Administrator PowerShell, then run ezz update again. '
+            + (back.started ? 'The service was started again.' : `The service did not start again: ${back.reason}`),
+          restarted: back.started,
+          restored: back.ok,
+          rollbackVersionConfirmed: back.versionConfirmed,
+          rollbackReason: back.reason,
+        }),
+      };
+    }
     try {
       transaction = await (deps.captureUpdateState ?? captureUpdateState)({
         dataDir,
@@ -568,6 +600,13 @@ export async function prepareUpdate({
         from,
         log,
       });
+      try {
+        await (deps.resumeOperatorHelper ?? resumeOperatorHelper)({
+          dataDir,
+          log,
+          deps: deps.helperControlDeps ?? {},
+        });
+      } catch { /* the snapshot failure is what matters */ }
       return {
         ok: false,
         failure: fail({
@@ -608,7 +647,28 @@ export async function prepareUpdate({
  *
  * @returns {Promise<Object>} the same result shape performUpdate() returns
  */
-export async function finishUpdate({ plan, dataDir, log, deps } = {}) {
+export async function finishUpdate(options = {}) {
+  const plan = options?.plan;
+  const dataDir = options?.dataDir ?? plan?.dataDir ?? null;
+  const log = options?.log ?? plan?.log ?? (() => {});
+  try {
+    return await finishUpdateCore(options);
+  } finally {
+    if (dataDir) {
+      try {
+        await (options?.deps?.resumeOperatorHelper
+          ?? plan?.deps?.resumeOperatorHelper
+          ?? resumeOperatorHelper)({
+          dataDir,
+          log,
+          deps: plan?.deps?.helperControlDeps ?? options?.deps?.helperControlDeps ?? {},
+        });
+      } catch { /* a resume failure is a warning, never an update failure */ }
+    }
+  }
+}
+
+async function finishUpdateCore({ plan, dataDir, log, deps } = {}) {
   if (!plan) throw new Error('finishUpdate requires a prepared update plan.');
   const finalDataDir = plan.dataDir ?? dataDir ?? getDataDir();
   const finalLog = log ?? plan.log ?? (() => {});

@@ -70,6 +70,7 @@ import {
   recordRuntime,
   waitForDaemon,
 } from './index.js';
+import { suspendOperatorHelper, resumeOperatorHelper } from './helperControl.js';
 
 const require = createRequire(import.meta.url);
 
@@ -729,7 +730,23 @@ async function applyWindowsPersonal({ nodeExe, dataDir, log, deps = {} }) {
  * @param {(line: string) => void} [opts.log]
  * @returns {Promise<Object>}
  */
-export async function update({
+export async function update(options = {}) {
+  const dataDir = options?.dataDir ?? getDataDir();
+  const log = options?.log ?? (() => {});
+  try {
+    return await updateCore(options);
+  } finally {
+    try {
+      await (options?.deps?.resumeOperatorHelper ?? resumeOperatorHelper)({
+        dataDir,
+        log,
+        deps: options?.deps?.helperControlDeps ?? {},
+      });
+    } catch { /* the runtime update result is what matters */ }
+  }
+}
+
+async function updateCore({
   target,
   dataDir = getDataDir(),
   log = () => {},
@@ -797,6 +814,27 @@ export async function update({
       reason: stopped.reason,
       needsElevation: stopped.needsElevation ?? false,
       untouched: true,
+    };
+  }
+
+  // 3b. The helper runs `<runtime>\node.exe`; stop it before the swap and
+  // start it again afterwards when it was running.
+  const helperSuspended = await (deps.suspendOperatorHelper ?? suspendOperatorHelper)({
+    dataDir,
+    log,
+    deps: deps.helperControlDeps ?? {},
+  });
+  if (helperSuspended?.ok === false) {
+    let restarted;
+    try { restarted = await service.start({ log }); } catch (error) { restarted = { ok: false, reason: error.message }; }
+    return {
+      ok: false,
+      step: 'helper',
+      reason: `the operator helper could not be stopped before the runtime is swapped: ${helperSuspended?.reason ?? 'unknown error'}. `
+        + (restarted.ok ? 'The service is running.' : `The service is NOT running: ${restarted.reason ?? 'it was not started'}.`)
+        + '\nRun ezz operator stop from an Administrator PowerShell, then run ezz runtime update again.',
+      restarted: restarted.ok,
+      next: 'ezz service status',
     };
   }
 
