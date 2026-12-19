@@ -1,8 +1,10 @@
+# EASY_DEVOPS_PIPE_HOST_VERSION: 1.4.15
 param(
   [Parameter(Mandatory = $true)][string]$PipeName,
   [Parameter(Mandatory = $true)][string]$KeyFile,
   [Parameter(Mandatory = $true)][string]$OperatorSid,
   [AllowEmptyString()][string]$ServiceSids = '',
+  [AllowEmptyString()][string]$ServiceDaemonPids = '',
   [Parameter(Mandatory = $true)][string]$ServiceAccount,
   [Parameter(Mandatory = $true)][string]$Version
 )
@@ -17,6 +19,23 @@ param(
 # service really runs as (passed as SIDs in -ServiceSids by the Node helper),
 # in addition to the virtual account NT SERVICE\EasyDevOps. -ServiceAccount is
 # a display name for logs only; identity checks compare SIDs, never names.
+#
+# 1.4.15: a SYSTEM client cannot be identified by impersonation from the
+# non-elevated operator pipe host (GetImpersonationUserName returns null), so
+# when the identity check does not identify the client the host reads the
+# client process id with GetNamedPipeClientProcessId (P/Invoke via Add-Type)
+# and accepts it as the service only when that PID is one of the live daemon
+# node.exe processes passed in -ServiceDaemonPids. The Node helper still
+# requires the HMAC handshake before accepting any service message. If the
+# identity cannot be read and the PID cannot be read (or no daemon PID list is
+# available), the connection is accepted as the service on the HMAC handshake
+# alone and one fallback line is logged per host start; the key is readable
+# only by SYSTEM, Administrators, the service account and the operator, so a
+# client that has the key already has at least the operator's rights. A valid
+# third-account identity or a readable PID that does not match the live daemon
+# is refused and logged. The operator role keeps its identity check.
+# The per-connection reader uses ReadLineAsync on Asynchronous pipes so the
+# main stdin loop can write to the pipe while a read is pending.
 
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
@@ -61,6 +80,36 @@ if ($serviceSidList.Count -eq 0) {
   exit 2
 }
 
+$serviceDaemonPidList = @()
+foreach ($part in @([string]$ServiceDaemonPids -split ';')) {
+  $candidate = $part.Trim()
+  if ($candidate -match '^\d+$') {
+    $pidValue = [int]$candidate
+    if ($pidValue -gt 0 -and -not ($serviceDaemonPidList -contains $pidValue)) { $serviceDaemonPidList += $pidValue }
+  }
+}
+
+if (-not ('EasyDevOpsPipeNative' -as [type])) {
+  try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class EasyDevOpsPipeNative {
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool GetNamedPipeClientProcessId(IntPtr hNamedPipe, out uint lpdwProcessId);
+  public static int GetClientProcessId(IntPtr hNamedPipe) {
+    uint processId = 0;
+    if (!GetNamedPipeClientProcessId(hNamedPipe, out processId)) return 0;
+    return (int)processId;
+  }
+}
+'@
+  } catch {
+    Write-HostError ("operator-helper pipe host: could not load the named pipe client process id helper: " + $_.Exception.Message)
+    exit 2
+  }
+}
+
 $pipe = $null
 $pool = $null
 $acceptPs = $null
@@ -100,7 +149,7 @@ try {
   # short operator requests could not overlap. Use one slot per connection;
   # PipeOptions.FirstPipeInstance still stops another process taking the name.
   $MaxServerInstances = 8
-  $firstOptions = [System.IO.Pipes.PipeOptions]::WriteThrough -bor [System.IO.Pipes.PipeOptions]::FirstPipeInstance
+  $firstOptions = [System.IO.Pipes.PipeOptions]::WriteThrough -bor [System.IO.Pipes.PipeOptions]::Asynchronous -bor [System.IO.Pipes.PipeOptions]::FirstPipeInstance
 
   try {
     $pipe = [System.IO.Pipes.NamedPipeServerStream]::new(
@@ -141,7 +190,7 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $reader = New-Object System.IO.StreamReader($Entry.Pipe, $utf8, $false, 4096, $true)
 try {
   while ($true) {
-    $line = $reader.ReadLine()
+    $line = $reader.ReadLineAsync().GetAwaiter().GetResult()
     if ($null -eq $line) { break }
     $payload = [ordered]@{ conn = [int]$Entry.Id; line = [string]$line }
     $json = $payload | ConvertTo-Json -Compress -Depth 4
@@ -162,9 +211,9 @@ try {
 '@
 
   $acceptScript = @'
-param($InitialPipe, $PipeName, $Security, $Connections, $OutputLock, $Stdout, $Stderr, $Pool, $ReaderScript, $ServiceAccount, $ServiceSidList, $OperatorSid, $MaxServerInstances)
+param($InitialPipe, $PipeName, $Security, $Connections, $OutputLock, $Stdout, $Stderr, $Pool, $ReaderScript, $ServiceAccount, $ServiceSidList, $ServiceDaemonPids, $OperatorSid, $MaxServerInstances)
 function Open-ListeningPipe([bool]$First) {
-  $options = [System.IO.Pipes.PipeOptions]::WriteThrough
+  $options = [System.IO.Pipes.PipeOptions]::WriteThrough -bor [System.IO.Pipes.PipeOptions]::Asynchronous
   if ($First) { $options = $options -bor [System.IO.Pipes.PipeOptions]::FirstPipeInstance }
   return [System.IO.Pipes.NamedPipeServerStream]::new($PipeName, [System.IO.Pipes.PipeDirection]::InOut, $MaxServerInstances, [System.IO.Pipes.PipeTransmissionMode]::Byte, $options, 65536, 65536, $Security)
 }
@@ -193,27 +242,74 @@ function Resolve-ClientSid([string]$name) {
     return $null
   }
 }
+function Get-PipeClientPid($pipe) {
+  # EZ_TEST-only fault injection for the real pipe-host test; the helper never sets these.
+  if ($env:EZ_TEST -eq '1' -and $env:EASY_DEVOPS_PIPE_HOST_TEST_UNREADABLE_PID -eq '1') { return $null }
+  try {
+    if ($null -eq $pipe -or $null -eq $pipe.SafePipeHandle) { return $null }
+    $handle = $pipe.SafePipeHandle.DangerousGetHandle()
+    if ($handle -eq [IntPtr]::Zero) { return $null }
+    $value = [EasyDevOpsPipeNative]::GetClientProcessId($handle)
+    if ($value -gt 0) { return [int]$value }
+  } catch {
+  }
+  return $null
+}
 $serviceSidSet = @{}
 foreach ($sidValue in $ServiceSidList) { $serviceSidSet[[string]$sidValue] = $true }
+$servicePidSet = @{}
+foreach ($pidValue in $ServiceDaemonPids) { $servicePidSet[[int]$pidValue] = $true }
+$daemonPidListText = '(none resolved)'
+if ($ServiceDaemonPids.Count -gt 0) { $daemonPidListText = ($ServiceDaemonPids -join ', ') }
+$fallbackLogged = $false
 $pipe = $InitialPipe
 $nextId = 0
 while ($true) {
   try { $pipe.WaitForConnection() } catch { break }
   $clientName = $null
-  try { $clientName = $pipe.GetImpersonationUserName() } catch { $clientName = $null }
+  # EZ_TEST-only identity override for the real pipe-host test; the helper never sets it.
+  if ($env:EZ_TEST -eq '1' -and $env:EASY_DEVOPS_PIPE_HOST_TEST_CLIENT_NAME) {
+    $clientName = [string]$env:EASY_DEVOPS_PIPE_HOST_TEST_CLIENT_NAME
+  } elseif (-not ($env:EZ_TEST -eq '1' -and $env:EASY_DEVOPS_PIPE_HOST_TEST_UNREADABLE_IDENTITY -eq '1')) {
+    try { $clientName = $pipe.GetImpersonationUserName() } catch { $clientName = $null }
+  }
   $clientSid = Resolve-ClientSid $clientName
+  $clientPid = Get-PipeClientPid $pipe
   $role = $null
+  $via = $null
   if ($clientSid) {
-    if ($serviceSidSet.ContainsKey([string]$clientSid)) { $role = 'service' }
-    elseif ([string]$clientSid -ieq [string]$OperatorSid) { $role = 'operator' }
+    if ($serviceSidSet.ContainsKey([string]$clientSid)) { $role = 'service'; $via = 'identity' }
+    elseif ([string]$clientSid -ieq [string]$OperatorSid) { $role = 'operator'; $via = 'identity' }
+  }
+  if (-not $role) {
+    if ($null -ne $clientPid -and $servicePidSet.ContainsKey([int]$clientPid)) {
+      $role = 'service'
+      $via = 'pid'
+    } elseif ($clientSid) {
+      $role = $null
+    } elseif ($null -eq $clientPid -or $servicePidSet.Count -eq 0) {
+      if (-not $fallbackLogged) {
+        Write-Refusal ("operator-helper pipe host: could not read the client identity and could not match its process id; accepting the service connection on the HMAC handshake alone. The helper key is readable only by SYSTEM, Administrators, the service account and the operator, so a client with the key already has at least the operator's rights. Service account: " + $ServiceAccount + "; operator SID: " + $OperatorSid + ".")
+        $fallbackLogged = $true
+      }
+      $role = 'service'
+      $via = 'hmac'
+    }
   }
   if (-not $role) {
     $seenName = if ($clientName) { [string]$clientName } else { '(unknown)' }
     $seenSid = if ($clientSid) { [string]$clientSid } else { 'no SID' }
+    $seenPid = if ($null -ne $clientPid) { 'pid ' + [int]$clientPid } else { 'pid unknown' }
     $reason = 'not the Easy DevOps service or the operator account'
-    if (-not $clientName) { $reason = 'could not read the client identity' }
-    elseif (-not $clientSid) { $reason = 'could not resolve the client identity to a SID' }
-    Write-Refusal ("operator-helper pipe host: refused pipe client " + $seenName + " (" + $seenSid + "): " + $reason + ". Service account: " + $ServiceAccount + "; accepted service SIDs: " + ($ServiceSidList -join ', ') + "; operator SID: " + $OperatorSid + ".")
+    if (-not $clientName) {
+      if ($null -ne $clientPid) { $reason = 'the client process is not the live Easy DevOps service daemon' }
+      else { $reason = 'could not read the client identity' }
+    } elseif (-not $clientSid) {
+      $reason = 'could not resolve the client identity to a SID'
+    } elseif ($null -ne $clientPid) {
+      $reason = 'the client process id ' + [int]$clientPid + ' is not the live Easy DevOps service daemon'
+    }
+    Write-Refusal ("operator-helper pipe host: refused pipe client " + $seenName + " (" + $seenSid + ", " + $seenPid + "): " + $reason + ". Service account: " + $ServiceAccount + "; accepted service SIDs: " + ($ServiceSidList -join ', ') + "; expected service daemon PIDs: " + $daemonPidListText + "; operator SID: " + $OperatorSid + ".")
     try { $pipe.Disconnect(); $pipe.Dispose() } catch {}
   } else {
     $nextId = $nextId + 1
@@ -221,7 +317,8 @@ while ($true) {
     $writer.AutoFlush = $true
     $entry = [pscustomobject]@{ Id = $nextId; Pipe = $pipe; Writer = $writer; Role = $role; Lock = (New-Object System.Object) }
     $Connections[$nextId] = $entry
-    $payload = [ordered]@{ conn = [int]$nextId; event = 'connected'; role = [string]$role; sid = [string]$clientSid; name = [string]$clientName }
+    $clientPidValue = if ($null -ne $clientPid) { [int]$clientPid } else { $null }
+    $payload = [ordered]@{ conn = [int]$nextId; event = 'connected'; role = [string]$role; sid = [string]$clientSid; name = [string]$clientName; pid = $clientPidValue; via = [string]$via }
     $json = $payload | ConvertTo-Json -Compress -Depth 4
     [System.Threading.Monitor]::Enter($OutputLock)
     try { $Stdout.WriteLine($json); $Stdout.Flush() } finally { [System.Threading.Monitor]::Exit($OutputLock) }
@@ -257,6 +354,7 @@ while ($true) {
     AddArgument($readerScript).
     AddArgument($ServiceAccount).
     AddArgument($serviceSidList).
+    AddArgument($serviceDaemonPidList).
     AddArgument($OperatorSid).
     AddArgument($MaxServerInstances)
   [void]$acceptPs.BeginInvoke()

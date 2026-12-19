@@ -13,11 +13,12 @@
 import * as serverFeatures from '../../core/server-features.js';
 import { getDataDir } from '../../core/platform.js';
 import { requireElevation as defaultRequireElevation } from '../elevation.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import {
   hasFlag, makeIo, emit, fail, isInteractive, askConfirm, recordAction,
 } from './shared.js';
 
-const ACTIONS = ['status', 'enable-all'];
+const ACTIONS = COMMAND_ACTIONS.server;
 
 function defaults(deps = {}) {
   return {

@@ -8,7 +8,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const { installRuntimeStubs, OPTIONAL_DAEMON_PACKAGES } = await import('../src/core/service/runtime.js');
 const root = path.join(TEST_DATA_DIR, 'runtime', 'app');
-for (const file of ['package.json', 'src/cli/index.js', 'src/core/service/runtime-boundary.cjs', 'src/core/service/runtime-loader.mjs']) {
+for (const file of ['package.json', 'src/cli/index.js', 'src/cli/commandRegistry.js', 'src/core/service/runtime-boundary.cjs', 'src/core/service/runtime-loader.mjs']) {
   const target = path.join(root, file);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.copyFileSync(new URL(`../${file}`, import.meta.url), target);

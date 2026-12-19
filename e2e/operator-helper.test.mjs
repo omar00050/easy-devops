@@ -746,6 +746,7 @@ async function main() {
     const via = runner.pm2Access({ deps: { ...serviceDeps, helperAvailable: () => true } });
     check('pm2Access with helperAvailable true returns ok and via helper',
       via.ok === true && via.via === 'helper', JSON.stringify(via));
+    db.dbSet('service-state', {});
     const refused = runner.pm2Access({ deps: { ...serviceDeps, helperAvailable: () => false } });
     check('without the helper the refusal keeps reason/user/message and the fix names ezz operator install',
       refused.ok === false && refused.reason === 'service_account' && refused.user === 'admin'

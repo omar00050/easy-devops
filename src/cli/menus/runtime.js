@@ -21,8 +21,9 @@ import * as runtimeUpdate from '../../core/service/runtimeUpdate.js';
 import * as service from '../../core/service/index.js';
 import { page, pause } from '../ui/page.js';
 import { requireElevation } from '../elevation.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 
-const ACTIONS = ['status', 'update'];
+const ACTIONS = COMMAND_ACTIONS.runtime;
 
 /**
  * @param {string} action

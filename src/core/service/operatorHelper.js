@@ -754,7 +754,12 @@ function helperText({ state, version, expectedVersion, lastError, fix, serviceCo
     return `Operator helper: running, service not connected: ${reason}`;
   }
   if (state === 'stopped') return 'Operator helper: stopped — start it with ezz operator start (Administrator PowerShell).';
-  if (state === 'failed') return `Operator helper: failed — ${lastError}. Fix: ${fix}`;
+  if (state === 'failed') {
+    const detail = lastError === 'pipe_host_version_mismatch' && serviceReason
+      ? serviceReason
+      : lastError;
+    return `Operator helper: failed — ${detail}. Fix: ${fix}`;
+  }
   if (state === 'version_mismatch') {
     return `Operator helper: failed — version mismatch (helper v${version}, service v${expectedVersion}). Fix: run ezz service repair from an Administrator PowerShell.`;
   }
@@ -766,7 +771,7 @@ function failureFix(lastError) {
   if (/key_missing|operator_not_recorded/i.test(code)) {
     return 'run ezz operator install from an Administrator PowerShell.';
   }
-  if (/version_mismatch/i.test(code)) {
+  if (/version_mismatch|pipe_host_version_mismatch|stale pipe-host/i.test(code)) {
     return 'run ezz service repair from an Administrator PowerShell.';
   }
   return 'run ezz operator restart from an Administrator PowerShell.';
@@ -837,6 +842,7 @@ export async function helperStatus({ dataDir, deps = {} } = {}) {
     let state;
     if (!installed) state = 'not_installed';
     else if (version !== null && version !== expectedVersion) state = 'version_mismatch';
+    else if (lastError === 'pipe_host_version_mismatch') state = 'failed';
     else if (lastError && !fresh) state = 'failed';
     else if (fresh && status?.pipeReady === true) state = 'running';
     else state = 'stopped';

@@ -709,21 +709,38 @@ async function removeObsoleteServiceFiles({
  *                     registrationFailed?: boolean, failedStep?: string,
  *                     installProgress?: Object|null }>}
  */
+async function prepareAndResumeHelper(options, dataDir, result) {
+  const log = options?.log ?? (() => {});
+  const helperDeps = options?.deps?.helperControlDeps ?? {};
+  const prepare = options?.deps?.prepareHelperBeforeResume;
+  if (typeof prepare === 'function' && result?.ok === true) {
+    let prepared = null;
+    try {
+      prepared = await prepare({ dataDir, log });
+    } catch (error) {
+      prepared = { ok: false, reason: error?.message ?? String(error) };
+    }
+    if (prepared && prepared.ok === false) {
+      try {
+        log('The operator helper was not started again because it could not be refreshed first. Run ezz service repair from an Administrator PowerShell.');
+      } catch { /* the caller's result is what matters */ }
+      return;
+    }
+  }
+  try {
+    await resumeOperatorHelper({ dataDir, log, deps: helperDeps });
+  } catch { /* the caller's result is what matters */ }
+}
+
 export async function install(options = {}) {
   const dataDir = options?.dataDir;
+  let result = null;
   try {
-    return await installCore(options);
+    result = await installCore(options);
+    return result;
   } finally {
     invalidateServiceIdentity();
-    if (dataDir) {
-      try {
-        await resumeOperatorHelper({
-          dataDir,
-          log: options?.log ?? (() => {}),
-          deps: options?.deps?.helperControlDeps ?? {},
-        });
-      } catch { /* the install result is what matters */ }
-    }
+    if (dataDir) await prepareAndResumeHelper(options, dataDir, result);
   }
 }
 
@@ -2382,19 +2399,13 @@ export function readLogs({
  */
 export async function repair(options = {}) {
   const dataDir = options?.dataDir;
+  let result = null;
   try {
-    return await repairCore(options);
+    result = await repairCore(options);
+    return result;
   } finally {
     invalidateServiceIdentity();
-    if (dataDir) {
-      try {
-        await resumeOperatorHelper({
-          dataDir,
-          log: options?.log ?? (() => {}),
-          deps: options?.deps?.helperControlDeps ?? {},
-        });
-      } catch { /* the repair result is what matters */ }
-    }
+    if (dataDir) await prepareAndResumeHelper(options, dataDir, result);
   }
 }
 

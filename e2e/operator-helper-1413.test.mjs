@@ -246,7 +246,7 @@ async function main() {
     const paths = runMod.operatorHelperPaths(dataDir);
     fs.mkdirSync(path.dirname(paths.keyPath), { recursive: true });
     fs.writeFileSync(paths.keyPath, 'a'.repeat(64));
-    fs.writeFileSync(paths.scriptPath, '# fake pipe-host.ps1\n');
+    fs.writeFileSync(paths.scriptPath, `# EASY_DEVOPS_PIPE_HOST_VERSION: ${TEST_VERSION}\n# fake pipe-host.ps1\n`);
     db.dbSet('service-state', { operator: { sid: SID_OP, user: 'op', name: 'TEST\\op' } });
 
     const spawnState = { calls: [], writes: [], killed: 0 };

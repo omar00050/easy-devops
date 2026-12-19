@@ -1529,13 +1529,37 @@ async function installWindowsServer({
   // elevated process, from Windows itself or from the relaunch that started it.
   const operator = await (deps.resolveOperator ?? resolveOperator)({});
 
+  const helperRefreshOptions = deps.operatorHelperDeps ? { deps: deps.operatorHelperDeps } : {};
+  const prepareHelperBeforeResume = async ({ dataDir: dir, log: l } = {}) => {
+    try {
+      const refresh = await (deps.refreshOperatorHelper ?? refreshOperatorHelper)({
+        dataDir: dir ?? dataDir,
+        log: l ?? log,
+        ...helperRefreshOptions,
+      });
+      if (refresh && refresh.ok === false) {
+        const reason = refresh.reason ?? 'unknown error';
+        const next = /ezz operator install/i.test(reason)
+          ? ''
+          : ' Run ezz operator install from an Administrator PowerShell.';
+        (l ?? log)(`warning: the operator helper could not be refreshed: ${reason}${next}`);
+      }
+      return refresh;
+    } catch (error) {
+      const reason = error?.message ?? String(error);
+      (l ?? log)(`warning: the operator helper could not be refreshed: ${reason} Run ezz operator install from an Administrator PowerShell.`);
+      return { ok: false, reason };
+    }
+  };
+  const wsOpts = deps.windowsServiceOpts ?? {};
   const installed = await ws.install({
     dataDir,
     appRoot: root,
     config,
     operator,
     log,
-    ...(deps.windowsServiceOpts ?? {}),
+    ...wsOpts,
+    deps: { ...(wsOpts.deps ?? {}), prepareHelperBeforeResume },
   });
 
   // Recorded as soon as the service is registered and the grants are in —
@@ -3015,6 +3039,32 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
   // request that the user has already superseded by asking for repair.
   clearServiceStopState({ dataDir, deps });
 
+  let preRefreshedHelper = null;
+  const helperRefreshOptions = deps.operatorHelperDeps ? { deps: deps.operatorHelperDeps } : {};
+  const refreshHelperNow = async ({ dataDir: dir, log: l } = {}) => {
+    try {
+      const refresh = await (deps.refreshOperatorHelper ?? refreshOperatorHelper)({
+        dataDir: dir ?? dataDir,
+        log: l ?? log,
+        ...helperRefreshOptions,
+      });
+      preRefreshedHelper = refresh ?? null;
+      if (refresh && refresh.ok === false) {
+        const reason = refresh.reason ?? 'unknown error';
+        const next = /ezz operator install/i.test(reason)
+          ? ''
+          : ' Run ezz operator install from an Administrator PowerShell.';
+        (l ?? log)(`warning: the operator helper could not be refreshed: ${reason}${next}`);
+      }
+      return refresh ?? null;
+    } catch (error) {
+      const reason = error?.message ?? String(error);
+      preRefreshedHelper = { ok: false, reason };
+      (l ?? log)(`warning: the operator helper could not be refreshed: ${reason} Run ezz operator install from an Administrator PowerShell.`);
+      return preRefreshedHelper;
+    }
+  };
+
   async function finish(result, mechanism) {
     let operatorConfigAccess;
     if (result.ok && mechanism === 'winsw') {
@@ -3036,24 +3086,15 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
     // a warning naming the next command.
     let operatorHelper = null;
     if (result.ok && mechanism === 'winsw') {
-      try {
-        const refresh = await (deps.refreshOperatorHelper ?? refreshOperatorHelper)({
-          dataDir: getDataDir(),
-          log,
-          ...(deps.operatorHelperDeps ? { deps: deps.operatorHelperDeps } : {}),
-        });
-        operatorHelper = refresh ?? null;
-        if (refresh && refresh.ok === false) {
-          const reason = refresh.reason ?? 'unknown error';
-          const next = /ezz operator install/i.test(reason)
-            ? ''
-            : ' Run ezz operator install from an Administrator PowerShell.';
-          log(`warning: the operator helper could not be refreshed: ${reason}${next}`);
-        }
-      } catch (error) {
-        const reason = error?.message ?? String(error);
-        operatorHelper = { ok: false, reason };
-        log(`warning: the operator helper could not be refreshed: ${reason} Run ezz operator install from an Administrator PowerShell.`);
+      operatorHelper = preRefreshedHelper !== null
+        ? preRefreshedHelper
+        : await refreshHelperNow({ dataDir: getDataDir(), log });
+      if (operatorHelper?.ok === true && operatorHelper.status && operatorHelper.status.running !== true) {
+        const reason = `the operator helper is not running after repair (${operatorHelper.status.text || operatorHelper.status.state || 'unknown state'})`;
+        log(`warning: ${reason}.`);
+        operatorHelper = { ...operatorHelper, ok: false, runningAtEnd: false, reason };
+      } else if (operatorHelper?.ok === true) {
+        operatorHelper = { ...operatorHelper, runningAtEnd: operatorHelper.status?.running === true };
       }
     }
     // 1.4.11 D.10: Windows stored certificate paths are normalised to forward
@@ -3113,6 +3154,7 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
       return { ok: false, mechanism: 'winsw', mode: MODES.SERVER, reason: launcherCleanup.reason };
     }
 
+    const wsOpts = deps.windowsServiceOpts ?? {};
     const result = await (deps.windowsService ?? windowsService).repair({
       dataDir,
       appRoot: appRoot(),
@@ -3127,7 +3169,8 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
         timeoutMs: deps.startupGraceMs ?? STARTUP_GRACE_MS,
         onProgress: (waited, limit) => log(`  still waiting… ${Math.round(waited / 1000)}s of ${Math.round(limit / 1000)}s`),
       }),
-      ...(deps.windowsServiceOpts ?? {}),
+      ...wsOpts,
+      deps: { ...(wsOpts.deps ?? {}), prepareHelperBeforeResume: refreshHelperNow },
     });
     if (result.ok) {
       rememberFacts({ registered: true });

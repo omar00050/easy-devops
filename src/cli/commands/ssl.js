@@ -16,6 +16,7 @@ import * as certUsage from '../../core/cert-usage.js';
 import * as nginxApply from '../../core/nginx-apply.js';
 import * as unmanagedCerts from '../../core/unmanaged-certs.js';
 import { loadConfig } from '../../core/config.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import {
   hasFlag, optionValue, makeIo, emit, fail, isInteractive, askConfirm,
   askExplicitConfirm, askList, recordAction, gateWriteCommand,
@@ -1034,7 +1035,7 @@ export async function sslCommand(action, args = [], opts = {}) {
   const yes = hasFlag(flags, 'yes');
   const target = args[0] ?? null;
 
-  if (!['list', 'issue', 'renew', 'delete', 'unmanaged', 'take-over'].includes(action)) {
+  if (!COMMAND_ACTIONS.ssl.includes(action)) {
     return fail(io, `Unknown ssl action: ${action}`, {}, [
       'Available: list, issue <domain>, renew <domain>, renew --all, delete <domain>, unmanaged, take-over <file|domain>',
     ]).code;

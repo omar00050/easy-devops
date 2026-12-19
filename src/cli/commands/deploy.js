@@ -15,6 +15,7 @@ import * as engine from '../../core/deploy/engine.js';
 import * as store from '../../core/deploy/store.js';
 import { isRedactedDeployRun } from '../../core/deploy/logSecurity.js';
 import { wantsGeneratedKey, generateKeyForApp } from '../../core/deploy/hubCommands.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import {
   hasFlag, optionValue, makeIo, emit, fail, isInteractive, promptWith,
   recordAction, maskSecrets, withQuietConsole,
@@ -315,7 +316,7 @@ export async function deployCommand(action, args = [], opts = {}) {
   const io = makeIo(opts);
   const flags = opts.flags ?? new Set();
 
-  if (!['list', 'create', 'run', 'rollback', 'logs', 'status'].includes(action)) {
+  if (!COMMAND_ACTIONS.deploy.includes(action)) {
     return fail(io, `Unknown deploy action: ${action}`, {}, [
       'Available: list, create, run <app>, rollback <app>, logs <app>, status <app>',
     ]).code;

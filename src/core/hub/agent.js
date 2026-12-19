@@ -576,7 +576,7 @@ export const PM2_HELPER_PLANNED_NOTE = PM2_HELPER_INSTALL_NOTE;
 
 export function withPm2HelperNote(fix, reason) {
   if (reason !== 'service_account' || typeof fix !== 'string' || !fix.trim()) return fix ?? null;
-  if (/operator helper is running/i.test(fix) || /ezz operator restart/i.test(fix)) return fix;
+  if (/operator helper is (?:running|installed)/i.test(fix) || /ezz operator (?:restart|start)/i.test(fix)) return fix;
   if (fix.includes(PM2_HELPER_INSTALL_NOTE.trim())) return fix;
   return `${fix}${PM2_HELPER_INSTALL_NOTE}`;
 }

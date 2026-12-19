@@ -612,7 +612,10 @@ async function main() {
     const paths = runMod.operatorHelperPaths(dataDir);
     fs.mkdirSync(path.dirname(paths.keyPath), { recursive: true });
     if (overrides.writeKey !== false) fs.writeFileSync(paths.keyPath, `${keyHex}\n`);
-    if (overrides.writeScript !== false) fs.writeFileSync(paths.scriptPath, '# fake pipe-host.ps1 for tests\n');
+    if (overrides.writeScript !== false) {
+      const helperVersion = overrides.version ?? overrides.deps?.version ?? TEST_VERSION;
+      fs.writeFileSync(paths.scriptPath, `# EASY_DEVOPS_PIPE_HOST_VERSION: ${helperVersion}\n# fake pipe-host.ps1 for tests\n`);
+    }
     if (typeof overrides.prepare === 'function') overrides.prepare(paths);
 
     const spawnState = { calls: [], writes: [], killed: 0, options: null };
@@ -1092,7 +1095,7 @@ async function main() {
       && /AddScript\(\$ReaderScript\)/.test(text));
     check('emits connected/closed/line frames with conn ids and relays stdin lines',
       /ordered\]@\{ conn = \[int\]\$Entry\.Id; line = \[string\]\$line \}/.test(text)
-      && /ordered\]@\{ conn = \[int\]\$nextId; event = 'connected'; role = \[string\]\$role; sid = \[string\]\$clientSid; name = \[string\]\$clientName \}/.test(text)
+      && /ordered\]@\{ conn = \[int\]\$nextId; event = 'connected'; role = \[string\]\$role; sid = \[string\]\$clientSid; name = \[string\]\$clientName; pid = \$clientPidValue; via = \[string\]\$via \}/.test(text)
       && /ordered\]@\{ conn = \[int\]\$Entry\.Id; event = 'closed' \}/.test(text)
       && /WriteLine\(\[string\]\$msg\.line\)/.test(text));
     check('checks only that the key file exists and never prints it; no shell or expression invocation',

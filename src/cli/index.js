@@ -15,6 +15,7 @@
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
+import { BOOLEAN_FLAGS, VALUE_FLAGS } from './commandRegistry.js';
 
 const require = createRequire(import.meta.url);
 const { version } = require('../../package.json');
@@ -50,23 +51,10 @@ const CLASSIC_UI_ENV = 'EASY_DEVOPS_CLASSIC_UI';
  * @returns {{ flags: Set<string>, command: string|null, args: string[], unknown: string[] }}
  */
 function parseArgs(argv) {
-  const known = new Set([
-    'dash', 'dev', 'classic-ui', 'new-ui', 'help', 'version',
-    // Command options. Kept in the same set because the parser runs before
-    // any command module is loaded, and an unknown flag must still be
-    // refused rather than silently ignored.
-    'purge', 'yes',
-    // 1.4.10 CLI subcommands.
-    'json', 'allow-stop', 'all', 'overwrite', 'disable-distro-default', 'confirm',
-    // 1.4.12: operator install --dry-run, server enable-all --undo.
-    'dry-run', 'undo',
-    // With `service install`: what to do with an earlier Server-mode install's
-    // data in C:\ProgramData\easy-devops when the Server-mode marker is gone.
-    'adopt-existing-data', 'set-aside-existing-data',
-  ]);
+  const known = new Set(BOOLEAN_FLAGS);
   // Options that take a value, so `--days 30` does not leave `30` looking
   // like a positional argument.
-  const valued = new Set(['days', 'in-use', 'replacement', 'lines', 'domain']);
+  const valued = new Set(VALUE_FLAGS);
   const flags = new Set();
   const unknown = [];
   const positionals = [];

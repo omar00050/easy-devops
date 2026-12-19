@@ -48,6 +48,42 @@ const MAX_LOG_BYTES = 1024 * 1024;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
 const MAX_EXEC_TIMEOUT_MS = 15 * 60_000;
 const MUTATING_PM2 = new Set(['start', 'stop', 'restart', 'reload', 'delete', 'resurrect']);
+const PIPE_HOST_VERSION_PREFIX = '# EASY_DEVOPS_PIPE_HOST_VERSION:';
+const SERVICE_PROCESS_QUERY = [
+  "$svc = Get-CimInstance -ClassName Win32_Service -Filter \"Name='EasyDevOps'\" -ErrorAction Stop",
+  '$spid = [int]$svc.ProcessId',
+  '$dpids = @()',
+  "if ($spid -gt 0) { $dpids = @(Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId=' + $spid) -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq 'node.exe' } | ForEach-Object { [int]$_.ProcessId }) }",
+  "Write-Output ('SERVICE_PID=' + $spid)",
+  "Write-Output ('DAEMON_PIDS=' + (($dpids | Sort-Object -Unique) -join ','))",
+].join('; ');
+
+export function readPipeHostVersion(scriptFile) {
+  try {
+    const first = fs.readFileSync(scriptFile, 'utf8').split(/\r?\n/, 1)[0].trim();
+    if (!first.startsWith(PIPE_HOST_VERSION_PREFIX)) return null;
+    const value = first.slice(PIPE_HOST_VERSION_PREFIX.length).trim();
+    return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDaemonPids(value) {
+  const raw = Array.isArray(value)
+    ? value
+    : (Array.isArray(value?.daemonPids) ? value.daemonPids : (Array.isArray(value?.pids) ? value.pids : []));
+  const pids = [];
+  for (const item of raw) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n > 0 && !pids.includes(n)) pids.push(n);
+  }
+  return pids.sort((a, b) => a - b);
+}
+
+function samePidList(a, b) {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
 
 function serviceSidListFor(identity) {
   const sids = [];
@@ -179,6 +215,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     serviceReason: null,
     serviceAccount: serviceIdentity?.account ?? null,
     serviceSid: serviceIdentity?.sid ?? null,
+    serviceDaemonPids: [],
     lastError: null,
   };
 
@@ -188,6 +225,8 @@ export function createOperatorHelper({ deps = {} } = {}) {
   let host = null;
   let hostStartedAt = 0;
   let hostGeneration = 0;
+  let hostDaemonPids = [];
+  let refreshInFlight = null;
   let stopping = false;
   let restartDelayMs = RESTART_BASE_MS;
   let restartTimer = null;
@@ -273,6 +312,68 @@ export function createOperatorHelper({ deps = {} } = {}) {
     };
     serviceIdentity = fallback;
     return fallback;
+  };
+
+  const normalizeProcessInfo = (value) => {
+    if (!value || typeof value !== 'object') {
+      return { ok: false, servicePid: 0, daemonPids: [], error: 'no service process answer' };
+    }
+    return {
+      ok: value.ok !== false,
+      servicePid: Number.isInteger(Number(value.servicePid)) && Number(value.servicePid) > 0
+        ? Number(value.servicePid)
+        : 0,
+      daemonPids: normalizeDaemonPids(value),
+      ...(typeof value.error === 'string' && value.error ? { error: value.error } : {}),
+    };
+  };
+
+  const resolveServiceProcesses = async () => {
+    if (typeof deps.serviceProcesses === 'function') {
+      try {
+        return normalizeProcessInfo(await deps.serviceProcesses({}));
+      } catch (error) {
+        return { ok: false, servicePid: 0, daemonPids: [], error: error?.message ?? String(error) };
+      }
+    }
+    if (deps.serviceProcesses && typeof deps.serviceProcesses === 'object') {
+      return normalizeProcessInfo(deps.serviceProcesses);
+    }
+    if (process.env.EZ_TEST === '1' && !deps.runFile && !deps.powershellRun) {
+      return { ok: false, servicePid: 0, daemonPids: [], error: 'test mode without an injected runFile' };
+    }
+    let result;
+    try {
+      const powershell = deps.powershellPath ?? windowsPowerShellPath();
+      const runFile = deps.powershellRun ?? deps.runFile ?? (await import('../shell.js')).runFile;
+      const platform = await import('../platform.js');
+      const cwd = deps.cwd ?? platform.neutralCwd();
+      result = await runFile(
+        powershell,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', SERVICE_PROCESS_QUERY],
+        { cwd, timeout: 15_000 },
+      );
+    } catch (error) {
+      return { ok: false, servicePid: 0, daemonPids: [], error: error?.message ?? String(error) };
+    }
+    if (!result || result.success === false) {
+      return {
+        ok: false,
+        servicePid: 0,
+        daemonPids: [],
+        error: firstLine(result?.stderr) || firstLine(result?.stdout) || 'the service process query failed',
+      };
+    }
+    const text = String(result.stdout ?? '');
+    const serviceMatch = /^\s*SERVICE_PID=(\d+)\s*$/mi.exec(text);
+    const daemonMatch = /^\s*DAEMON_PIDS=([0-9,\s]*)\s*$/mi.exec(text);
+    const servicePid = serviceMatch ? Number(serviceMatch[1]) : 0;
+    const daemonPids = normalizeDaemonPids(daemonMatch ? daemonMatch[1].split(',') : []);
+    return {
+      ok: true,
+      servicePid: Number.isInteger(servicePid) && servicePid > 0 ? servicePid : 0,
+      daemonPids,
+    };
   };
 
   const applyIdentity = (identity) => {
@@ -517,6 +618,11 @@ export function createOperatorHelper({ deps = {} } = {}) {
       status.serviceReason = 'the Easy DevOps service connection closed';
       log('[operator-helper] the Easy DevOps service disconnected.');
       failPendingOperators();
+      if (!stopping) {
+        refreshIdentity().catch((err) => {
+          log(`[operator-helper] service identity refresh after disconnect failed: ${err?.message ?? err}`);
+        });
+      }
     }
     if (notifyPipe) closePipeConnection(connId);
   };
@@ -535,8 +641,10 @@ export function createOperatorHelper({ deps = {} } = {}) {
       nonceH,
       authenticated: false,
       closed: false,
-      name: typeof meta.name === 'string' ? meta.name : null,
-      sid: typeof meta.sid === 'string' ? meta.sid : null,
+      name: typeof meta.name === 'string' && meta.name ? meta.name : null,
+      sid: typeof meta.sid === 'string' && meta.sid ? meta.sid : null,
+      pid: Number.isInteger(meta.pid) && meta.pid > 0 ? meta.pid : null,
+      via: typeof meta.via === 'string' && meta.via ? meta.via : null,
     };
     connections.set(connId, conn);
     // Hello goes to both roles: the operator client checks the helper version
@@ -608,7 +716,10 @@ export function createOperatorHelper({ deps = {} } = {}) {
         type: 'auth-ok',
         proof: helperProof(key, msg.nonceS, conn.nonceH, version),
       });
-      log(`[operator-helper] the Easy DevOps service authenticated${conn.sid ? ` (${conn.name ?? 'unknown'}, ${conn.sid})` : ''}.`);
+      const seen = [conn.name ?? 'unknown', conn.sid ?? 'no SID'];
+      if (conn.pid) seen.push(`pid ${conn.pid}`);
+      if (conn.via) seen.push(`via ${conn.via}`);
+      log(`[operator-helper] the Easy DevOps service authenticated (${seen.join(', ')}).`);
       writeStatus();
       return;
     }
@@ -838,17 +949,41 @@ export function createOperatorHelper({ deps = {} } = {}) {
     const platform = await import('../platform.js');
     const cwd = deps.cwd ?? platform.neutralCwd();
     const powershell = deps.powershellPath ?? windowsPowerShellPath();
+    const targetScript = scriptPath ?? paths?.scriptPath ?? null;
+    const scriptVersion = targetScript ? readPipeHostVersion(targetScript) : null;
+    if (scriptVersion !== version) {
+      const detail = scriptVersion === null
+        ? `the script at ${targetScript ?? '(unknown)'} has no pipe host version stamp`
+        : `the script at ${targetScript} has script version ${scriptVersion} but this helper is v${version}`;
+      status.pipeReady = false;
+      status.serviceConnected = false;
+      status.serviceVersion = null;
+      status.lastError = 'pipe_host_version_mismatch';
+      status.serviceReason = `${scriptVersion === null ? 'the pipe host script has no version stamp' : `the pipe host script is v${scriptVersion} but this helper is v${version}`}; run ezz service repair from an Administrator PowerShell (it refreshes the operator helper)`;
+      log(`[operator-helper] refusing to start the PowerShell pipe host: ${detail}; run ezz service repair from an Administrator PowerShell (it refreshes the operator helper).`);
+      writeStatus();
+      return false;
+    }
     const identity = await resolveIdentity({ fresh: true });
     applyIdentity(identity);
     const account = deps.serviceAccount ?? identity.account ?? await loadServiceAccount();
     const serviceSids = serviceSidListFor(identity);
+    const processes = await resolveServiceProcesses();
+    if (processes.ok) {
+      hostDaemonPids = processes.daemonPids.slice();
+      status.serviceDaemonPids = processes.daemonPids.slice();
+    } else {
+      hostDaemonPids = [];
+    }
+    const pipeName = deps.pipeName ?? HELPER_PIPE_NAME;
     const args = [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-File', scriptPath,
-      '-PipeName', HELPER_PIPE_NAME,
+      '-File', targetScript,
+      '-PipeName', pipeName,
       '-KeyFile', paths.keyPath,
       '-OperatorSid', operator.sid,
       ...(serviceSids.length > 0 ? ['-ServiceSids', serviceSids.join(';')] : []),
+      ...(hostDaemonPids.length > 0 ? ['-ServiceDaemonPids', hostDaemonPids.join(';')] : []),
       '-ServiceAccount', account,
       '-Version', version,
     ];
@@ -861,7 +996,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
         powershell,
         args,
         cwd,
-        scriptPath,
+        scriptPath: targetScript,
         onLine: (line, stream) => {
           if (stream === 'stderr') {
             log(`[operator-helper] pipe host: ${String(line).slice(0, 4000)}`);
@@ -877,17 +1012,17 @@ export function createOperatorHelper({ deps = {} } = {}) {
         },
       });
     } catch (err) {
-      if (stopping) return;
+      if (stopping) return false;
       status.pipeReady = false;
       status.lastError = 'pipe_host_spawn_failed';
       log(`[operator-helper] could not start the PowerShell pipe host: ${err?.message ?? err}; check Windows PowerShell 5.1 and run ezz operator restart.`);
       writeStatus();
       scheduleRestart();
-      return;
+      return false;
     }
     if (stopping) {
       try { handle?.kill?.(); } catch { /* already stopping */ }
-      return;
+      return false;
     }
     spawnedHandle = handle;
     host = handle;
@@ -895,6 +1030,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     status.pipeHostPid = Number.isInteger(handle?.pid) && handle.pid > 0 ? handle.pid : null;
     status.pipeReady = true;
     writeStatus();
+    return true;
   };
 
   const restartHost = async () => {
@@ -915,28 +1051,64 @@ export function createOperatorHelper({ deps = {} } = {}) {
     await startHost();
   };
 
-  /** Re-reads the live service identity; restarts the pipe host when it changed. */
-  const refreshIdentity = async () => {
-    if (stopping) return { changed: false };
+  const refreshRuntimeState = async () => {
+    if (stopping) return { changed: false, identityChanged: false, pidsChanged: false };
     const before = serviceIdentity;
-    let detected;
+    let detected = null;
     try {
       detected = await resolveIdentity({ fresh: true });
     } catch {
-      return { changed: false };
+      detected = null;
     }
-    if (!detected || typeof detected !== 'object') return { changed: false };
-    const sidChanged = (detected.sid ?? null) !== (before?.sid ?? null);
-    const accountChanged = String(detected.account ?? '').toLowerCase() !== String(before?.account ?? '').toLowerCase();
-    if (!sidChanged && !accountChanged) {
+    let identityChanged = false;
+    if (detected && typeof detected === 'object') {
+      const sidChanged = (detected.sid ?? null) !== (before?.sid ?? null);
+      const accountChanged = String(detected.account ?? '').toLowerCase() !== String(before?.account ?? '').toLowerCase();
+      identityChanged = sidChanged || accountChanged;
+      if (!identityChanged) applyIdentity(detected);
+    }
+    let processes = null;
+    try {
+      processes = await resolveServiceProcesses();
+    } catch {
+      processes = null;
+    }
+    let pidsChanged = false;
+    if (processes?.ok) {
+      status.serviceDaemonPids = processes.daemonPids.slice();
+      pidsChanged = !samePidList(hostDaemonPids, processes.daemonPids);
+    }
+    if (!identityChanged && !pidsChanged) {
+      return {
+        changed: false,
+        identity: detected ?? serviceIdentity,
+        identityChanged: false,
+        pidsChanged: false,
+      };
+    }
+    if (identityChanged) {
       applyIdentity(detected);
-      return { changed: false, identity: detected };
+      log(`[operator-helper] the Easy DevOps service account is now ${detected.account ?? 'unknown'}${detected.sid ? ` (${detected.sid})` : ''}; restarting the pipe host to accept it.`);
     }
-    log(`[operator-helper] the Easy DevOps service account is now ${detected.account ?? 'unknown'}${detected.sid ? ` (${detected.sid})` : ''}; restarting the pipe host to accept it.`);
-    applyIdentity(detected);
+    if (pidsChanged) {
+      const list = processes.daemonPids.length > 0 ? processes.daemonPids.join(', ') : '(none resolved)';
+      log(`[operator-helper] the Easy DevOps service daemon process id(s) are now ${list}; restarting the pipe host to accept them.`);
+    }
     writeStatus();
     await restartHost();
-    return { changed: true, identity: detected };
+    return {
+      changed: true,
+      identity: detected ?? serviceIdentity,
+      identityChanged,
+      pidsChanged,
+    };
+  };
+
+  /** Re-reads the live service identity and daemon PIDs; restarts the pipe host when either changed. */
+  const refreshIdentity = async () => {
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = refreshRuntimeState().finally(() => { refreshInFlight = null; });
+    return refreshInFlight;
   };
 
   // ── startup and boot restore ──────────────────────────────────────────────
@@ -1026,6 +1198,8 @@ export function createOperatorHelper({ deps = {} } = {}) {
     status.serviceConnected = false;
     status.serviceVersion = null;
     status.serviceReason = null;
+    status.serviceDaemonPids = [];
+    hostDaemonPids = [];
     status.lastError = null;
     writeStatus();
 

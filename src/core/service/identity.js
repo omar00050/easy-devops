@@ -387,6 +387,23 @@ function isInjectedDeps(deps = {}) {
   );
 }
 
+function isInjectedSyncDeps(deps = {}) {
+  return Boolean(
+    deps.serviceIdentity
+    || deps.queryServiceAccount
+    || deps.currentToken
+    || deps.resolveSid
+    || deps.identityRunFile
+    || deps.identityRun
+    || deps.xmlPath
+    || deps.fsApi
+    || deps.serviceProcess !== undefined
+    || deps.underServiceManager !== undefined
+    || deps.virtualAccountSid !== undefined
+    || deps.now,
+  );
+}
+
 /** Drops the cached identity (install, repair, uninstall, runtime changes). */
 export function invalidateServiceIdentity() {
   cache = { key: null, at: 0, value: null };
@@ -511,7 +528,7 @@ export function getServiceIdentitySync({ dataDir = null, deps = {} } = {}) {
   const windows = valueOrCall(deps.isWindows, isWindows);
   if (!windows) return unsupportedIdentity();
   const now = typeof deps.now === 'function' ? deps.now() : Date.now();
-  if (!isInjectedDeps(deps) && cache.value && (now - cache.at) < IDENTITY_CACHE_MS) {
+  if (!isInjectedSyncDeps(deps) && cache.value && (now - cache.at) < IDENTITY_CACHE_MS) {
     return cache.value;
   }
   const configured = readConfiguredAccount({ dataDir, deps });

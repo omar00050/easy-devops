@@ -35,8 +35,9 @@ import { connectToDaemon } from '../../core/daemon/ipc.js';
 import { readAgentStateFromFile } from '../../core/daemon/stateFile.js';
 import { getDataDir } from '../../core/platform.js';
 import { page, pause, BACK } from '../ui/page.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 
-const ACTIONS = ['connect', 'status', 'unlink'];
+const ACTIONS = COMMAND_ACTIONS.hub;
 
 /** How long `connect` waits for the agent to report its first real outcome. */
 const CONNECT_WAIT_MS = 30_000;

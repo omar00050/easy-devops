@@ -13,11 +13,12 @@
 import * as operatorHelper from '../../core/service/operatorHelper.js';
 import { getDataDir, isWindows } from '../../core/platform.js';
 import { requireElevation as defaultRequireElevation } from '../elevation.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import {
   hasFlag, optionValue, makeIo, emit, fail, isInteractive, recordAction,
 } from './shared.js';
 
-const ACTIONS = ['status', 'install', 'start', 'stop', 'restart', 'logs', 'uninstall'];
+const ACTIONS = COMMAND_ACTIONS.operator;
 
 function defaults(deps = {}) {
   return {

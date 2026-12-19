@@ -29,8 +29,9 @@ import { isRootUser } from '../../core/service/systemd.js';
 import { describeLegacy } from '../../core/service/legacy.js';
 import { page, pause, isInteractiveIO } from '../ui/page.js';
 import { requireElevation, offerRelaunchFor } from '../elevation.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 
-const ACTIONS = ['install', 'uninstall', 'status', 'start', 'stop', 'restart', 'logs', 'repair', 'recover'];
+const ACTIONS = COMMAND_ACTIONS.service;
 
 /**
  * Actions that change something, as opposed to read-only ones (`status`,

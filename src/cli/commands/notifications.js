@@ -8,6 +8,7 @@
  */
 
 import * as notifier from '../../core/notifier.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import { makeIo, emit, fail, recordAction, withQuietConsole } from './shared.js';
 
 function defaults(deps = {}) {
@@ -83,7 +84,7 @@ export async function notificationsCommand(action, args = [], opts = {}) {
   const d = defaults(deps);
   const io = makeIo(opts);
 
-  if (!['list', 'test'].includes(action)) {
+  if (!COMMAND_ACTIONS.notifications.includes(action)) {
     return fail(io, `Unknown notifications action: ${action}`, {}, [
       'Available: list, test <channel>',
     ]).code;

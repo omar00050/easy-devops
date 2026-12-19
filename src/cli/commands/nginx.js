@@ -20,6 +20,7 @@ import {
   readPendingApply, clearPendingApply,
 } from '../../core/nginx-pending.js';
 import { requireElevation as defaultRequireElevation } from '../elevation.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import {
   hasFlag, makeIo, emit, fail, isInteractive, askConfirm, askExplicitConfirm,
   recordAction, gateWriteCommand,
@@ -975,10 +976,7 @@ export async function nginxCommand(action, args = [], opts = {}) {
   const flags = opts.flags ?? new Set();
   const yes = hasFlag(flags, 'yes');
 
-  const valid = [
-    'status', 'start', 'stop', 'restart', 'reload', 'test', 'reject-unknown',
-    'config', 'conflicts', 'owner-fix', 'startup-cleanup',
-  ];
+  const valid = COMMAND_ACTIONS.nginx;
   if (!valid.includes(action)) {
     return fail(io, `Unknown nginx action: ${action}`, {}, [
       'Available: status, start, stop, restart, reload, test, reject-unknown on|off, config backups|restore, conflicts [resolve <name> <file>], owner-fix, startup-cleanup',

@@ -22,6 +22,7 @@ import { loadConfig } from '../../core/config.js';
 import { getCertExpiry } from '../../core/cert-reader.js';
 import { getDefaultCertPaths } from '../../core/nginx-conf-generator.js';
 import { isWindows as platformIsWindows } from '../../core/platform.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import {
   hasFlag, optionValue, makeIo, emit, fail, isInteractive, promptWith, askConfirm,
   askList, askInput, recordAction, gateWriteCommand,
@@ -774,7 +775,7 @@ export async function domainsCommand(action, args = [], opts = {}) {
   const yes = hasFlag(flags, 'yes');
   const writeActions = new Set(['add', 'edit', 'enable', 'disable', 'delete', 'rewrite']);
 
-  if (!['list', 'add', 'edit', 'enable', 'disable', 'delete', 'rewrite'].includes(action)) {
+  if (!COMMAND_ACTIONS.domains.includes(action)) {
     const f = fail(io, `Unknown domains action: ${action}`, {}, [
       'Available: list, add, edit <name>, enable <name>, disable <name>, delete <name>, rewrite <name>',
     ]);

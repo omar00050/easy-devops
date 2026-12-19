@@ -12,6 +12,8 @@ import * as runner from '../../core/runner.js';
 import { loadConfig, saveConfig } from '../../core/config.js';
 import { isServerMode } from '../../core/platform.js';
 import { getApp } from '../../core/deploy/apps.js';
+import { helperStatus as defaultHelperStatus } from '../../core/service/operatorHelper.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 import {
   hasFlag, optionValue, makeIo, emit, fail, askConfirm, recordAction, maskSecrets,
 } from './shared.js';
@@ -178,9 +180,28 @@ async function bootRestoreSetting(value, opts, io) {
   const readConfig = opts.deps?.loadConfig ?? loadConfig;
   const writeConfig = opts.deps?.saveConfig ?? saveConfig;
   const server = opts.deps?.isServerMode ?? isServerMode;
-  const note = (typeof server === 'function' ? server() : server)
-    ? ' (on Windows Server PM2 runs through the operator helper: ezz operator install)'
-    : '';
+  let note = '';
+  if (typeof server === 'function' ? server() : server) {
+    let helper = null;
+    try {
+      const readHelper = opts.deps?.helperStatus ?? defaultHelperStatus;
+      helper = await readHelper({
+        ...(typeof opts.deps?.dataDir === 'string' ? { dataDir: opts.deps.dataDir } : {}),
+        ...(opts.deps?.helperStatusDeps ? { deps: opts.deps.helperStatusDeps } : {}),
+      });
+    } catch {
+      helper = null;
+    }
+    if (helper?.supported === true && helper.installed === true && helper.running === true) {
+      note = ' (on Windows Server PM2 runs through the operator helper; it is installed and running)';
+    } else if (helper?.supported === true && helper.installed === true) {
+      note = ' (on Windows Server PM2 runs through the operator helper; it is installed but not running — start it with ezz operator start)';
+    } else if (helper?.supported === true && helper.installed === false) {
+      note = ' (on Windows Server PM2 runs through the operator helper: ezz operator install)';
+    } else {
+      note = ' (on Windows Server PM2 runs through the operator helper)';
+    }
+  }
   const config = readConfig() ?? {};
   if (value === undefined || value === 'status') {
     const enabled = config.pm2RestoreAfterReboot !== false;
@@ -212,7 +233,7 @@ export async function processesCommand(action, args = [], opts = {}) {
       return fail(io, error?.message ?? String(error)).code;
     }
   }
-  if (!['list', 'start', 'stop', 'restart', 'logs'].includes(action)) {
+  if (!COMMAND_ACTIONS.processes.includes(action)) {
     return fail(io, `Unknown processes action: ${action}`, {}, [
       'Available: list, start <name>, stop <name>, restart <name>, logs <name>, boot-restore on|off|status',
     ]).code;

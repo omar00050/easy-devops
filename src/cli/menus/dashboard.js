@@ -9,6 +9,7 @@ import {
 } from '../../core/dashboardProcess.js';
 import { run } from '../../core/shell.js';
 import { page, pause, BACK } from '../ui/page.js';
+import { COMMAND_ACTIONS } from '../commandRegistry.js';
 
 // ─── Browser ──────────────────────────────────────────────────────────────────
 
@@ -41,7 +42,7 @@ function showUsageInfo() {
 
 // ─── `ezz dashboard <action>` ─────────────────────────────────────────────────
 
-const DASHBOARD_ACTIONS = ['setup-code'];
+const DASHBOARD_ACTIONS = COMMAND_ACTIONS.dashboard;
 
 /**
  * Issues a new first-run setup code and prints it.

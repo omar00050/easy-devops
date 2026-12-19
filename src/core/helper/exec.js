@@ -22,6 +22,7 @@ import { helperKeyPath } from '../service/operatorHelper.js';
 import { helperProcessPaths } from '../service/helperControl.js';
 import { packageVersion as helperPackageVersion } from './run.js';
 import { getDataDir } from '../platform.js';
+import { dbGet } from '../db.js';
 
 const INFO_CACHE_MS = 10_000;
 const RECONNECT_BASE_MS = 2_000;
@@ -397,7 +398,11 @@ export function helperConnectionFailure({ dataDir = null, deps = {} } = {}) {
         ? deps.helperConnectionFailure({ dataDir, deps })
         : deps.helperConnectionFailure;
       if (given && typeof given === 'object') {
-        return { running: given.running === true, reason: typeof given.reason === 'string' ? given.reason : null };
+        return {
+          running: given.running === true,
+          installed: given.installed === true,
+          reason: typeof given.reason === 'string' ? given.reason : null,
+        };
       }
     } catch { /* fall through */ }
   }
@@ -429,6 +434,14 @@ export function helperConnectionFailure({ dataDir = null, deps = {} } = {}) {
       status = null;
     }
   }
+  let installedByRecord = false;
+  try {
+    const state = typeof deps.dbGet === 'function' ? deps.dbGet('service-state') : dbGet('service-state');
+    installedByRecord = state?.operatorHelper?.installed === true;
+  } catch {
+    installedByRecord = false;
+  }
+  const installed = status !== null || installedByRecord || controllerState?.connected === true;
   let fresh = false;
   if (status && typeof status.at === 'string') {
     const at = Date.parse(status.at);
@@ -439,19 +452,27 @@ export function helperConnectionFailure({ dataDir = null, deps = {} } = {}) {
   if (controllerState?.connected === true) {
     return {
       running: true,
+      installed: true,
       reason: controllerReason || 'the service channel is not answering yet',
     };
   }
-  if (status && fresh && status.pipeReady === true) {
-    const statusReason = typeof status.serviceReason === 'string' && status.serviceReason
+  const statusReason = status && typeof status === 'object'
+    ? (typeof status.serviceReason === 'string' && status.serviceReason
       ? status.serviceReason
-      : (typeof status.lastError === 'string' && status.lastError ? status.lastError : null);
+      : (typeof status.lastError === 'string' && status.lastError ? status.lastError : null))
+    : null;
+  if (status && fresh && status.pipeReady === true) {
     return {
       running: true,
+      installed: true,
       reason: statusReason || controllerReason || 'the service has not authenticated with the helper yet',
     };
   }
-  return { running: false, reason: null };
+  return {
+    running: false,
+    installed,
+    reason: status ? (statusReason || controllerReason || null) : (controllerReason || null),
+  };
 }
 
 /**
