@@ -241,7 +241,7 @@ function createServiceHelper({ deps = {} } = {}) {
     return refreshInfoInternal();
   };
 
-  const exec = async ({ cmd, argv, env, timeoutMs } = {}) => {
+  const exec = async ({ cmd, argv, env, timeoutMs, stepDir } = {}) => {
     if (!connection) {
       const code = lastCode ?? 'helper_not_connected';
       return failure(
@@ -257,6 +257,7 @@ function createServiceHelper({ deps = {} } = {}) {
       cmd,
       argv: Array.isArray(argv) ? argv : [],
       ...(env && typeof env === 'object' && Object.keys(env).length > 0 ? { env } : {}),
+      ...(typeof stepDir === 'string' && stepDir.trim() ? { stepDir: stepDir.trim() } : {}),
       ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}),
     };
     try {
@@ -270,6 +271,7 @@ function createServiceHelper({ deps = {} } = {}) {
         code: reply.code ?? (ok ? 'ok' : 'command_failed'),
         stdout: typeof reply.stdout === 'string' ? reply.stdout : '',
         stderr: typeof reply.stderr === 'string' ? reply.stderr : '',
+        exitCode: Number.isInteger(reply.exitCode) ? reply.exitCode : (ok ? 0 : null),
       };
     } catch (error) {
       const code = error?.code === 'timeout' ? 'helper_timeout' : (error?.code ?? 'helper_error');
@@ -479,11 +481,11 @@ export function helperConnectionFailure({ dataDir = null, deps = {} } = {}) {
  * Runs one allow-listed command through the helper and returns the same
  * CommandResult shape core/shell.js returns (minus streaming).
  *
- * @param {{ cmd: string, argv: string[], env?: Object, timeoutMs?: number, deps?: Object }} opts
+ * @param {{ cmd: string, argv: string[], env?: Object, timeoutMs?: number, stepDir?: string, deps?: Object }} opts
  * @returns {Promise<{ success: boolean, stdout: string, stderr: string,
  *   exitCode: number|null, command: string, truncated: { stdout: number, stderr: number } }>}
  */
-export async function helperExecCommand({ cmd, argv = [], env, timeoutMs, deps = {} } = {}) {
+export async function helperExecCommand({ cmd, argv = [], env, timeoutMs, stepDir, deps = {} } = {}) {
   const command = `${cmd} ${argv.join(' ')}`.trim();
   let controller = deps.controller ?? deps.helper ?? null;
   if (!controller) {
@@ -497,7 +499,7 @@ export async function helperExecCommand({ cmd, argv = [], env, timeoutMs, deps =
   let reply;
   try {
     reply = typeof controller.exec === 'function'
-      ? await controller.exec({ cmd, argv, env, timeoutMs })
+      ? await controller.exec({ cmd, argv, env, timeoutMs, ...(stepDir ? { stepDir } : {}) })
       : failure('helper_not_connected', 'The operator helper is not configured.', 'Run ezz operator install from an Administrator PowerShell.');
   } catch (error) {
     reply = failure('helper_error', error?.message ?? String(error), helperFixForCode('helper_error'));
@@ -518,7 +520,7 @@ export async function helperExecCommand({ cmd, argv = [], env, timeoutMs, deps =
     success: ok,
     stdout,
     stderr,
-    exitCode: ok ? 0 : null,
+    exitCode: Number.isInteger(reply?.exitCode) ? reply.exitCode : (ok ? 0 : null),
     command,
     truncated: { stdout: 0, stderr: 0 },
   };

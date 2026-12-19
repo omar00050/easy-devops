@@ -696,7 +696,7 @@ async function main() {
     commit(repo, { VERSION: 'v3-broken', 'build.js': 'process.exit(3);' }, 'broken build');
     const d3 = await deploy('site');
     check('a failed build is a failed run, at the build step',
-      d3.run.status === 'failed' && d3.run.step === 'build' && /exit code 3/.test(d3.run.error), d3.run.error);
+      d3.run.status === 'failed' && d3.run.step === 'build' && /exit code:\s*3/i.test(d3.run.error), d3.run.error);
     check('the running release was not touched', await body() === 'v2' && store.readState('site').current === liveBefore);
     check('the half-built directory was removed', !fs.existsSync(store.releaseDir('site', d3.run.releaseId)));
     check('a failure notification was sent, with the reason',

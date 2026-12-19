@@ -85,30 +85,32 @@ function renderBanner() {
   console.log();
 }
 
+export const MAIN_MENU_CHOICES = Object.freeze([
+  '📦 Node.js Manager',
+  '🌐 Nginx Manager',
+  '🔒 SSL Manager',
+  '🔗 Domain Manager',
+  '⚙️ Processes',
+  '🚀 Deployments',
+  '🔔 Notifications',
+  '🔌 Hub',
+  '🎛️ Open Dashboard',
+  '⚙️ Settings',
+  '🔄 Check for Updates',
+  EXIT,
+]);
+
 async function showMainMenu() {
   const answers = await inquirer.prompt([{
     type: 'list',
     name: 'choice',
     message: 'Select an option:',
-    choices: [
-      '📦 Node.js Manager',
-      '🌐 Nginx Manager',
-      '🔒 SSL Manager',
-      '🔗 Domain Manager',
-      '⚙️ Processes',
-      '🚀 Deployments',
-      '🔔 Notifications',
-      '🔌 Hub',
-      '🎛️ Open Dashboard',
-      '⚙️ Settings',
-      '🔄 Check for Updates',
-      EXIT,
-    ],
+    choices: [...MAIN_MENU_CHOICES],
   }]);
   return answers.choice;
 }
 
-async function dispatch(choice) {
+export async function dispatch(choice, opts = {}) {
   switch (choice) {
     case '📦 Node.js Manager': await nodejsMenu(); break;
     case '🌐 Nginx Manager': await nginxMenu(); break;
@@ -132,7 +134,7 @@ async function dispatch(choice) {
     case '🔌 Hub': await hubMenu(); break;
     case '🎛️ Open Dashboard': await dashboardMenu(); break;
     case '⚙️ Settings': await settingsMenu(); break;
-    case '🔄 Check for Updates': await updateMenu(); break;
+    case '🔄 Check for Updates': await updateMenu(opts); break;
     case EXIT: process.exit(0);
   }
 }

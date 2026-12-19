@@ -430,7 +430,7 @@ async function main() {
       check('a non-zero migrate exit fails the run at the migrate step',
         failed.status === 'failed' && failed.step === 'migrate', `${failed.status} ${failed.step}`);
       check('the error names the command and its last output lines',
-        /Migrate failed/.test(failed.error) && /exit code 1/.test(failed.error) && /P3009/.test(failed.error),
+        /Migrate failed/.test(failed.error) && /exit code:\s*1/i.test(failed.error) && /P3009/.test(failed.error),
         failed.error ?? '');
       check('the error explains that migrations are forward-only',
         /forward-only/i.test(failed.error) && /cannot undo a migration/i.test(failed.error));

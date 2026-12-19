@@ -19,7 +19,7 @@ async function choose(message, choices) {
 }
 
 async function askName(message) {
-  const { name } = await inquirer.prompt([{ type: 'input', name, message, validate: (v) => (String(v ?? '').trim() ? true : 'Required') }]);
+  const { name } = await inquirer.prompt([{ type: 'input', name: 'name', message, validate: (v) => (String(v ?? '').trim() ? true : 'Required') }]);
   return String(name).trim();
 }
 

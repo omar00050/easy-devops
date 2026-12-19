@@ -38,6 +38,7 @@
  *     "persist":   ["data", "upload"],      paths that survive deployments
  *     "instances": 2,                      1..CPU count, or "max"
  *     "execMode":  "cluster"               "fork" (default) | "cluster"
+ *     "envFile":   false                   true writes <release>/.env from the Environment tab (1.4.16)
  *   }
  *
  * A persistent path is a folder or a single file.
@@ -113,7 +114,7 @@ export const MAX_STEPS = 5;
 
 const KNOWN_KEYS = Object.freeze([
   '$schema', 'name', 'install', 'build', 'migrate', 'steps', 'start', 'runtime', 'port', 'health', 'hooks', 'persist',
-  'instances', 'execMode',
+  'instances', 'execMode', 'envFile',
 ]);
 const MAX_COMMAND_LENGTH = 2000;
 
@@ -586,6 +587,11 @@ export function parseEzFile(text) {
     else if (n.value !== null) value.runtime = n.value;
   }
 
+  if (raw.envFile !== undefined && raw.envFile !== null) {
+    if (typeof raw.envFile !== 'boolean') errors.push('ez.json: "envFile" must be true or false');
+    else value.envFile = raw.envFile;
+  }
+
   const runtime = runtimeValidation({
     start: value.start ?? null,
     instances: value.instances ?? null,
@@ -734,6 +740,11 @@ export function normalizeOverrides(input) {
     else if (n.value !== null) value.runtime = n.value;
   }
 
+  if (input.envFile !== undefined && input.envFile !== null && input.envFile !== '') {
+    if (typeof input.envFile !== 'boolean') errors.push('envFile must be true or false');
+    else value.envFile = input.envFile;
+  }
+
   const runtime = runtimeValidation({
     start: value.start ?? null,
     instances: value.instances ?? null,
@@ -807,6 +818,7 @@ export function resolveSettings({ ez = null, pkg = null, files = {}, overrides =
     persist: pick('persist', []),
     instances: pick('instances', 1),
     execMode: pick('execMode', 'fork'),
+    envFile: pick('envFile', false),
   };
 
   // `steps` is one field: the first layer that states it wins whole. When no

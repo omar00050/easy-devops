@@ -51,6 +51,7 @@
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import os from 'os';
 
 import {
   commandEnvironment,
@@ -66,6 +67,8 @@ import { publish } from '../jobs/bus.js';
 import { neutralCwd } from '../platform.js';
 import { helperExecCommand } from '../helper/exec.js';
 import { parseSimpleCommand } from '../helper/protocol.js';
+import { resolveReleaseScriptPath, stepCommandScript } from '../helper/stepScript.js';
+import { writeDeployEnvFile } from './envFile.js';
 
 import { getApp, deleteApp, pm2Name, AUTH_TYPES, validateRef, setAppDir } from './apps.js';
 import { sshCommand } from './deployKey.js';
@@ -208,6 +211,7 @@ function resolveDeps(deps = {}) {
     recheck: typeof deps.recheck === 'function' ? deps.recheck : null,
     now: deps.now ?? (() => Date.now()),
     helperExec: deps.helperExec ?? helperExecCommand,
+    writeEnvFile: deps.writeEnvFile ?? writeDeployEnvFile,
   };
 }
 
@@ -1380,68 +1384,87 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     return r;
   };
 
-  const HELPER_STEP_ERROR = 'This deploy step cannot run through the operator helper (only simple npm commands: npm ci, npm install, npm run <script>). Change the step to one of those or run the deploy from the account\'s own terminal.';
   const HELPER_NPM_SUBS = new Set(['ci', 'install', 'i', 'run', 'run-script', 'rebuild']);
   const isAbsoluteArg = (value) => typeof value === 'string'
     && (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith('/'));
-  const helperCommandAllowed = (command) => {
+  const HELPER_STEP_ADVICE = 'Wrap it in an npm script ("npm run <script>") or a script file inside the release folder: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\<name>.ps1, or cmd /c scripts\\<name>.cmd.';
+  const titleForStepId = (stepId) => {
+    if (stepId === 'pre') return 'Pre-deploy hook';
+    if (stepId === 'post') return 'Post-deploy hook';
+    if (stepId === 'install') return 'Install';
+    if (stepId === 'build') return 'Build';
+    if (stepId === 'migrate') return 'Migrate';
+    const custom = /^step\s+(\d+)$/i.exec(String(stepId ?? ''));
+    if (custom) return `Step ${custom[1]}`;
+    return String(stepId ?? 'Step');
+  };
+  const refuseHelperStep = (stepId, command, reason) => new StepError(
+    stepId,
+    `${titleForStepId(stepId)} step refused: "${command}" cannot run through the operator helper — ${reason} ${HELPER_STEP_ADVICE}`,
+  );
+  const parseHelperStep = (stepId, command) => {
     const parsed = parseSimpleCommand(command);
-    if (!parsed?.ok) return false;
-    if (parsed.cmd === 'npm') return Boolean(parsed.argv && HELPER_NPM_SUBS.has(parsed.argv[0]));
-    // A git step command is allowed as-is only when it names its directory
-    // with an absolute -C argument (the helper always runs in neutralCwd()).
-    if (parsed.cmd === 'git') {
-      return Boolean(parsed.argv && parsed.argv[0] === '-C' && isAbsoluteArg(parsed.argv[1]));
+    if (!parsed?.ok) {
+      throw refuseHelperStep(stepId, command, parsed?.error ?? 'the command is not in the helper allow-list.');
     }
-    return false;
+    if (parsed.cmd === 'npm') {
+      if (!parsed.argv || !HELPER_NPM_SUBS.has(parsed.argv[0])) {
+        throw refuseHelperStep(stepId, command, 'only npm ci, npm install, npm i, npm run/run-script and npm rebuild are allowed.');
+      }
+      const [sub, ...rest] = parsed.argv;
+      const prefix = dir.replace(/\\/g, '/');
+      return { cmd: 'npm', argv: [sub, `--prefix=${prefix}`, ...rest] };
+    }
+    if (parsed.cmd === 'git') {
+      if (!(parsed.argv?.[0] === '-C' && isAbsoluteArg(parsed.argv[1]))) {
+        throw refuseHelperStep(stepId, command, 'a git step must name its directory with an absolute -C argument.');
+      }
+      return { cmd: 'git', argv: parsed.argv };
+    }
+    if (parsed.cmd === 'powershell' || parsed.cmd === 'cmd') {
+      const location = stepCommandScript(parsed.cmd, parsed.argv);
+      if (!location) throw refuseHelperStep(stepId, command, 'the script command is incomplete.');
+      const resolved = resolveReleaseScriptPath(dir, location.script, location.extensions, { mustExist: false });
+      if (!resolved.ok) throw refuseHelperStep(stepId, command, resolved.error);
+      return { cmd: parsed.cmd, argv: parsed.argv };
+    }
+    if (parsed.cmd === 'node') {
+      throw refuseHelperStep(stepId, command, 'a direct node command is not allowed; use an npm script or a PowerShell/cmd script file.');
+    }
+    throw refuseHelperStep(stepId, command, 'that command is not allowed.');
   };
   const assertHelperCommands = (stepId, commands) => {
-    for (const command of commands ?? []) {
-      if (!helperCommandAllowed(command)) throw new StepError(stepId, HELPER_STEP_ERROR);
-    }
+    for (const command of commands ?? []) parseHelperStep(stepId, command);
   };
 
   /** Runs the user's commands for one step, in the release directory. */
-  const userCommands = async (step, title, commands, env, { hint = null, includeOutput = false } = {}) => {
+  const userCommands = async (step, title, commands, env, { hint = null } = {}) => {
     if (!commands || commands.length === 0) return;
     setStep(step, title);
+    if (step === 'build') {
+      const total = os.totalmem();
+      const free = os.freemem();
+      const used = total > 0 ? Math.round(((total - free) / total) * 100) : 0;
+      log.line(`  memory     ${Math.round(free / (1024 * 1024))} MiB free of ${Math.round(total / (1024 * 1024))} MiB (${used}% used)`);
+    }
     for (const command of commands) {
       log.line(`$ ${command}`);
-      let tail = '';
       let r;
+      let streamedTail = '';
       if (helperMode) {
-        // The helper always runs with neutralCwd(), so a deploy step may only
-        // run an allow-listed npm command rewritten to npm's --prefix form
-        // (no shell, no other program) or a git command with an absolute -C.
-        // Anything else fails before any spawn.
-        const parsed = parseSimpleCommand(command);
-        if (!parsed?.ok) throw new StepError(step, HELPER_STEP_ERROR);
-        let helperCmd;
-        let argv;
-        if (parsed.cmd === 'npm') {
-          if (!parsed.argv || !HELPER_NPM_SUBS.has(parsed.argv[0])) {
-            throw new StepError(step, HELPER_STEP_ERROR);
-          }
-          const prefix = dir.replace(/\\/g, '/');
-          const [sub, ...rest] = parsed.argv;
-          helperCmd = 'npm';
-          argv = [sub, `--prefix=${prefix}`, ...rest];
-        } else if (parsed.cmd === 'git' && parsed.argv?.[0] === '-C' && isAbsoluteArg(parsed.argv[1])) {
-          helperCmd = 'git';
-          argv = parsed.argv;
-        } else {
-          throw new StepError(step, HELPER_STEP_ERROR);
-        }
+        // The helper runs deploy steps with a hidden console and the operator's
+        // environment; the command must be an allow-listed npm/git command or a
+        // PowerShell/cmd script file inside this release.
+        const prepared = parseHelperStep(step, command);
         r = await d.helperExec({
-          cmd: helperCmd,
-          argv,
-          env: commandEnvironment({ ...(env ?? {}) }),
+          cmd: prepared.cmd,
+          argv: prepared.argv,
+          env: { ...(env ?? {}) },
+          stepDir: dir,
           timeoutMs: STEP_TIMEOUT_MS,
         });
-        const text = `${r?.stdout ?? ''}${r?.stderr ?? ''}`;
         if (r?.stdout) log.output(r.stdout);
         if (r?.stderr) log.output(r.stderr);
-        if (includeOutput) tail = text.slice(-4000);
       } else {
         r = await d.runCommandLine(command, {
           cwd: dir,
@@ -1452,23 +1475,38 @@ async function executeDeployment(app, run, d, secretSnapshot) {
           timeout: STEP_TIMEOUT_MS,
           onData: (c) => {
             log.output(c);
-            if (includeOutput) {
-              tail += String(c);
-              if (tail.length > 4000) tail = tail.slice(-4000);
-            }
+            streamedTail += String(c);
+            if (streamedTail.length > 32768) streamedTail = streamedTail.slice(-16384);
           },
         });
       }
       log.flush();
       if (!r.success) {
-        const why = r.exitCode === null ? (r.stderr || 'it was stopped') : `exit code ${r.exitCode}`;
-        const lines = includeOutput
-          ? tail.replace(/\r\n/g, '\n').split('\n').map((l) => l.trim()).filter(Boolean).slice(-5)
-            .map((l) => sanitizeDeployText(l, secretSnapshot))
-          : [];
-        const detail = `${title} failed: "${command}" — ${why}${lines.length ? `\n${lines.join('\n')}` : ''}${hint ? `\n${hint}` : ''}`;
-        if (hint) log.line(`hint: ${hint}`);
-        throw new StepError(step, detail);
+        const exitCode = Number.isInteger(r.exitCode) ? r.exitCode : null;
+        const captured = (typeof r.stderr === 'string' && r.stderr.trim())
+          ? r.stderr
+          : (typeof r.stdout === 'string' && r.stdout.trim())
+            ? r.stdout
+            : streamedTail;
+        const source = captured || '';
+        const tailLines = String(source).replace(/\r\n/g, '\n').split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .slice(-8)
+          .map((line) => sanitizeDeployText(line, secretSnapshot).slice(0, 500));
+        const lines = [
+          `${title} failed: "${command}"`,
+          `Exit code: ${exitCode === null ? 'none (timed out or stopped)' : exitCode}`,
+        ];
+        if (tailLines.length > 0) {
+          lines.push('Last output lines:');
+          for (const line of tailLines) lines.push(`  ${line}`);
+        }
+        if (hint) {
+          lines.push(hint);
+          log.line(`hint: ${hint}`);
+        }
+        throw new StepError(step, lines.join('\n'));
       }
     }
   };
@@ -1530,7 +1568,17 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     // that is being made persistent for the first time.
     linkPersistentPaths(app.id, dir, settings.persist, log, before.current ? releaseDir(app.id, before.current) : null);
 
+    if (settings.envFile === true) {
+      try {
+        const written = await d.writeEnvFile({ dir, appEnv: app.env ?? {} });
+        log.line(`  env file   .env written (${Number.isFinite(written?.variables) ? written.variables : 0} variable(s), values not logged)`);
+      } catch (error) {
+        throw new StepError('settings', `Could not write .env for this release: ${error?.message ?? error}`);
+      }
+    }
+
     const env = appEnvironment(app, settings, run.releaseId);
+    const stepEnv = { ...env, GIT_TERMINAL_PROMPT: '0' };
     const strict = sources.healthPath !== 'default';
 
     // Which stages this run will not perform is known as soon as the settings
@@ -1553,7 +1601,7 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     }
 
     // ── 3. pre → steps (install/build/migrate/custom) ───────────────────────
-    await userCommands('pre', 'Pre-deploy hook', settings.pre, env);
+    await userCommands('pre', 'Pre-deploy hook', settings.pre, stepEnv);
     for (let i = 0; i < settings.steps.length; i++) {
       const step = settings.steps[i];
       const number = i + 1;
@@ -1571,9 +1619,8 @@ async function executeDeployment(app, run, d, secretSnapshot) {
           : step.kind === 'migrate'
             ? 'Migrate'
             : `Step ${number}`;
-      await userCommands(stepId, title, [step.run], env, {
+      await userCommands(stepId, title, [step.run], stepEnv, {
         hint: step.kind === 'migrate' ? MIGRATE_HINT : null,
-        includeOutput: step.kind === 'migrate',
       });
     }
     verifyPersistentLinks(app.id, dir, settings.persist);
@@ -1627,7 +1674,7 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     }
 
     try {
-      await userCommands('post', 'Post-deploy hook', settings.post, env);
+      await userCommands('post', 'Post-deploy hook', settings.post, stepEnv);
     } catch (err) {
       // The new release is live and healthy. A failing post hook is worth
       // saying loudly, but undoing a good deployment for it is not.

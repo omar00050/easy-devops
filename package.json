@@ -1,6 +1,6 @@
 {
   "name": "easy-devops",
-  "version": "1.4.15",
+  "version": "1.4.16",
   "description": "A unified DevOps management tool with CLI and web dashboard for managing Nginx, SSL certificates, deployment apps, and Node.js on Linux and Windows servers.",
   "keywords": [
     "devops",
@@ -53,6 +53,7 @@
     "test": "node e2e/run.mjs",
     "test:e2e": "node e2e/run.mjs",
     "test:e2e:check": "node e2e/run.mjs --check",
+    "lint:cli": "node scripts/lint-cli.mjs",
     "dashboard": "node src/dashboard/server.js",
     "system-info": "node src/cli/index.js system-info"
   },

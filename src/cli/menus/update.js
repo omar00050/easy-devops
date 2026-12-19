@@ -471,7 +471,7 @@ async function runUpdate({ yes = false, heading = true, deps = {} } = {}) {
  * the old version here kept calling helpers that no longer existed and threw a
  * ReferenceError the moment the item was chosen. One flow, one place to fix.
  */
-export default async function updateMenu() {
+export default async function updateMenu(opts = {}) {
   // A crashed previous update is finished before another one is offered.
   await recoverIfNeeded();
 
@@ -479,7 +479,7 @@ export default async function updateMenu() {
 
   try {
     // The page header is the heading; the command's own title would repeat it.
-    await updateCommand({ heading: false });
+    await updateCommand({ heading: false, deps: opts.deps ?? {} });
   } catch (err) {
     if (err.name === 'ExitPromptError') return;
     throw err;

@@ -110,6 +110,35 @@ export function windowsPowerShellPath({
 }
 
 /**
+ * The Windows command interpreter (cmd.exe), resolved from the system root.
+ * Used by the helper's step runner to run a release .bat/.cmd without PATH
+ * lookup. Falls back to `cmd.exe` when none exists.
+ */
+export function windowsCmdPath({
+  env = process.env,
+  existsSync = fs.existsSync,
+} = {}) {
+  const roots = [];
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (!roots.some((root) => root.toLowerCase() === trimmed.toLowerCase())) roots.push(trimmed);
+  };
+  add(env?.SystemRoot);
+  add(env?.WINDIR);
+  add(WINDOWS_SYSTEM_ROOT);
+  add('C:\\Windows');
+  for (const root of roots) {
+    const candidate = path.win32.join(root, 'System32', 'cmd.exe');
+    try {
+      if (existsSync(candidate)) return candidate;
+    } catch { /* try the next root */ }
+  }
+  return 'cmd.exe';
+}
+
+/**
  * Who this process is running as, and whether that is the Windows service
  * account.
  *

@@ -961,18 +961,23 @@ async function main() {
       JSON.stringify(installCall?.argv));
 
     const denied = await runDeploy('helper-bad-step', ez({ build: 'npm run build && echo hi' }), gitAndNpm);
-    check('a shell-operator step fails the deploy with the clear helper refusal',
+    check('a shell-operator step fails the deploy naming the step, exact command and the npm/script advice',
       denied.run?.status === 'failed'
-      && denied.run.error === 'This deploy step cannot run through the operator helper (only simple npm commands: npm ci, npm install, npm run <script>). Change the step to one of those or run the deploy from the account\'s own terminal.',
+      && /^Build step refused: "npm run build && echo hi" cannot run through the operator helper/.test(denied.run.error ?? '')
+      && /Wrap it in an npm script/.test(denied.run.error ?? '')
+      && /script file inside the release folder/.test(denied.run.error ?? '')
+      && !/run the deploy from the account['’]s own terminal/.test(denied.run.error ?? ''),
       denied.run?.error);
     check('the disallowed step refuses before any npm spawn',
       !denied.helperCalls.some((c) => c.cmd === 'npm')
       && denied.commandLineCalls.length === 0 && denied.runFileCalls.length === 0);
 
     const nodeDenied = await runDeploy('helper-node-step', ez({ build: 'node build.js' }), gitAndNpm);
-    check('a node step is refused too with the same clear error',
+    check('a node step is refused too with the same clear refusal shape',
       nodeDenied.run?.status === 'failed'
-      && /only simple npm commands: npm ci, npm install, npm run <script>/.test(nodeDenied.run.error ?? ''),
+      && /^Build step refused: "node build\.js" cannot run through the operator helper/.test(nodeDenied.run.error ?? '')
+      && /direct node command is not allowed/.test(nodeDenied.run.error ?? '')
+      && /Wrap it in an npm script/.test(nodeDenied.run.error ?? ''),
       nodeDenied.run?.error);
   }
 

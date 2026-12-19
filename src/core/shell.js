@@ -391,11 +391,13 @@ export function runFile(file, args, options = {}) {
     onData = null,
     replaceEnv = false,
     stdin = null,
+    input = null,
+    killTree = false,
     output = 'tail',
     maxBytes,
   } = options;
   return capture((spawnOptions) => spawn(file, args, { ...spawnOptions, shell: false }), {
-    cmd: file, timeout, cwd, env, onData, replaceEnv, stdin, output, maxBytes,
+    cmd: file, timeout, cwd, env, onData, replaceEnv, stdin, input, killTree, output, maxBytes,
   });
 }
 
@@ -462,6 +464,8 @@ function capture(spawnChild, opts) {
     onData,
     replaceEnv = false,
     stdin = null,
+    input = null,
+    killTree = false,
     output = 'tail',
     maxBytes,
   } = opts;
@@ -469,7 +473,8 @@ function capture(spawnChild, opts) {
 
   return new Promise((resolve) => {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), timeout);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, timeout);
 
     let child;
     let capError = null;
@@ -485,10 +490,12 @@ function capture(spawnChild, opts) {
     try {
       child = spawnChild({
         cwd,
-        signal: ac.signal,
+        ...(killTree ? {} : { signal: ac.signal }),
         encoding: 'utf8',
         windowsHide: true,
-        ...(stdin ? { stdio: [stdin, 'pipe', 'pipe'] } : {}),
+        ...(input !== null
+          ? { stdio: ['pipe', 'pipe', 'pipe'] }
+          : (stdin ? { stdio: [stdin, 'pipe', 'pipe'] } : {})),
         ...(env ? { env: replaceEnv ? { ...env } : { ...process.env, ...env } } : {}),
       });
     } catch (err) {
@@ -503,11 +510,46 @@ function capture(spawnChild, opts) {
       return;
     }
 
+    if (input !== null) {
+      try {
+        child.stdin.on('error', () => { /* the child may exit before reading its input */ });
+        child.stdin.end(String(input));
+      } catch { /* reported through the child's exit */ }
+    }
+
+    const killChildTree = () => {
+      const pid = child?.pid;
+      if (process.platform === 'win32' && pid) {
+        try {
+          const killer = spawn('taskkill.exe', ['/pid', String(pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+          });
+          killer.on('error', () => { try { child?.kill('SIGKILL'); } catch { /* gone */ } });
+          const fallback = setTimeout(() => { try { child?.kill('SIGKILL'); } catch { /* gone */ } }, 2000);
+          if (typeof fallback.unref === 'function') fallback.unref();
+          return;
+        } catch { /* fall through to the direct kill */ }
+      }
+      try { child?.kill('SIGKILL'); } catch { /* already exited */ }
+    };
+
+    if (killTree) {
+      if (ac.signal.aborted) {
+        killChildTree();
+      } else {
+        ac.signal.addEventListener('abort', killChildTree, { once: true });
+      }
+    }
+
     const overflow = () => {
       if (capError) return;
       capError = `output exceeded ${capBytes} bytes`;
       // Full mode must never return a quietly cut capture: stop the producer.
-      try { child?.kill('SIGKILL'); } catch { /* it may have exited already */ }
+      if (killTree) killChildTree();
+      else {
+        try { child?.kill('SIGKILL'); } catch { /* it may have exited already */ }
+      }
     };
 
     const stdoutCapture = createTextCapture({
@@ -545,6 +587,17 @@ function capture(spawnChild, opts) {
 
     child.on('close', (exitCode) => {
       const captured = snapshot();
+      if (killTree && timedOut && !capError) {
+        settle({
+          success: false,
+          stdout: captured.stdout,
+          stderr: `Timeout after ${timeout}ms`,
+          exitCode: null,
+          command: cmd,
+          truncated: captured.truncated,
+        });
+        return;
+      }
       if (capError) {
         settle({
           success: false,

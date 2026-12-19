@@ -441,7 +441,7 @@ async function main() {
       const failed = await deploy('steps-app');
       check('a failing step aborts at that step, named "step N" for a custom one',
         failed.status === 'failed' && failed.step === 'step 2', `${failed.status} ${failed.step}`);
-      check('the error names the command and says why', /Step 2 failed/.test(failed.error) && /"explode"/.test(failed.error) && /exit code 1/.test(failed.error), failed.error ?? '');
+      check('the error names the command and says why', /Step 2 failed/.test(failed.error) && /"explode"/.test(failed.error) && /exit code:\s*1/i.test(failed.error), failed.error ?? '');
       check('nothing new was started', pm2.calls.filter((c) => c.type === 'start').length === firstStartCount);
       check('the running release is untouched', store.readState('steps-app').current === first.releaseId);
       check('the half-built release was removed', !fs.existsSync(store.releaseDir('steps-app', failed.releaseId)));

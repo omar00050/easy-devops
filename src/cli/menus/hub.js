@@ -95,6 +95,7 @@ function waitForAgentState({ timeoutMs, until = () => false }) {
     let client = null;
 
     const dataDir = getDataDir();
+    let timer = null;
     let filePoll = null;
 
     const finish = (timedOut) => {
@@ -106,7 +107,7 @@ function waitForAgentState({ timeoutMs, until = () => false }) {
       resolve({ state: latest, timedOut });
     };
 
-    const timer = setTimeout(() => finish(true), timeoutMs);
+    timer = setTimeout(() => finish(true), timeoutMs);
 
     const fromFile = () => {
       if (finished) return;

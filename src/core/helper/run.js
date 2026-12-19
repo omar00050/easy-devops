@@ -26,19 +26,24 @@ import {
   HELPER_KEY_FILE,
   HELPER_STATUS_FILE,
   OPERATOR_NGINX_COMMANDS,
+  MAX_STEP_ENV_VALUE,
   generateNonce,
   clientProof,
   helperProof,
   proofsMatch,
   validateHelperCommand,
   isAllowedExecEnvName,
+  isStepEnvName,
 } from './protocol.js';
 import { replaceStateFile, renameWithRetry } from '../atomicState.js';
 import { getServiceIdentity } from '../service/identity.js';
-import { windowsPowerShellPath } from '../platform.js';
+import { windowsPowerShellPath, windowsCmdPath } from '../platform.js';
+import { collectOperatorEnvironment, mergeStepEnvironment } from './stepEnvironment.js';
+import { stepCommandScript, resolveReleaseScriptPath } from './stepScript.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const HIDDEN_CONSOLE_RUNNER = path.join(__dirname, 'hidden-console.ps1');
 
 const HEARTBEAT_MS = 10_000;
 const RESTART_BASE_MS = 2_000;
@@ -142,12 +147,13 @@ function writeAtomicFile(file, body) {
   replaceStateFile(file, body);
 }
 
-function filterExecEnv(env) {
+function filterExecEnv(env, { step = false } = {}) {
   if (!env || typeof env !== 'object') return null;
   const result = {};
   for (const [name, value] of Object.entries(env)) {
-    if (!isAllowedExecEnvName(name)) continue;
     if (typeof value !== 'string') continue;
+    if (value.length > MAX_STEP_ENV_VALUE || value.includes('\0')) continue;
+    if (!isAllowedExecEnvName(name) && !(step && isStepEnvName(name))) continue;
     result[name] = value;
   }
   return Object.keys(result).length > 0 ? result : null;
@@ -236,6 +242,9 @@ export function createOperatorHelper({ deps = {} } = {}) {
   let bootRestoreDone = false;
   let bootRestorePromise = null;
   let stoppedResolve = null;
+  let stepBaseEnvCache = null;
+  let stepBaseEnvPromise = null;
+  let stepEnvWarned = false;
   const stoppedPromise = new Promise((resolve) => { stoppedResolve = resolve; });
 
   const log = (line) => {
@@ -382,6 +391,104 @@ export function createOperatorHelper({ deps = {} } = {}) {
     status.serviceSid = identity.sid ?? status.serviceSid;
   };
 
+  const collectStepBaseEnv = async () => {
+    if (deps.stepBaseEnv && typeof deps.stepBaseEnv === 'object') return { ...deps.stepBaseEnv };
+    if (stepBaseEnvCache) return stepBaseEnvCache;
+    if (!stepBaseEnvPromise) {
+      stepBaseEnvPromise = (async () => {
+        let result;
+        try {
+          if (typeof deps.collectStepEnvironment === 'function') {
+            const answer = await deps.collectStepEnvironment({
+              operatorSid: operator?.sid ?? null,
+              operatorName: operator?.name ?? null,
+            });
+            result = answer && typeof answer === 'object'
+              ? { ok: answer.ok !== false, env: answer.env ?? null, error: answer.error ?? null }
+              : { ok: false, env: null, error: 'the injected environment collector returned nothing' };
+          } else {
+            const runFile = deps.envRun
+              ?? deps.runFile
+              ?? (async (...args) => (await import('../shell.js')).runFile(...args));
+            result = await collectOperatorEnvironment({
+              runFile,
+              powershellPath: deps.powershellPath ?? windowsPowerShellPath(),
+              operatorSid: operator?.sid ?? null,
+              cwd: deps.cwd,
+            });
+          }
+        } catch (error) {
+          result = { ok: false, env: null, error: error?.message ?? String(error) };
+        }
+        if (result && result.ok === false && !stepEnvWarned) {
+          stepEnvWarned = true;
+          log(`[operator-helper] could not read the operator environment (${result.error ?? 'unknown error'}); using the helper environment with the essentials filled in.`);
+        }
+        if (result?.env && typeof result.env === 'object') {
+          stepBaseEnvCache = result.env;
+          return result.env;
+        }
+        return { ...process.env };
+      })().finally(() => { stepBaseEnvPromise = null; });
+    }
+    return stepBaseEnvPromise;
+  };
+
+  const runHiddenConsole = async ({ file, args, cwd, env, timeoutMs }) => {
+    const ps = deps.powershellPath ?? windowsPowerShellPath();
+    const payload = JSON.stringify({ file, args: args ?? [], cwd, env });
+    let result;
+    try {
+      result = await execFunction(ps, [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', HIDDEN_CONSOLE_RUNNER,
+      ], {
+        cwd,
+        timeout: timeoutMs,
+        input: payload,
+        killTree: true,
+        output: 'full',
+      });
+    } catch (error) {
+      return { ok: false, code: 'command_failed', stdout: '', stderr: error?.message ?? String(error), exitCode: null };
+    }
+    const ok = result?.success === true;
+    const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
+    const stderrText = typeof result?.stderr === 'string' ? result.stderr : '';
+    const exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : (ok ? 0 : null);
+    const stderr = ok
+      ? stderrText
+      : (stderrText || result?.error || (exitCode !== null ? `command exited with code ${exitCode}` : 'command failed'));
+    return { ok, code: ok ? 'ok' : 'command_failed', stdout, stderr, exitCode };
+  };
+
+  const resolveStepInvocation = async (cmd, argv, { stepDir, ctx, env }) => {
+    if (typeof stepDir !== 'string' || !stepDir || !path.isAbsolute(stepDir)) {
+      return { ok: false, error: 'The release folder for this step is missing or not absolute.' };
+    }
+    if (cmd === 'npm') {
+      const stepCtx = { ...ctx, pathEnv: env?.PATH ?? env?.Path ?? ctx.pathEnv };
+      const resolved = await resolveCommandInvocation('npm', argv, stepCtx);
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      return { ok: true, file: resolved.file, args: resolved.args, cwd: stepDir, hiddenConsole: true };
+    }
+    if (cmd === 'powershell' || cmd === 'cmd') {
+      const location = stepCommandScript(cmd, argv);
+      if (!location) return { ok: false, error: `The ${cmd} step command is missing its script.` };
+      const resolved = resolveReleaseScriptPath(stepDir, location.script, location.extensions, { fsApi });
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      const nextArgv = [...argv];
+      nextArgv[location.index] = resolved.path;
+      const file = cmd === 'powershell'
+        ? (deps.powershellPath ?? windowsPowerShellPath())
+        : (deps.cmdPath ?? windowsCmdPath());
+      return { ok: true, file, args: nextArgv, cwd: stepDir, hiddenConsole: true };
+    }
+    if (cmd === 'git') {
+      return { ok: true, file: deps.gitPath ?? 'git', args: [...argv], cwd: stepDir, hiddenConsole: false };
+    }
+    return { ok: false, error: `The "${cmd}" command cannot run as a deploy step through the operator helper.` };
+  };
+
   // ── command execution ─────────────────────────────────────────────────────
 
   const defaultExec = async (file, args, options) => {
@@ -470,7 +577,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     return { ok: false, error: `Unsupported helper command "${cmd}".` };
   };
 
-  const runInvocation = async (cmd, argv, { timeoutMs, env, cwd, invocation }) => {
+  const runInvocation = async (cmd, argv, { timeoutMs, env, cwd, invocation, replaceEnv = false }) => {
     const run = execFunction;
     const target = invocation ?? await resolveCommandInvocation(cmd, argv, {
       run,
@@ -482,7 +589,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
       gitPath: deps.gitPath,
     });
     if (!target.ok) {
-      return { ok: false, code: 'command_failed', stdout: '', stderr: target.error };
+      return { ok: false, code: 'command_failed', stdout: '', stderr: target.error, exitCode: null };
     }
     let result;
     try {
@@ -490,22 +597,52 @@ export function createOperatorHelper({ deps = {} } = {}) {
         cwd,
         timeout: timeoutMs,
         ...(env ? { env } : {}),
+        ...(replaceEnv ? { replaceEnv: true } : {}),
         output: 'full',
       });
     } catch (err) {
-      return { ok: false, code: 'command_failed', stdout: '', stderr: err?.message ?? String(err) };
+      return { ok: false, code: 'command_failed', stdout: '', stderr: err?.message ?? String(err), exitCode: null };
     }
     const ok = result?.success === true;
     const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
     const stderrText = typeof result?.stderr === 'string' ? result.stderr : '';
+    const exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : (ok ? 0 : null);
     const stderr = ok
       ? stderrText
-      : (stderrText || result?.error || (result?.exitCode != null ? `command exited with code ${result.exitCode}` : 'command failed'));
-    return { ok, code: ok ? 'ok' : 'command_failed', stdout, stderr };
+      : (stderrText || result?.error || (exitCode !== null ? `command exited with code ${exitCode}` : 'command failed'));
+    return { ok, code: ok ? 'ok' : 'command_failed', stdout, stderr, exitCode };
   };
 
-  const executeCommand = async (cmd, argv, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS, env = null, autoSave = true } = {}) => {
+  const executeCommand = async (cmd, argv, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS, env = null, autoSave = true, stepDir = null } = {}) => {
     const ctx = await getExecContext();
+    if (stepDir) {
+      const baseEnv = await collectStepBaseEnv();
+      const stepEnv = filterExecEnv(env, { step: true });
+      const fullEnv = mergeStepEnvironment(baseEnv, stepEnv ?? {});
+      const invocation = await resolveStepInvocation(cmd, argv, { stepDir, ctx, env: fullEnv });
+      if (!invocation.ok) {
+        return { ok: false, code: 'command_not_allowed', stdout: '', stderr: invocation.error, exitCode: null };
+      }
+      let result;
+      if (invocation.hiddenConsole) {
+        result = await runHiddenConsole({
+          file: invocation.file,
+          args: invocation.args,
+          cwd: invocation.cwd,
+          env: fullEnv,
+          timeoutMs,
+        });
+      } else {
+        result = await runInvocation(cmd, argv, {
+          timeoutMs,
+          env: fullEnv,
+          replaceEnv: true,
+          cwd: invocation.cwd,
+          invocation: { ok: true, file: invocation.file, args: invocation.args },
+        });
+      }
+      return result;
+    }
     const result = await runInvocation(cmd, argv, {
       timeoutMs,
       env,
@@ -743,8 +880,9 @@ export function createOperatorHelper({ deps = {} } = {}) {
         return;
       }
       const timeoutMs = normalizeTimeout(msg.timeoutMs);
-      const env = filterExecEnv(msg.env);
-      const result = await executeCommand(validation.cmd, validation.argv, { timeoutMs, env, autoSave: true });
+      const stepDir = typeof msg.stepDir === 'string' && msg.stepDir.trim() ? msg.stepDir.trim() : null;
+      const env = filterExecEnv(msg.env, { step: Boolean(stepDir) });
+      const result = await executeCommand(validation.cmd, validation.argv, { timeoutMs, env, autoSave: true, stepDir });
       sendToConn(conn.id, {
         id,
         type: 'result',
@@ -752,6 +890,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
         code: result.code,
         stdout: result.stdout,
         stderr: result.stderr,
+        exitCode: Number.isInteger(result.exitCode) ? result.exitCode : null,
       });
       return;
     }
@@ -1053,6 +1192,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
 
   const refreshRuntimeState = async () => {
     if (stopping) return { changed: false, identityChanged: false, pidsChanged: false };
+    stepBaseEnvCache = null;
     const before = serviceIdentity;
     let detected = null;
     try {
@@ -1225,6 +1365,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
   const stop = async () => {
     if (stopping) return;
     stopping = true;
+    stepBaseEnvCache = null;
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     if (identityTimer) { clearInterval(identityTimer); identityTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
