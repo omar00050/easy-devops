@@ -47,6 +47,7 @@ import {
   WINDOWS_PROGRAM_FILES_ROOT,
   WINDOWS_PROGRAM_FILES_X86_ROOT,
   WINDOWS_SYSTEM_ROOT,
+  windowsPowerShellPath,
 } from '../platform.js';
 import { SERVICE_ACCOUNT } from './winsw.js';
 import {
@@ -107,7 +108,7 @@ export function systemTool(name) {
   return path.win32.join(WINDOWS_SYSTEM_ROOT, 'System32', name);
 }
 
-export const WINDOWS_POWERSHELL = systemTool('WindowsPowerShell\\v1.0\\powershell.exe');
+export const WINDOWS_POWERSHELL = windowsPowerShellPath();
 
 // ─── Reading an icacls listing back ─────────────────────────────────────────
 

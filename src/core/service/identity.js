@@ -31,6 +31,7 @@ import {
   programDataDir,
   neutralCwd,
   windowsCurrentUserCmd,
+  windowsPowerShellPath,
 } from '../platform.js';
 import { run as shellRun, runFile as shellRunFile } from '../shell.js';
 import { SERVICE_ID, SERVICE_ACCOUNT } from './winsw.js';
@@ -169,7 +170,7 @@ async function translateSidPs(name, tools) {
   if (!name || !tools.runFile) return null;
   const script = `try { (New-Object System.Security.Principal.NTAccount('${psEscape(name)}')).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { exit 4 }`;
   try {
-    const result = await tools.runFile(systemTool('powershell.exe'), [
+    const result = await tools.runFile(windowsPowerShellPath(), [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script,
     ], { cwd: neutralCwd(), timeout: 20_000 });
     const line = String(result?.stdout ?? '').trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() ?? '';
@@ -290,7 +291,7 @@ async function queryWin32Service(deps = {}) {
   const tools = identityShellTools(deps);
   if (!tools.runFile) return null;
   try {
-    const result = await tools.runFile(systemTool('powershell.exe'), [
+    const result = await tools.runFile(windowsPowerShellPath(), [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', startNameScript(),
     ], { cwd: neutralCwd(), timeout: 20_000 });
     const parsed = parseJsonObject(result?.stdout);

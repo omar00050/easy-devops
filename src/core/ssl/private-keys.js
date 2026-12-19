@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { getDataDir, isWindows, isServerMode, WINDOWS_SYSTEM_ROOT } from '../platform.js';
+import { getDataDir, isWindows, isServerMode, windowsPowerShellPath } from '../platform.js';
 import { approvedGrantDirs, canonicalAclDirectory } from '../service/acl.js';
 import { runFile } from '../shell.js';
 import { validateDomainName } from '../validators.js';
@@ -70,13 +70,7 @@ export async function protectKeyDirectory(sslDir, name, {
     throw new Error(`Replace the linked or non-regular private key at ${key} before continuing.`);
   }
   if (isWindows) {
-    const powershell = path.win32.join(
-      WINDOWS_SYSTEM_ROOT,
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe',
-    );
+    const powershell = windowsPowerShellPath();
     const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', aclScript, dir];
     if (server) args.push('-ServerMode');
     const operator = server ? (operatorSid === undefined ? recordedOperatorSid() : operatorSid) : null;

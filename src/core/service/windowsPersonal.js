@@ -45,7 +45,7 @@
 import fs from 'fs';
 import path from 'path';
 
-import { getStartupFolder, isWindows, isDefaultDataDir } from '../platform.js';
+import { getStartupFolder, isWindows, isDefaultDataDir, windowsPowerShellPath } from '../platform.js';
 import { dbGet, dbSet } from '../db.js';
 import { run as shellRun } from '../shell.js';
 import { stopRequestPath } from '../daemon/stopRequest.js';
@@ -96,7 +96,7 @@ export function logFilePath(dataDir) {
  * @returns {string}
  */
 export function hiddenStartCommand(envVarName = 'EZ_SUPERVISOR') {
-  return 'powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden '
+  return `"${windowsPowerShellPath()}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden `
     + `-Command "Start-Process -FilePath $env:${envVarName} -WindowStyle Hidden"`;
 }
 

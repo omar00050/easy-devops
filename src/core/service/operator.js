@@ -42,7 +42,7 @@ import path from 'path';
 import { randomUUID } from 'node:crypto';
 
 import { run as shellRun, runFile as shellRunFile } from '../shell.js';
-import { WINDOWS_SC, programDataDir, windowsCurrentUserCmd } from '../platform.js';
+import { WINDOWS_SC, programDataDir, windowsCurrentUserCmd, windowsPowerShellPath } from '../platform.js';
 import {
   ICACLS_TREE_TIMEOUT_MS,
   aclAceIsInherited,
@@ -2089,7 +2089,7 @@ async function readConfigDirAcl(dir, runFile) {
   return parseConfigDirAclRead(result.stdout);
 }
 
-const WINDOWS_POWERSHELL_EXE = systemTool('WindowsPowerShell\\v1.0\\powershell.exe');
+const WINDOWS_POWERSHELL_EXE = windowsPowerShellPath();
 
 function icaclsFailure(result) {
   return `${result?.stdout ?? ''} ${result?.stderr ?? ''}`.trim().slice(0, 300) || 'icacls failed';

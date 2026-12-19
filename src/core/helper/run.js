@@ -35,6 +35,7 @@ import {
 } from './protocol.js';
 import { replaceStateFile, renameWithRetry } from '../atomicState.js';
 import { getServiceIdentity } from '../service/identity.js';
+import { windowsPowerShellPath } from '../platform.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -168,6 +169,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
 
   const status = {
     pid: process.pid,
+    pipeHostPid: null,
     version,
     startedAt: null,
     at: null,
@@ -815,6 +817,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     if (exitedHandle && host && exitedHandle !== host) return;
     host = null;
     hostGeneration += 1;
+    status.pipeHostPid = null;
     status.pipeReady = false;
     status.serviceConnected = false;
     status.serviceVersion = null;
@@ -834,7 +837,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
   const startHost = async () => {
     const platform = await import('../platform.js');
     const cwd = deps.cwd ?? platform.neutralCwd();
-    const powershell = deps.powershellPath ?? (await import('../shell.js')).getShell().shell;
+    const powershell = deps.powershellPath ?? windowsPowerShellPath();
     const identity = await resolveIdentity({ fresh: true });
     applyIdentity(identity);
     const account = deps.serviceAccount ?? identity.account ?? await loadServiceAccount();
@@ -889,6 +892,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     spawnedHandle = handle;
     host = handle;
     hostStartedAt = now();
+    status.pipeHostPid = Number.isInteger(handle?.pid) && handle.pid > 0 ? handle.pid : null;
     status.pipeReady = true;
     writeStatus();
   };
@@ -897,6 +901,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     const old = host;
     host = null;
     hostGeneration += 1;
+    status.pipeHostPid = null;
     status.pipeReady = false;
     status.serviceConnected = false;
     status.serviceVersion = null;
@@ -1057,6 +1062,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     connections.clear();
     pendingOperator.clear();
     serviceConnId = null;
+    status.pipeHostPid = null;
     status.pipeReady = false;
     status.serviceConnected = false;
     status.serviceVersion = null;

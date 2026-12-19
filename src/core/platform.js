@@ -64,6 +64,52 @@ export const WINDOWS_PROGRAM_FILES_ROOT = 'C:\\Program Files';
 export const WINDOWS_PROGRAM_FILES_X86_ROOT = 'C:\\Program Files (x86)';
 
 /**
+ * The Windows PowerShell 5.1 executable.
+ *
+ * Windows PowerShell 5.1 is not directly under the System32 folder: it lives
+ * in the WindowsPowerShell\v1.0 subfolder. 1.4.13 built the wrong path in
+ * several spawn sites and `ezz service repair` failed with an ENOENT spawn
+ * error on a real Windows Server.
+ *
+ * The root comes from SystemRoot/WINDIR when present, then fixed machine
+ * fallbacks (`C:\Windows`); the candidate is verified to exist. When none
+ * exists, fall back to `powershell.exe` on PATH. One resolver for every
+ * PowerShell spawn in core.
+ *
+ * @param {{ env?: Object, existsSync?: Function }} [options]
+ * @returns {string}
+ */
+export function windowsPowerShellPath({
+  env = process.env,
+  existsSync = fs.existsSync,
+  realpathSync = fs.realpathSync?.native ?? fs.realpathSync,
+} = {}) {
+  const roots = [];
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (!roots.some((root) => root.toLowerCase() === trimmed.toLowerCase())) roots.push(trimmed);
+  };
+  add(env?.SystemRoot);
+  add(env?.WINDIR);
+  add(WINDOWS_SYSTEM_ROOT);
+  add('C:\\Windows');
+  for (const root of roots) {
+    const candidate = path.win32.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    try {
+      if (existsSync(candidate)) {
+        if (typeof realpathSync === 'function') {
+          try { return realpathSync(candidate); } catch { /* keep the constructed path */ }
+        }
+        return candidate;
+      }
+    } catch { /* try the next root */ }
+  }
+  return 'powershell.exe';
+}
+
+/**
  * Who this process is running as, and whether that is the Windows service
  * account.
  *
@@ -618,7 +664,8 @@ export function windowsElevatedRelaunchCmd({ execPath, script, args = [], cwd, e
     'Write-Host "Easy DevOps finished (exit code $LASTEXITCODE). This window stays open; close it when you are done."',
   ];
   const encoded = Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
-  return "try { Start-Process -FilePath 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' "
+  const psPath = windowsPowerShellPath().replace(/'/g, "''");
+  return `try { Start-Process -FilePath '${psPath}' `
     + '-Verb RunAs -ErrorAction Stop '
     + `-ArgumentList '-NoExit','-NoProfile','-EncodedCommand','${encoded}'; 'relaunched' } `
     + "catch { 'relaunch-failed: ' + $_.Exception.Message; exit 1 }";
@@ -1068,12 +1115,13 @@ export function getStartupFolder() {
  * @returns {string}
  */
 export function windowsStartupLauncher(pm2Path) {
+  const psPath = windowsPowerShellPath();
   return [
     '@echo off',
     'REM Easy DevOps - restores PM2 apps at logon.',
     'REM Created and removed by `ezz service install` / `ezz service uninstall`.',
     'REM Do not edit: it is rewritten on every install.',
-    `start "" /b powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "& '${pm2Path}' resurrect"`,
+    `start "" /b "${psPath}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "& '${pm2Path}' resurrect"`,
     '',
   ].join('\r\n');
 }

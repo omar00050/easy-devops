@@ -51,6 +51,7 @@
 import { spawn } from 'child_process';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { windowsPowerShellPath } from './platform.js';
 
 // ─── internal helpers ─────────────────────────────────────────────────────────
 
@@ -356,7 +357,7 @@ export function commandEnvironmentSecrets(env = {}) {
 export function getShell() {
   if (process.platform === 'win32') {
     return {
-      shell: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      shell: windowsPowerShellPath(),
       flag: '-Command',
     };
   }

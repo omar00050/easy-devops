@@ -19,10 +19,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
-import { isWindows, neutralCwd } from '../platform.js';
+import { isWindows, neutralCwd, windowsPowerShellPath } from '../platform.js';
 import { runFile as shellRunFile } from '../shell.js';
-import { replaceStateFile } from '../atomicState.js';
+import { replaceStateFile, renameWithRetry } from '../atomicState.js';
 import { systemTool } from './acl.js';
 import {
   HELPER_TASK_NAME,
@@ -70,7 +71,31 @@ export function helperProcessPaths(dataDir) {
     dir,
     statusPath: path.join(dir, HELPER_STATUS_FILE),
     suspendedPath: path.join(dir, 'suspended.json'),
+    logPath: path.join(root, 'logs', 'operator-helper.log'),
   };
+}
+
+function recordedHelperPids(status) {
+  if (!status || typeof status !== 'object') return [];
+  const pids = [];
+  for (const value of [status.pid, status.pipeHostPid]) {
+    const pid = Number(value);
+    if (Number.isInteger(pid) && pid > 0 && !pids.includes(pid)) pids.push(pid);
+  }
+  return pids;
+}
+
+function pidAlive(pid, deps = {}) {
+  if (typeof deps.isPidAlive === 'function') {
+    try { return Boolean(deps.isPidAlive(pid)); } catch { return false; }
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
 }
 
 function canQuery(deps = {}) {
@@ -147,7 +172,7 @@ export async function findHelperProcesses({ deps = {} } = {}) {
   if (!canQuery(deps)) return { ok: true, processes: [], error: null };
   const { runFile } = shellTools(deps);
   try {
-    const result = await runFile(systemTool('powershell.exe'), [
+    const result = await runFile(windowsPowerShellPath(), [
       '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', helperProcessScript(),
     ], { cwd: neutralCwd(), timeout: 20_000 });
     if (result?.success === false) {
@@ -234,6 +259,8 @@ function markStatusStopped(dataDir, { deps = {} } = {}) {
   if (!existing) return;
   const next = {
     ...existing,
+    pid: null,
+    pipeHostPid: null,
     pipeReady: false,
     serviceConnected: false,
     serviceVersion: null,
@@ -262,12 +289,120 @@ async function killPid(pid, deps = {}) {
 }
 
 /**
+ * Verifies `<dataDir>\runtime\node.exe` can be replaced: opens it for write and
+ * renames it to a temporary sibling and back. A running image refuses both on
+ * Windows. Missing node.exe is trivially replaceable.
+ *
+ * @param {{ dataDir: string, deps?: Object }} opts
+ * @returns {Promise<{ ok: boolean, path: string, locked?: boolean, code?: string,
+ *   error?: string, missing?: boolean }>}
+ */
+export async function verifyRuntimeNodeReplaceable({ dataDir, deps = {} } = {}) {
+  if (typeof deps.verifyRuntimeReplaceable === 'function') {
+    try {
+      const value = await deps.verifyRuntimeReplaceable({ dataDir, deps });
+      if (value && typeof value === 'object') return value;
+    } catch (error) {
+      return { ok: false, locked: true, code: 'runtime_locked', error: error?.message ?? String(error) };
+    }
+  }
+  const target = deps.runtimeNodePath ?? path.join(path.resolve(String(dataDir)), 'runtime', 'node.exe');
+  const fsApi = deps.fsApi ?? fs;
+  let stat;
+  try {
+    stat = (typeof fsApi.statSync === 'function' ? fsApi.statSync : fs.statSync)(target);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { ok: true, path: target, missing: true };
+    return { ok: false, path: target, locked: true, code: 'runtime_locked', error: error?.code ?? error?.message ?? String(error) };
+  }
+  if (stat && typeof stat.isFile === 'function' && !stat.isFile()) {
+    return { ok: true, path: target };
+  }
+  const openSync = typeof fsApi.openSync === 'function' ? fsApi.openSync : fs.openSync;
+  const closeSync = typeof fsApi.closeSync === 'function' ? fsApi.closeSync : fs.closeSync;
+  let handle = null;
+  try {
+    handle = openSync(target, 'r+');
+  } catch (error) {
+    return { ok: false, path: target, locked: true, code: 'runtime_locked', error: error?.code ?? error?.message ?? String(error) };
+  } finally {
+    if (handle !== null && handle !== undefined) {
+      try { closeSync(handle); } catch { /* the handle is already releasing */ }
+    }
+  }
+  const probe = `${target}.ez-lock-${process.pid}-${randomUUID()}`;
+  try {
+    renameWithRetry(target, probe);
+  } catch (error) {
+    return { ok: false, path: target, locked: true, code: 'runtime_locked', error: error?.code ?? error?.message ?? String(error) };
+  }
+  try {
+    renameWithRetry(probe, target);
+  } catch (error) {
+    try { renameWithRetry(probe, target); } catch { /* reported below */ }
+    return { ok: false, path: target, locked: true, code: 'runtime_locked', error: error?.code ?? error?.message ?? String(error) };
+  }
+  return { ok: true, path: target };
+}
+
+async function stopViaRecordedFallback({ dataDir, log, deps, listError }) {
+  const warning = `could not list the operator helper processes: ${listError}; stopped the operator helper with schtasks /End and the PIDs recorded in operator-helper/status.json instead`;
+  try { log(`warning: ${warning}.`); } catch { /* logging cannot fail stop */ }
+  await runSchtasks(['/End', '/TN', HELPER_TASK_NAME], deps);
+  const status = readStatusFile(dataDir, { deps });
+  const recorded = recordedHelperPids(status).filter((pid) => pid !== process.pid);
+  const killed = [];
+  for (const pid of recorded) {
+    if (await killPid(pid, deps)) killed.push(pid);
+  }
+  const timeoutMs = Number.isFinite(deps.helperStopTimeoutMs) ? deps.helperStopTimeoutMs : DEFAULT_STOP_TIMEOUT_MS;
+  const pollMs = Number.isFinite(deps.pollMs) ? Math.max(1, deps.pollMs) : DEFAULT_POLL_MS;
+  const sleep = sleepOf(deps);
+  const started = nowOf(deps);
+  let check;
+  for (;;) {
+    check = await verifyRuntimeNodeReplaceable({ dataDir, deps });
+    if (check.ok) break;
+    if (nowOf(deps) - started >= timeoutMs) break;
+    await sleep(Math.min(pollMs, Math.max(1, timeoutMs - (nowOf(deps) - started))));
+  }
+  if (!check.ok) {
+    const alive = recorded.filter((pid) => pidAlive(pid, deps));
+    const knownHolders = alive.length > 0 ? alive : recorded;
+    const holderText = knownHolders.length > 0
+      ? ` — the operator helper may still be running (pid ${knownHolders.join(', ')}, recorded in operator-helper/status.json)`
+      : ' — the holder could not be identified';
+    const reason = `runtime\\node.exe is still locked (${check.path ?? 'runtime\\node.exe'})${holderText}. Run ezz operator stop from an Administrator PowerShell (or end that process), then run ezz service repair again.`;
+    return {
+      ok: false,
+      code: 'runtime_locked',
+      reason,
+      killed,
+      remaining: knownHolders.map((pid) => ({ pid, name: 'recorded in status.json' })),
+      taskEnded: true,
+      warning,
+      usedFallback: true,
+    };
+  }
+  markStatusStopped(dataDir, { deps });
+  if (killed.length > 0) {
+    try { log(`Stopped operator helper process(es) from status.json: ${killed.join(', ')}.`); } catch { /* ignore */ }
+  }
+  return { ok: true, killed, remaining: [], taskEnded: true, warning, usedFallback: true };
+}
+
+/**
  * Ends the helper task, stops its node.exe and PowerShell pipe host, verifies
  * both are gone, and marks status.json stopped. Returns what actually remained.
  *
+ * When the process listing fails, it falls back to `schtasks /End` and the
+ * PIDs recorded in status.json and verifies runtime\node.exe is replaceable.
+ * A listing failure alone is a logged warning; only a still-locked
+ * runtime\node.exe fails the step.
+ *
  * @param {{ dataDir: string, log?: Function, deps?: Object }} opts
  * @returns {Promise<{ ok: boolean, code?: string, reason?: string, killed: number[],
- *   remaining: Array<Object>, taskEnded: boolean }>}
+ *   remaining: Array<Object>, taskEnded: boolean, warning?: string, usedFallback?: boolean }>}
  */
 export async function stopHelperProcesses({ dataDir, log = () => {}, deps = {} } = {}) {
   const runningTask = await queryTaskState({ deps });
@@ -277,14 +412,7 @@ export async function stopHelperProcesses({ dataDir, log = () => {}, deps = {} }
 
   const before = await findHelperProcesses({ deps });
   if (!before.ok) {
-    return {
-      ok: false,
-      code: 'helper_process_query_failed',
-      reason: `could not list the operator helper processes: ${before.error}`,
-      killed: [],
-      remaining: [],
-      taskEnded: false,
-    };
+    return await stopViaRecordedFallback({ dataDir, log, deps, listError: before.error });
   }
 
   const killed = [];
@@ -314,14 +442,8 @@ export async function stopHelperProcesses({ dataDir, log = () => {}, deps = {} }
   }
 
   if (lastError) {
-    return {
-      ok: false,
-      code: 'helper_process_query_failed',
-      reason: `could not verify the operator helper processes stopped: ${lastError}`,
-      killed,
-      remaining: [],
-      taskEnded: true,
-    };
+    const fallback = await stopViaRecordedFallback({ dataDir, log, deps, listError: lastError });
+    return { ...fallback, killed: [...new Set([...killed, ...(fallback.killed ?? [])])] };
   }
 
   if (remaining.length > 0) {
@@ -385,6 +507,10 @@ async function helperLooksRunning({ dataDir, deps = {} } = {}) {
   if (status?.pipeReady === true && statusIsFresh(status, { deps })) return true;
   const procs = await findHelperProcesses({ deps });
   if (procs.ok && procs.processes.length > 0) return true;
+  if (!procs.ok && status && statusIsFresh(status, { deps })) {
+    const pids = recordedHelperPids(status).filter((pid) => pid !== process.pid);
+    if (pids.some((pid) => pidAlive(pid, deps))) return true;
+  }
   return false;
 }
 
@@ -428,12 +554,67 @@ export async function suspendOperatorHelper({
 
   const stopped = await stopHelperProcesses({ dataDir, log, deps });
   if (!stopped.ok) {
-    return { ok: false, wasRunning: true, code: stopped.code, reason: stopped.reason, remaining: stopped.remaining };
+    return {
+      ok: false,
+      wasRunning: true,
+      code: stopped.code,
+      reason: stopped.reason,
+      remaining: stopped.remaining,
+      ...(stopped.warning ? { warning: stopped.warning } : {}),
+    };
   }
   if (remember) {
     try { log('The operator helper was stopped so the runtime copy can be replaced; it will be started again afterwards.'); } catch { /* ignore */ }
   }
-  return { ok: true, wasRunning: true, killed: stopped.killed };
+  return {
+    ok: true,
+    wasRunning: true,
+    killed: stopped.killed,
+    ...(stopped.warning ? { warning: stopped.warning } : {}),
+  };
+}
+
+function helperLogReason(dataDir, { deps = {} } = {}) {
+  let raw = null;
+  try {
+    if (typeof deps.readHelperLog === 'function') {
+      const value = deps.readHelperLog({ dataDir });
+      raw = typeof value === 'string' ? value : (typeof value?.text === 'string' ? value.text : null);
+    } else {
+      raw = fs.readFileSync(helperProcessPaths(dataDir).logPath, 'utf8');
+    }
+  } catch {
+    return null;
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const lines = raw.replace(/\r\n/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean).slice(-12);
+  if (lines.length === 0) return null;
+  const interesting = [...lines].reverse().find((line) => /(error|failed|exited|missing|not found|cannot|could not|refused|spawn|ENOENT|pipe_host|key_missing|operator_not_recorded|mismatch)/i.test(line))
+    ?? lines[lines.length - 1];
+  return interesting
+    .replace(/^\[[^\]]+\]\s*/, '')
+    .replace(/^\[operator-helper\]\s*/i, '')
+    .trim()
+    .slice(0, 240);
+}
+
+function helperNotReadyReason({ dataDir, status, expectedVersion, timeoutMs, deps = {} }) {
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+  const parts = [];
+  if (status && typeof status === 'object') {
+    if (status.version && expectedVersion && status.version !== expectedVersion) {
+      parts.push(`version mismatch (helper v${status.version}, expected v${expectedVersion})`);
+    }
+    if (typeof status.lastError === 'string' && status.lastError) {
+      parts.push(`status lastError: ${status.lastError}${status.serviceReason ? ` (${status.serviceReason})` : ''}`);
+    } else if (status.pipeReady !== true) {
+      parts.push(`status shows pipeReady=${String(status.pipeReady)}${status.version ? `, version v${status.version}` : ''}${status.serviceReason ? `, ${status.serviceReason}` : ''}`);
+    }
+  }
+  const logReason = helperLogReason(dataDir, { deps });
+  if (logReason) parts.push(`helper log: ${logReason}`);
+  if (parts.length === 0) parts.push('no ready status.json or helper log reason was written');
+  return `the operator helper did not become ready again within ${seconds}s: ${parts.join('; ')}`;
 }
 
 /**
@@ -478,10 +659,13 @@ export async function resumeOperatorHelper({ dataDir, log = () => {}, deps = {} 
       if (nowOf(deps) - started >= timeoutMs) break;
       await sleep(Math.min(pollMs, Math.max(1, timeoutMs - (nowOf(deps) - started))));
     }
-    const reason = last?.lastError
-      ? `the operator helper did not become ready again: ${last.lastError}`
-      : `the operator helper did not become ready again within ${Math.max(1, Math.round(timeoutMs / 1000))}s`;
-    try { log(`warning: ${reason}; run ezz operator restart from an Administrator PowerShell.`); } catch { /* ignore */ }
+    const reason = helperNotReadyReason({ dataDir, status: last, expectedVersion, timeoutMs, deps });
+    const fix = /key_missing|operator_not_recorded/.test(String(last?.lastError ?? ''))
+      ? 'run ezz operator install from an Administrator PowerShell'
+      : (/version|mismatch/i.test(reason))
+        ? 'run ezz service repair from an Administrator PowerShell'
+        : 'run ezz operator restart from an Administrator PowerShell';
+    try { log(`warning: ${reason}${/[.!?]$/.test(reason) ? '' : '.'} Fix: ${fix}.`); } catch { /* ignore */ }
     return { ok: false, reason };
   } catch (error) {
     try { log(`warning: the operator helper could not be started again: ${error?.message ?? error}`); } catch { /* ignore */ }

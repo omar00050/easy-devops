@@ -29,6 +29,7 @@ import {
   neutralCwd,
   getDataDir,
   WINDOWS_PROGRAM_DATA_ROOT,
+  windowsPowerShellPath,
 } from './platform.js';
 import { run as defaultRun, runFile as defaultRunFile } from './shell.js';
 import { requestNginxControl, packageVersion } from './helper/client.js';
@@ -132,17 +133,18 @@ async function queryProcesses(deps = {}) {
   const runFile = deps.runFile ?? null;
   const runner = deps.run ?? null;
   if (process.env.EZ_TEST === '1' && !runFile && !runner) return [];
+  const powershell = windowsPowerShellPath();
   if (!runFile && !runner) {
     // Production fallback through core/shell.js.
-    return normalizeProcessRows(await defaultRunFile('powershell.exe', [
+    return normalizeProcessRows(await defaultRunFile(powershell, [
       '-NoProfile',
       '-Command',
       nginxProcessQueryScript(),
     ], { cwd: neutralCwd(), timeout: 20000 }));
   }
   const output = typeof runFile === 'function'
-    ? await runFile('powershell.exe', ['-NoProfile', '-Command', nginxProcessQueryScript()], { cwd: neutralCwd(), timeout: 20000 })
-    : await runner(`powershell.exe -NoProfile -Command ${JSON.stringify(nginxProcessQueryScript())}`, { cwd: neutralCwd(), timeout: 20000 });
+    ? await runFile(powershell, ['-NoProfile', '-Command', nginxProcessQueryScript()], { cwd: neutralCwd(), timeout: 20000 })
+    : await runner(`"${powershell}" -NoProfile -Command ${JSON.stringify(nginxProcessQueryScript())}`, { cwd: neutralCwd(), timeout: 20000 });
   return normalizeProcessRows(output);
 }
 
@@ -417,16 +419,17 @@ async function queryStartupTaskRows(deps = {}) {
   const runFile = deps.runFile ?? null;
   const runner = deps.run ?? null;
   if (process.env.EZ_TEST === '1' && !runFile && !runner) return [];
+  const powershell = windowsPowerShellPath();
   if (!runFile && !runner) {
-    return normalizeStartupQueryResult(await defaultRunFile('powershell.exe', [
+    return normalizeStartupQueryResult(await defaultRunFile(powershell, [
       '-NoProfile',
       '-Command',
       nginxStartupQueryScript(),
     ], { cwd: neutralCwd(), timeout: 20000 }));
   }
   const output = typeof runFile === 'function'
-    ? await runFile('powershell.exe', ['-NoProfile', '-Command', nginxStartupQueryScript()], { cwd: neutralCwd(), timeout: 20000 })
-    : await runner(`powershell.exe -NoProfile -Command ${JSON.stringify(nginxStartupQueryScript())}`, { cwd: neutralCwd(), timeout: 20000 });
+    ? await runFile(powershell, ['-NoProfile', '-Command', nginxStartupQueryScript()], { cwd: neutralCwd(), timeout: 20000 })
+    : await runner(`"${powershell}" -NoProfile -Command ${JSON.stringify(nginxStartupQueryScript())}`, { cwd: neutralCwd(), timeout: 20000 });
   return normalizeStartupQueryResult(output);
 }
 
