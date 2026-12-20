@@ -58,6 +58,7 @@ import { listAllCerts, getCertExpiry } from '../cert-reader.js';
 import { backgroundServiceState, primeServiceFacts } from '../service/index.js';
 import { checkDrift } from '../service/versionDrift.js';
 import * as runner from '../runner.js';
+import { resolveProcessOwner, ownerRefusalFields } from '../pm2Owner.js';
 import { loadChannels } from '../notifier.js';
 import {
   getHubLink,
@@ -2114,6 +2115,37 @@ export async function handleManageDeploy(
 }
 
 /**
+ * The owner check's test seams: the process's own user plus anything the
+ * caller injected (operator record, live identity, helper state).
+ */
+function ownerDepsFor(processRunner, deps = {}) {
+  return {
+    ...(deps ?? {}),
+    ...(deps?.currentUser === undefined && typeof processRunner?.currentUser === 'function'
+      ? { currentUser: processRunner.currentUser }
+      : {}),
+  };
+}
+
+/** The PM2 entry for `name`, when it can be read; null when it is not there. */
+async function findPm2App(processRunner, name, deps = {}) {
+  try {
+    if (typeof processRunner?.list !== 'function') return null;
+    let pm2Path = 'pm2';
+    if (typeof processRunner.detect === 'function') {
+      const pm2 = await processRunner.detect({ run: deps?.run, probeVersion: false });
+      if (pm2 && pm2.installed === false) return null;
+      if (pm2?.path) pm2Path = pm2.path;
+    }
+    const listed = await processRunner.list({ run: deps?.run, pm2Path });
+    if (!listed?.ok) return null;
+    return (listed.apps ?? []).find((app) => app.name === name) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Runs hub:manageDeploy { action: start|stop|restart, id } for one registered
  * app. A Windows Server service account is refused before anything at all is
  * spawned, with the same refusal shape and wording as hub:manageProcess.
@@ -2168,6 +2200,27 @@ async function runDeployProcessAction(payload, stillAllowed, {
   };
   const fn = actions[payload?.action];
   if (typeof fn !== 'function') throw new Error(`Unknown deployment action: ${payload?.action}`);
+
+  // The app's PM2 process may already exist under someone else's account.
+  // Route by its recorded owner exactly like hub:manageProcess.
+  const existing = await findPm2App(processRunner, processName, deps);
+  if (existing) {
+    const owner = resolveProcessOwner({
+      name: processName,
+      appUser: existing.user,
+      access,
+      deps: ownerDepsFor(processRunner, deps),
+    });
+    if (!owner.ok) {
+      throw refusalError({
+        ok: false,
+        ...ownerRefusalFields(owner),
+        message: owner.message,
+        fix: owner.fix,
+        user: owner.owner ?? owner.operator ?? null,
+      }, owner.message);
+    }
+  }
 
   stillAllowed();
   const result = await fn(processName);
@@ -2335,13 +2388,24 @@ export async function handleManageProcess(
     const app = listed.apps.find((a) => a.name === name);
     if (!app) throw new Error(`PM2 has no process named "${name}"`);
 
-    // PM2 keeps one process list per OS user; another account's app may be
-    // visible but cannot be controlled from this process.
-    if (app.user && app.user !== processRunner.currentUser()) {
-      throw new Error(
-        `"${name}" belongs to OS user "${app.user}", not "${processRunner.currentUser()}". `
-        + 'PM2 keeps a separate process list per user. Sign in as that user to control it.',
-      );
+    // PM2 keeps one process list per OS user. The owner check compares the
+    // app's owner with the live service identity, the recorded operator and
+    // the operator helper's state — never a fixed account name. An app in the
+    // operator's helper-served PM2 is allowed and runs through the helper.
+    const owner = resolveProcessOwner({
+      name,
+      appUser: app.user,
+      access,
+      deps: ownerDepsFor(processRunner, deps),
+    });
+    if (!owner.ok) {
+      throw refusalError({
+        ok: false,
+        ...ownerRefusalFields(owner),
+        message: owner.message,
+        fix: owner.fix,
+        user: owner.owner ?? owner.operator ?? null,
+      }, owner.message);
     }
 
     // detect() and list() can both be slow on a cold Windows host. A

@@ -115,6 +115,79 @@ function RollbackReport({ run }: { run: DeployRun }) {
   );
 }
 
+/** The project's own log files kept from a failed release (see failedLogs.js). */
+function KeptReleaseLogs({ appId, run }: { appId: string; run: DeployRun }) {
+  const entries = Array.isArray(run.failedLogs) ? run.failedLogs : [];
+  const [openPath, setOpenPath] = useState<string | null>(null);
+  const [file, setFile] = useState<{ path: string; text: string; truncated: boolean } | null>(null);
+  const [loadingPath, setLoadingPath] = useState<string | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  if (entries.length === 0) return null;
+
+  const toggle = async (path: string) => {
+    if (openPath === path) {
+      setOpenPath(null);
+      setFile(null);
+      setFailure(null);
+      return;
+    }
+    setOpenPath(path);
+    setFile(null);
+    setFailure(null);
+    setLoadingPath(path);
+    try {
+      const data = await api.deployments.failedLog(appId, run.id, path);
+      setFile({ path: data.path, text: data.text, truncated: data.truncated });
+    } catch (error) {
+      setFailure(errorText(error, 'Could not load the kept log file'));
+    } finally {
+      setLoadingPath(null);
+    }
+  };
+
+  return (
+    <div className="rounded-md border border-line bg-inset/40 p-3.5">
+      <div className="text-2xs text-faint">
+        Log files kept from the failed release (size-capped, secrets redacted)
+      </div>
+      <ul className="mt-1.5 space-y-1">
+        {entries.map((entry) => (
+          <li key={entry.path} className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void toggle(entry.path)}
+              aria-expanded={openPath === entry.path}
+              className="font-mono text-xs text-accent-text underline underline-offset-2 hover:no-underline"
+            >
+              {entry.path}
+            </button>
+            <span className="text-2xs text-faint">
+              {Math.max(0, Math.round(entry.keptBytes / 1024))} KiB kept
+              {entry.truncated ? ' · newest lines only' : ''}
+              {loadingPath === entry.path ? ' · loading…' : ''}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {failure && (
+        <div className="mt-2">
+          <InlineAlert tone="danger">{failure}</InlineAlert>
+        </div>
+      )}
+      {file && openPath === file.path && (
+        <pre
+          className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded border border-line bg-canvas p-2.5 font-mono text-2xs leading-relaxed text-muted"
+          aria-label={`Kept log file ${file.path}`}
+        >
+          {file.truncated ? '… earlier lines are not kept …\n' : ''}
+          {file.text || 'No output.'}
+        </pre>
+      )}
+    </div>
+  );
+}
+
 function RunLog({ appId, run }: { appId: string; run: DeployRun }) {
   const detail = useResource<DeployRunDetail>(
     (signal) => api.deployments.run(appId, run.id, signal),
@@ -177,6 +250,7 @@ function RunLog({ appId, run }: { appId: string; run: DeployRun }) {
           </InlineAlert>
         ))}
         {current.status === 'failed' && <RollbackReport run={current} />}
+        <KeptReleaseLogs appId={appId} run={current} />
         {detail.error && !detail.data ? (
           <ErrorState error={detail.error} onRetry={detail.reload} title="Could not load the log" />
         ) : (

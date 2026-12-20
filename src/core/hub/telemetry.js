@@ -176,6 +176,21 @@ export function projectRunForHub(run, permissions = {}) {
   out.logTail = trustedDiagnostics && Array.isArray(run.logTail)
     ? run.logTail.filter((line) => typeof line === 'string')
     : [];
+  // Metadata only (relative paths and sizes); the text stays behind
+  // hub:manageDeploy { action: 'runFailedLog' } with deploy.logs. Only runs
+  // written by the redacting writer can carry kept files at all.
+  out.failedLogs = isRedactedDeployRun(run) && Array.isArray(run.failedLogs)
+    ? run.failedLogs
+      .filter((entry) => entry && typeof entry === 'object'
+        && typeof entry.path === 'string' && entry.path.length > 0 && entry.path.length <= 400
+        && !/[\x00-\x1f]/.test(entry.path))
+      .map((entry) => ({
+        path: entry.path,
+        size: Number.isFinite(entry.size) ? entry.size : 0,
+        keptBytes: Number.isFinite(entry.keptBytes) ? entry.keptBytes : 0,
+        truncated: entry.truncated === true,
+      }))
+    : [];
   return out;
 }
 

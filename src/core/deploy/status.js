@@ -32,6 +32,7 @@ const fullRun = (run) => {
     reason: null,
     warnings: [],
     logTail: [],
+    failedLogs: [],
   };
 };
 

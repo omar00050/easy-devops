@@ -1,6 +1,6 @@
 # Easy DevOps — Dashboard API Contract
 
-**Contract version: 2.22.0** · Last updated: 2026-12-18 · Derived from the code in
+**Contract version: 2.23.0** · Last updated: 2026-12-19 · Derived from the code in
 `src/dashboard/`, not from any earlier plan.
 
 > ## The rule
@@ -1601,8 +1601,21 @@ to 200 —
 `Math.max(1, Math.min(5000, Number(lines) || 200))` in `src/core/runner.js`.
 
 `POST /api/processes/:name/:action` errors: `400` unknown action · `404` PM2 has
-no such process · `409` PM2 not installed, or the process belongs to another OS
-user (PM2 keeps one process list per user).
+no such process · `409` PM2 not installed, or the process's owner is refused.
+Since 1.4.17 (2.23.0) the owner check compares the PM2-reported owner
+(`user`) with, in order: this process's OS user (`via: "direct"`), the live
+service identity (1.4.13, direct), and the operator recorded for the operator
+helper when the helper is connected (routed through the helper). Anything else
+is refused `409`:
+`{ error, hint, code: "owner_mismatch" | "helper_unavailable", reason, owner,
+operator, serviceAccount, helper: { connected, installed, running, reason },
+helperState }`. When the owner is the recorded operator and the helper is
+stopped or the service is not connected, `error` says so and `hint` gives
+`ezz operator restart` (Administrator PowerShell). `GET /api/processes/:name/logs`
+applies the same owner check when the process is found (409 with the same
+shape). The same decision backs `ezz processes`, `hub:manageProcess`,
+`hub:manageDeploy { action: start|stop|restart }` and the deploy engine's start,
+rollback, delete and move steps.
 
 **`POST /api/pm2/install`** (1.4.9) takes **no body** and is behind the same
 session auth as every other route. It installs the **standard** PM2 globally —
@@ -1649,6 +1662,7 @@ is `core/deploy/`; these routes are a thin layer over it.
 | POST | `/api/deployments/:id/rollback` | session | Switch back to an earlier release |
 | DELETE | `/api/deployments/:id/releases/:releaseId` | session | Delete an old release's folder |
 | GET | `/api/deployments/:id/runs/:runId` | session | One run, with the tail of its log |
+| GET | `/api/deployments/:id/runs/:runId/failed-log` | session | One kept log file from a failed release (`?path=`) |
 | POST | `/api/deployments/:id/hook-token` | session | Issue (or replace) the app's deploy token |
 | DELETE | `/api/deployments/:id/hook-token` | session | Revoke it |
 | POST | `/api/deployments/:id/deploy-key` | session | Generate (or replace) the SSH deploy key |
@@ -1698,7 +1712,9 @@ is `core/deploy/`; these routes are a thin layer over it.
   dashboard's own login. They are not included in anything sent to a Hub.
 - `settings` are overrides. Any of `steps`, `runtime`, `pre`, `post` (string, list
   of strings, or `false` to switch the step off), `start` (one command), `port`,
-  `healthPath`, `healthTimeout` (seconds), `instances`, `execMode`, and `persist`
+  `healthPath`, `healthTimeout` (seconds), `instances`, `execMode`, `envFile`
+  (boolean, 1.4.16: write `<release>/.env` from `env` before the steps; off by
+  default, restricted to the app's account, never logged), and `persist`
   (a folder or a list of folders kept across releases — see below). Absent means
   "use ez.json, then package.json", and the defaults are `runtime: "node"`,
   `execMode: "fork"` with `instances: 1`.
@@ -2013,6 +2029,16 @@ says so.
   attempted and the previous release was (or was not) verified healthy; `null`
   when nothing was attempted — a first release with nothing to return to, or
   `autoRollback: false`. A first release that crashes at boot is stopped.
+- `failedLogs` (1.4.17, 2.23.0) — the project's own log files kept from a
+  failed release, newest bytes only, secrets redacted: an array of
+  `{ path, size, keptBytes, truncated }`, where `path` is relative to the
+  release (for example `.kan-runtime/logs/build.log`). Collected before the
+  failed release folder is removed; capped at 256 KiB per file, 1 MiB and 20
+  files per run; the last **3** failed runs are kept per app. `[]` on success
+  and for unmarked legacy runs.
+- `GET /:id/runs/:runId/failed-log?path=<relative>` returns
+  `{ path, size, truncated, text }` for one kept file (`404` for an unknown
+  run, a legacy run, or a path outside the kept folder).
 - `GET /:id/runs/:runId` adds `log` (the last 64 kB of the run's output) and
   `logTruncated`. There is no socket event for deployments: a client polls
   this while `status` is `running`.
@@ -2375,6 +2401,7 @@ carries it as `data`, and the stored result keeps it:
 | `hub:manageSSL` | `{ action: renew \| renewAll \| issue \| delete, … }` | `ssl.<action>` |
 | `hub:manageSSL` | `{ action: suggest, domain }` | none (read-only) |
 | `hub:manageProcess` | `{ action: start \| stop \| restart, name }` | `process.<action>` |
+| `hub:manageDeploy` | `{ action: start \| stop \| restart, id }`; `{ action: runFailedLog, id, runId, path }` (2.23.0) | `process.<action>`; `deploy.logs` |
 | `hub:serverFeatures` | `{ action: enableAll \| undo, confirm: true }` (2.21.0) | `system.serverFeatures` |
 | `hub:getConfigs` | `{ filename? }` | `nginx.config.view` |
 | `hub:saveConfig` | `{ filename, content, reload? }` | `nginx.config.edit` |
@@ -2653,6 +2680,17 @@ This applies to both `service_account` variants (operator known and unknown), in
 `service:state.pm2.fix`, `processes:list.pm2.fix`, the `hub:manageProcess`
 refusal and the `hub:manageDeploy` `start|stop|restart` refusal.
 
+**1.4.17 (2.23.0) — owner routing and helper messages.** When the operator
+helper is installed but stopped, the `fix` reads
+`Start the operator helper with ezz operator start (or ezz operator restart) from an Administrator PowerShell.`
+(+ the Hub refusal sentence), and when it is running but the service is not
+connected, `Check ezz operator status and the helper log, then reconnect with ezz operator restart from an Administrator PowerShell.`
+— the "or manage the apps on the server as <user>" alternative is gone. An app
+whose PM2 owner is the recorded operator is allowed (it runs through the
+helper); one owned by the live service identity is allowed directly; anything
+else is refused with `reason: "owner_mismatch"` or `"helper_unavailable"` plus
+`owner`, `operator`, `serviceAccount`, `helper` and `helperState` in `data`.
+
 #### Commands (§3.4)
 
 The command/permission table, as of 1.4.10:
@@ -2674,7 +2712,18 @@ named \"<id>\"."`, `data: { ok: false, status: 404, code: "app_not_found",
 error }`; nothing is spawned. On a Windows Server service account the command
 is refused before any spawn with the same shape and wording as
 `hub:manageProcess` (`{ ok: false, reason: "service_account", message, fix,
-user }`, with the 1.4.11 sentence in `fix`).
+user }`, with the 1.4.11 sentence in `fix`). Since 1.4.17 (2.23.0) the existing
+PM2 entry is checked by the shared owner decision before the action:
+`data` adds `code: "owner_mismatch" | "helper_unavailable"`, `owner`,
+`operator`, `serviceAccount`, `helper: { connected, installed, running, reason }`
+and `helperState`, and `fix` names `ezz operator restart` when the helper is
+stopped or the service is not connected.
+
+**`hub:manageDeploy { action: "runFailedLog", id, runId, path }`** (1.4.17,
+2.23.0, permission `deploy.logs`) returns one kept log file from a failed
+release: `{ path, size, truncated, text }`, redacted through `safeLogText`.
+`run` also returns the `failedLogs` metadata array (see §2.8), and
+`deploy:apps` `lastRun` carries the same metadata without any text.
 
 **`hub:nginxAction { action: "rejectUnknown", enabled, confirmDisableDistroDefault? }`**
 calls `enableCatchAll({ confirmDisableDistroDefault: confirmDisableDistroDefault

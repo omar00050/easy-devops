@@ -7,6 +7,37 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.17] — 2026-12-19
+
+**Hub actions, local dashboard actions and `ezz processes` now route by the app's PM2 owner instead of refusing helper-deployed apps; failed releases keep their own log files; Turbopack and other large or long steps run through the helper without losing their output.** On a real Windows Server 2025 with 1.4.16 (service as LocalSystem, helper "running, service connected"), an app deployed through the helper (`cst-board`) was refused by Hub actions with `"ez-cst-board" belongs to OS user "admin", not "SYSTEM". PM2 keeps a separate process list per user. Sign in as that user to control it.` — the owner check compared the app's PM2 owner with the service process's own username. Focused release; Linux and Windows Personal behaviour is unchanged; no Hub files edited. A release published directly from the `.tgz`.
+
+### Fixed
+
+- **Route by owner.** New shared owner decision (`src/core/pm2Owner.js`) used by the Hub (`hub:manageProcess`, `hub:manageDeploy start|stop|restart`), the local dashboard's Processes page actions and logs, `ezz processes`, and the deploy engine's start, rollback, delete and move steps. When the PM2-reported owner is the operator recorded for the helper (the live service identity is compared from 1.4.13, never a fixed name) and the helper is connected, the action runs through the helper; when the owner is the live service identity, it runs directly; anything else is refused with the real owner, the recorded operator, the service identity and the helper state (`code: "owner_mismatch" | "helper_unavailable"`, `owner`, `operator`, `serviceAccount`, `helper`, `helperState`). A non-server install (Linux, Windows Personal) keeps its original check and wording.
+- **Messages.** Refusals no longer tell you to "sign in as that user" when the helper can do it. When the helper is stopped or the service is not connected, the refusal says so and gives `ezz operator restart` in an Administrator PowerShell (the "or manage the apps on the server as <user>" alternative is gone from `runner.pm2Access`); the helper-not-installed text still names `ezz operator install`.
+- **Logs of a failed release are kept.** Before a failed deployment's release folder is removed, every regular `*.log` file under it (outside `node_modules` and `.git`; for example `.kan-runtime\logs\build.log`) is copied into `<app>/failed-logs/<runId>/`: newest 256 KiB per file, at most 1 MiB and 20 files per run, secrets redacted, the last 3 failed runs kept per app. The run record carries `failedLogs` metadata; the deployment shows links in the dashboard (`GET /api/deployments/:id/runs/:runId/failed-log?path=…`) and the Hub (`hub:manageDeploy { action: "runFailedLog", id, runId, path }`, permission `deploy.logs`); legacy unmarked runs list none. `pruneRuns` removes a pruned run's kept folder too.
+- **Large and long steps through the helper (Turbopack).** The helper's service client accepts helper reply lines up to 32 MiB instead of silently dropping anything over 2 MiB (the exec then hung until its timeout after the build had run); the hidden-console step runner streams its output into a bounded 4 MiB tail per stream instead of being killed at the 8 MiB full-capture cap; the helper's step timeout cap matches the deploy engine's 20 minutes (it clamped to 15). A real Next.js 15 app with `@svgr/webpack` on `.svg` files builds with `next build --turbo` through the helper step path (tested; skipped only when the npm registry is unreachable). `@svgr/webpack` needs a Turbopack rule (`experimental.turbo.rules` in Next 15, `turbopack.rules` in Next 16) — Turbopack ignores `webpack()` and fails at prerender without it; documented.
+
+- **Windows certificate-use check no longer confuses two files.** `src/core/cert-usage.js` `pointsAtPath` compared `stat.ino` as JS Numbers; Windows 64-bit file indexes lose their low bits as Numbers (38 collisions among 400 freshly created files in a quick check), so two different certificate files could compare equal and a domain deletion could be refused as a false `cert_in_use` (seen as a rare `hub-agent` 13b flake in the full test run). It now compares `fs.stat(..., { bigint: true })` dev/ino.
+
+### Tests
+
+- New `e2e/owner-routing-1417.test.mjs` (53 checks): `sameOsUser` aliases; service as LocalSystem + operator-owned app + helper connected → Hub process actions, `hub:manageDeploy`, dashboard actions/logs and `ezz processes` succeed through the helper route; helper disconnected/stopped → refused with the helper reason and `ezz operator restart`; service-owned app → direct; third user → refused with owner/operator/service/helper state; Linux/Personal unchanged; failed-release logs kept, size-capped, redacted, pruned to 3, read from dashboard and Hub, legacy runs list none; engine start/delete/rollback refuse a foreign owner; `pm2Access` messages. New `e2e/helper-turbopack-1417.test.mjs` (8 checks): 20-minute timeout retained; a 3 MiB helper reply line delivered; a 9.5 MiB noisy step keeps its bounded tail; real Next.js + `@svgr/webpack` Turbopack build through the helper step exec path.
+- Docs: Windows Server page "Hub actions on apps deployed through the helper", Known issues "1.4.16: Hub restart of a helper-deployed app is refused; fixed in 1.4.17"; Troubleshooting entry for the old `"…" belongs to OS user "…", not "SYSTEM"` message; Deployments page "Log files kept from a failed release" and the Turbopack rule note; README, API contract 2.23.0 and docs index updated.
+
+### Upgrading from 1.4.16
+
+From an **Administrator PowerShell** on the Windows Server:
+
+```powershell
+cd C:\
+npm i -g easy-devops@1.4.17
+ezz service repair
+ezz operator status
+```
+
+`ezz operator status` should report `Operator helper: running, service connected (v1.4.17)`. Nothing changes which account the service runs as. Then restart, stop/start and read logs of a deployed app from the Hub (or the local dashboard): an app owned by the recorded operator now runs through the helper. To roll back: `npm i -g easy-devops@1.4.16`, then `ezz service repair` from an Administrator PowerShell.
+
 ## [1.4.16] — 2026-12-19
 
 **Windows Server deploy steps now run as they do in your terminal, and the CLI interactive menus no longer crash on the first prompt.** On a real Windows Server 2025 with 1.4.15, a Hub deploy of a pnpm monorepo (cst-board) passed the helper allow-list through `npm run cst:install`, then PowerShell inside the script failed at `Write-Host` with `Program ... failed to run: The operation attempted is not supported`, and Turbopack Node loader children crashed with `0xc0000409` / `os error 10054`. 1.4.16 gives every helper-run deploy step a real hidden console its children inherit, NUL stdin, captured output, the operator's full Windows environment and the app's Environment-tab values; it also allows PowerShell and cmd script files inside the release folder directly, makes refused and failed steps readable, adds an optional `.env` file (`envFile`), and fixes `ezz` → Deployments → Run a deployment (`ReferenceError: Cannot access 'name' before initialization`, introduced in 1.4.11). Windows Server Hub deploys are not yet announced as stable; Linux and Windows Personal step behavior is unchanged except for the new `envFile` option.

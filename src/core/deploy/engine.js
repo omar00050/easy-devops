@@ -65,10 +65,12 @@ import { createDeployEvent } from '../events.js';
 import { sendNotification as defaultSendNotification } from '../notifier.js';
 import { publish } from '../jobs/bus.js';
 import { neutralCwd } from '../platform.js';
+import { resolveProcessOwner } from '../pm2Owner.js';
 import { helperExecCommand } from '../helper/exec.js';
 import { parseSimpleCommand } from '../helper/protocol.js';
 import { resolveReleaseScriptPath, stepCommandScript } from '../helper/stepScript.js';
 import { writeDeployEnvFile } from './envFile.js';
+import { collectFailedReleaseLogs, pruneFailedLogs } from './failedLogs.js';
 
 import { getApp, deleteApp, pm2Name, AUTH_TYPES, validateRef, setAppDir } from './apps.js';
 import { sshCommand } from './deployKey.js';
@@ -212,6 +214,7 @@ function resolveDeps(deps = {}) {
     now: deps.now ?? (() => Date.now()),
     helperExec: deps.helperExec ?? helperExecCommand,
     writeEnvFile: deps.writeEnvFile ?? writeDeployEnvFile,
+    ownerDeps: deps.ownerDeps && typeof deps.ownerDeps === 'object' ? deps.ownerDeps : {},
   };
 }
 
@@ -1019,6 +1022,43 @@ async function readPm2Status(name, pm2Path, d) {
 }
 
 /**
+ * The owner decision for one existing PM2 process, before the engine changes
+ * it (redeploy start step, rollback restart, app delete, move). Returns null
+ * when the owner may be acted on — or when no owner is recorded — and the
+ * refusal with its message and fix otherwise.
+ */
+function pm2OwnerDecision(name, appUser, d) {
+  if (!appUser || typeof appUser !== 'string' || !appUser.trim()) return null;
+  let access = { ok: true };
+  try {
+    if (typeof d.runner.pm2Access === 'function') access = d.runner.pm2Access();
+  } catch { access = { ok: true }; }
+  const result = resolveProcessOwner({
+    name,
+    appUser,
+    access,
+    deps: {
+      ...(d.ownerDeps && typeof d.ownerDeps === 'object' ? d.ownerDeps : {}),
+      ...(typeof d.runner.currentUser === 'function' ? { currentUser: d.runner.currentUser } : {}),
+    },
+  });
+  if (result.ok) return null;
+  return { ...result, text: `${result.message} ${result.fix}` };
+}
+
+/** Reads the existing PM2 entry for `name` and applies the owner decision. */
+async function pm2OwnerRefusal(name, pm2Path, d) {
+  let apps = [];
+  try {
+    const observed = await readPm2Status(name, pm2Path, d);
+    apps = observed.read ? observed.apps : [];
+  } catch { apps = []; }
+  const entry = apps.find((a) => typeof a?.user === 'string' && a.user.trim()) ?? null;
+  if (!entry) return null;
+  return pm2OwnerDecision(name, entry.user, d);
+}
+
+/**
  * Turns one PM2 observation into a boot-crash reason, or null when it is fine.
  *
  * `baseline` maps each instance to the restart count on the first observation
@@ -1201,6 +1241,16 @@ async function switchTo(appId, releaseId, dir, name, pm2Path, d, log, { execMode
     return { ok: false, output: `${PM2_CONFIG_FILE} is missing for release ${releaseId}.` };
   }
 
+  // Route by owner before touching the existing process: an app in the
+  // operator's helper-served PM2 is started through the helper (the runner
+  // routes it), one owned by the service identity directly, anything else is
+  // refused with the real reason rather than replaced.
+  const owner = await pm2OwnerRefusal(name, pm2Path, d);
+  if (owner) {
+    log.line(owner.text);
+    return { ok: false, output: owner.text, ownerRefusal: true };
+  }
+
   if (execMode === 'cluster' && typeof d.runner.reloadConfig === 'function') {
     const current = await readPm2Status(name, pm2Path, d);
     const running = current.read && current.apps.length > 0;
@@ -1307,6 +1357,8 @@ export function startDeployment(appId, { trigger = 'manual', ref = null, actor =
     reason: null,
     /** Redacted PM2 out+error tail for a boot crash; empty otherwise. */
     logTail: [],
+    /** Log files kept from this failed release (see failedLogs.js); empty on success. */
+    failedLogs: [],
     /** true/false once an automatic rollback was attempted, null when none was. */
     rollbackSucceeded: null,
     /** The writer that produced this run's file uses this exact policy. */
@@ -1648,7 +1700,15 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     const started = await switchTo(
       app.id, run.releaseId, dir, name, pm2Path, d, log, { execMode: settings.execMode },
     );
-    if (!started.ok) throw new StepError('start', 'PM2 could not start the new release.');
+    if (!started.ok) {
+      if (started.ownerRefusal) {
+        // Nothing was touched: do not roll back or delete a process that is
+        // not this app's.
+        switched = false;
+        throw new StepError('start', started.output);
+      }
+      throw new StepError('start', 'PM2 could not start the new release.');
+    }
 
     // ── 5. health ───────────────────────────────────────────────────────────
     setStep('health', 'Checking that the app is healthy');
@@ -1708,6 +1768,24 @@ async function executeDeployment(app, run, d, secretSnapshot) {
     run.reason = err?.reason ? sanitizeDeployText(err.reason, secretSnapshot) : null;
     log.line(`ERROR: ${run.error}`);
     run.status = RUN_STATUS.FAILED;
+
+    // Before the release folder is removed (or pruned later): keep the
+    // project's own *.log files in the deploy history so the real build error
+    // can be read afterwards. Size-capped and redacted; never masks the error.
+    try {
+      const kept = collectFailedReleaseLogs({
+        appId: app.id,
+        runId: run.id,
+        dir,
+        secrets: secretSnapshot,
+      });
+      run.failedLogs = kept;
+      if (kept.length > 0) {
+        log.line(`Kept ${kept.length} release log file(s) in the deployment history: ${kept.map((entry) => entry.path).join(', ')}`);
+      }
+    } catch {
+      run.failedLogs = [];
+    }
 
     // Read the crashed release's own PM2 log BEFORE a rollback reuses the
     // same PM2 name — afterwards these lines belong to the restored release.
@@ -1780,6 +1858,9 @@ async function executeDeployment(app, run, d, secretSnapshot) {
   }
   writeRun(run);
   try { pruneRuns(app.id); } catch { /* ignore */ }
+  if (run.failedLogs?.length) {
+    try { pruneFailedLogs(app.id); } catch { /* ignore */ }
+  }
   await notify(app, run, d);
   return run;
 }
@@ -1845,6 +1926,7 @@ export function startRollback(appId, { releaseId = null, actor = null, deps = {}
     rolledBackTo: null,
     reason: null,
     logTail: [],
+    failedLogs: [],
     rollbackSucceeded: null,
     logSecurity: LOG_SECURITY_REDACTED_V1,
   };
@@ -1854,6 +1936,7 @@ export function startRollback(appId, { releaseId = null, actor = null, deps = {}
     const log = makeLogger(appId, runId, secretSnapshot);
     const name = pm2Name(appId);
     let pm2Path = 'pm2';
+    let ownerRefused = false;
 
     try {
       log.line(`Rollback ${runId} of ${appId} to release ${target}${actor ? ` (by ${actor})` : ''}`);
@@ -1865,7 +1948,10 @@ export function startRollback(appId, { releaseId = null, actor = null, deps = {}
       const started = await switchTo(
         appId, target, targetDir, name, pm2Path, d, log, { execMode: meta.execMode },
       );
-      if (!started.ok) throw new StepError('start', 'PM2 could not start that release.');
+      if (!started.ok) {
+        ownerRefused = started.ownerRefusal === true;
+        throw new StepError('start', started.ownerRefusal ? started.output : 'PM2 could not start that release.');
+      }
 
       run.step = 'health';
       run.stage = stageForStep('health', run.stage);
@@ -1893,7 +1979,8 @@ export function startRollback(appId, { releaseId = null, actor = null, deps = {}
       log.line(`ERROR: ${run.error}`);
 
       // Put back what was running, so a failed rollback is not also an outage.
-      if (before.current) {
+      // An owner refusal touched nothing, so leave the foreign process alone.
+      if (before.current && !ownerRefused) {
         try {
           const restoreDir = releaseDir(appId, before.current);
           const restoreMeta = releaseHealth(appId, before.current, restoreDir);
@@ -1989,6 +2076,9 @@ export async function removeApp(appId, { deleteDomain = false, purgeData = false
     await stopProcess(appId, d, { save: true });
   } catch (error) {
     if (error?.code === 'HUB_PERMISSION_REVOKED') throw error;
+    if (error?.code === 'PM2_OWNER_REFUSED') {
+      return { ok: false, status: 409, error: error.message };
+    }
     // Other stop failures do not keep a registry entry the caller asked to
     // remove, but a revocation must stop the larger operation immediately.
   } finally {
@@ -2031,10 +2121,24 @@ async function stopProcess(appId, d, { save = false } = {}) {
   const pm2Path = pm2.path ?? 'pm2';
   const name = pm2Name(appId);
   let wasRunning = false;
+  let existing = null;
   try {
     const listed = await d.runner.list({ run: d.run, pm2Path });
-    wasRunning = Boolean(listed.ok && listed.apps.some((a) => a.name === name));
+    if (listed.ok) {
+      existing = listed.apps.find((a) => a.name === name) ?? null;
+      wasRunning = Boolean(existing);
+    }
   } catch { /* treat as not running */ }
+
+  if (existing) {
+    const owner = pm2OwnerDecision(name, existing.user, d);
+    if (owner) {
+      const error = new Error(owner.text);
+      error.code = 'PM2_OWNER_REFUSED';
+      error.owner = owner;
+      throw error;
+    }
+  }
 
   if (d.recheck) d.recheck();
   await d.runner.del(name, { run: d.run, pm2Path });
@@ -2123,7 +2227,14 @@ export async function moveApp(appId, targetDir, { deps = {} } = {}) {
 
   try {
     if (d.recheck) d.recheck();
-    ({ pm2Path, wasRunning } = await stopProcess(appId, d));
+    try {
+      ({ pm2Path, wasRunning } = await stopProcess(appId, d));
+    } catch (error) {
+      if (error?.code === 'PM2_OWNER_REFUSED') {
+        return { ok: false, status: 409, error: error.message };
+      }
+      throw error;
+    }
 
     // An empty folder left by an earlier attempt would make the rename fail.
     if (fs.existsSync(to)) fs.rmdirSync(to);

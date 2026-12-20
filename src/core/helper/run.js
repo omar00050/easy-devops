@@ -51,7 +51,16 @@ const RESTART_MAX_MS = 30_000;
 const IDENTITY_CHECK_MS = 60_000;
 const MAX_LOG_BYTES = 1024 * 1024;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
-const MAX_EXEC_TIMEOUT_MS = 15 * 60_000;
+// Matches the deploy engine's STEP_TIMEOUT_MS (20 min): the helper used to
+// clamp a 20-minute step to 15 minutes and killed long builds early.
+const MAX_EXEC_TIMEOUT_MS = 20 * 60_000;
+// Largest tail kept from each of a step's stdout/stderr and returned in the
+// exec result. Larger output is kept to its newest bytes rather than killing
+// the step or overflowing one helper reply line.
+const MAX_STEP_OUTPUT_BYTES = 4 * 1024 * 1024;
+// The pipe host relays each service request as one JSON line over stdio;
+// 32 MiB matches the client's reply line limit.
+const PIPE_HOST_MAX_LINE_BYTES = 32 * 1024 * 1024;
 const MUTATING_PM2 = new Set(['start', 'stop', 'restart', 'reload', 'delete', 'resurrect']);
 const PIPE_HOST_VERSION_PREFIX = '# EASY_DEVOPS_PIPE_HOST_VERSION:';
 const SERVICE_PROCESS_QUERY = [
@@ -437,6 +446,25 @@ export function createOperatorHelper({ deps = {} } = {}) {
   const runHiddenConsole = async ({ file, args, cwd, env, timeoutMs }) => {
     const ps = deps.powershellPath ?? windowsPowerShellPath();
     const payload = JSON.stringify({ file, args: args ?? [], cwd, env });
+    // Stream the output into a bounded tail so a noisy build (Turbopack and
+    // Next print a lot) never hits the full-capture kill and never produces a
+    // helper reply line larger than the channel accepts.
+    const tail = () => {
+      let text = '';
+      return {
+        push(chunk) {
+          text += String(chunk ?? '');
+          if (text.length > MAX_STEP_OUTPUT_BYTES * 2) {
+            text = text.slice(text.length - MAX_STEP_OUTPUT_BYTES);
+          }
+        },
+        value() {
+          return text.length > MAX_STEP_OUTPUT_BYTES ? text.slice(text.length - MAX_STEP_OUTPUT_BYTES) : text;
+        },
+      };
+    };
+    const outTail = tail();
+    const errTail = tail();
     let result;
     try {
       result = await execFunction(ps, [
@@ -446,14 +474,19 @@ export function createOperatorHelper({ deps = {} } = {}) {
         timeout: timeoutMs,
         input: payload,
         killTree: true,
-        output: 'full',
+        output: 'stream',
+        onData: (text, stream) => {
+          (stream === 'stderr' ? errTail : outTail).push(text);
+        },
       });
     } catch (error) {
       return { ok: false, code: 'command_failed', stdout: '', stderr: error?.message ?? String(error), exitCode: null };
     }
     const ok = result?.success === true;
-    const stdout = typeof result?.stdout === 'string' ? result.stdout : '';
-    const stderrText = typeof result?.stderr === 'string' ? result.stderr : '';
+    const streamedStdout = outTail.value();
+    const streamedStderr = errTail.value();
+    const stdout = streamedStdout || (typeof result?.stdout === 'string' ? result.stdout : '');
+    const stderrText = streamedStderr || (typeof result?.stderr === 'string' ? result.stderr : '');
     const exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : (ok ? 0 : null);
     const stderr = ok
       ? stderrText
@@ -1040,7 +1073,12 @@ export function createOperatorHelper({ deps = {} } = {}) {
       throw new Error('The operator helper tests must inject deps.spawnHost.');
     }
     const { spawnDuplex } = await import('../shell.js');
-    const handle = spawnDuplex(powershell, args, { cwd, onLine, onExit });
+    const handle = spawnDuplex(powershell, args, {
+      cwd,
+      onLine,
+      onExit,
+      maxLineBytes: PIPE_HOST_MAX_LINE_BYTES,
+    });
     return {
       write: (text) => handle.write(text),
       kill: () => handle.kill(),

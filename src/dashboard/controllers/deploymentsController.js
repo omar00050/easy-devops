@@ -35,6 +35,7 @@ import {
 } from '../../core/deploy/apps.js';
 import { startDeployment, startRollback, removeRelease, removeApp, moveApp } from '../../core/deploy/engine.js';
 import { readRun, readLogTail, isId, deployRoot } from '../../core/deploy/store.js';
+import { readFailedLog } from '../../core/deploy/failedLogs.js';
 import { isRedactedDeployRun } from '../../core/deploy/logSecurity.js';
 import { linkDomain, unlinkDomain } from '../../core/deploy/domainLink.js';
 import { resolveOpId, createSslProgress } from '../../core/ssl/progress.js';
@@ -324,9 +325,37 @@ class DeploymentsController {
         reason: available ? run.reason : null,
         warnings: available && Array.isArray(run.warnings) ? run.warnings : [],
         logTail: available && Array.isArray(run.logTail) ? run.logTail : [],
+        failedLogs: available && Array.isArray(run.failedLogs) ? run.failedLogs : [],
         log: log.text,
         logTruncated: log.truncated,
         logUnavailable: available ? undefined : 'legacy-format',
+      });
+    } catch (error) {
+      return next(error);
+    }
+  }
+
+  /**
+   * GET /api/deployments/:id/runs/:runId/failed-log?path=<relative>
+   * One of the project's own log files kept from a failed release.
+   */
+  failedLog(req, res, next) {
+    try {
+      const app = getApp(req.params.id);
+      if (!app) return res.status(404).json({ error: `No app named "${req.params.id}".` });
+      const run = isId(req.params.runId) ? readRun(app.id, req.params.runId) : null;
+      if (!run) return res.status(404).json({ error: 'No such run.' });
+      if (!isRedactedDeployRun(run)) {
+        return res.status(404).json({ error: 'This run has no kept release logs.', code: 'legacy-format' });
+      }
+      const relPath = typeof req.query?.path === 'string' ? req.query.path : '';
+      const file = readFailedLog(app.id, run.id, relPath);
+      if (!file) return res.status(404).json({ error: 'No such kept log file.' });
+      return res.json({
+        path: relPath.replace(/\\/g, '/'),
+        size: file.size,
+        truncated: file.truncated,
+        text: file.text,
       });
     } catch (error) {
       return next(error);

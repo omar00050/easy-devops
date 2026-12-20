@@ -33,6 +33,7 @@ import { generateDeployKey, testDeployKey } from './deployKey.js';
 import { hookSettings } from './hookServer.js';
 import { describeApps, describeAppDetail } from './status.js';
 import { isId, lockHolder, readLogTail, readRun } from './store.js';
+import { readFailedLog } from './failedLogs.js';
 import { isRedactedDeployRun } from './logSecurity.js';
 import { safeLogText } from '../hub/deployProgress.js';
 import { projectRunForHub } from '../hub/telemetry.js';
@@ -294,6 +295,25 @@ export async function handleHubDeployCommand(payload, {
         log: safeLogText(log.text, app),
         logTruncated: log.truncated,
         logUnavailable: available ? undefined : 'legacy-format',
+      };
+    }
+
+    case 'runFailedLog': {
+      if (permissions && permissions['deploy.logs'] !== true) {
+        throw refuse("Reading a kept release log needs 'deploy.logs', which this server has switched off.");
+      }
+      const app = requireApp(id);
+      const run = isId(payload.runId) ? readRun(app.id, payload.runId) : null;
+      if (!run) throw refuse('No such run.');
+      if (!isRedactedDeployRun(run)) throw refuse('This run has no kept release logs.');
+      const pathValue = typeof payload.path === 'string' ? payload.path : '';
+      const file = readFailedLog(app.id, run.id, pathValue);
+      if (!file) throw refuse('No such kept log file.');
+      return {
+        path: pathValue.replace(/\\/g, '/'),
+        size: file.size,
+        truncated: file.truncated,
+        text: safeLogText(file.text, app),
       };
     }
 

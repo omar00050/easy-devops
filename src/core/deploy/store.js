@@ -7,6 +7,7 @@
  *     releases/<releaseId>/     one checkout per deployment, built in place
  *     runs/<runId>.json         the record of one deployment attempt
  *     logs/<runId>.log          its output
+ *     failed-logs/<runId>/      the failed release's own *.log files (last 3 failures)
  *     shared/                   data that outlives a release, linked into each one
  *     state.json                which release is live, and the one before it
  *     deploy.lock               held while a deployment is running
@@ -138,6 +139,7 @@ export function pathsIn(root) {
     releases: path.join(root, 'releases'),
     runs: path.join(root, 'runs'),
     logs: path.join(root, 'logs'),
+    failedLogs: path.join(root, 'failed-logs'),
     shared: path.join(root, 'shared'),
     state: path.join(root, 'state.json'),
     lock: path.join(root, 'deploy.lock'),
@@ -371,6 +373,7 @@ export function pruneRuns(appId, dataDir) {
   for (const id of ids.slice(MAX_RUNS_KEPT)) {
     try { fs.rmSync(path.join(p.runs, `${id}.json`), { force: true }); removed += 1; } catch { /* next time */ }
     try { fs.rmSync(path.join(p.logs, `${id}.log`), { force: true }); } catch { /* next time */ }
+    try { fs.rmSync(path.join(p.root, 'failed-logs', id), { recursive: true, force: true }); } catch { /* next time */ }
   }
   return removed;
 }

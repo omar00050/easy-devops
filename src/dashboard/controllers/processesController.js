@@ -17,6 +17,7 @@
 
 import { isWindows, isDevDataDir, getDataDir } from '../../core/platform.js';
 import * as runner from '../../core/runner.js';
+import { resolveProcessOwner, ownerRefusalFields } from '../../core/pm2Owner.js';
 import * as service from '../../core/service/index.js';
 import { MODES } from '../../core/service/index.js';
 import { loadConfig } from '../../core/config.js';
@@ -169,12 +170,12 @@ async function runLifecycle(res, action, fn) {
   }
 }
 
-/** Actions a request may ask for, mapped to the runner function. */
+/** Actions a request may ask for, mapped to the runner function name. */
 const ACTIONS = {
-  start: runner.restart, // PM2 "start" for an existing app is a restart
-  restart: runner.restart,
-  stop: runner.stop,
-  reload: runner.reload,
+  start: 'restart', // PM2 "start" for an existing app is a restart
+  restart: 'restart',
+  stop: 'stop',
+  reload: 'reload',
 };
 
 /**
@@ -326,6 +327,7 @@ class ProcessesController {
     probePm2 = probe,
     detectPm2: detectPm2Fn = detectPm2,
     dataDir = () => getDataDir(),
+    ownerDeps = {},
   } = {}) {
     this.runner = runnerApi;
     this.invalidate = invalidate;
@@ -340,6 +342,35 @@ class ProcessesController {
     this.probePm2 = probePm2;
     this.detectPm2 = detectPm2Fn;
     this.dataDir = dataDir;
+    this.ownerDeps = ownerDeps ?? {};
+  }
+
+  /** The owner decision for one PM2 process, with this controller's seams. */
+  checkOwner(name, appUser, access) {
+    const runnerApi = this.runner;
+    return resolveProcessOwner({
+      name,
+      appUser,
+      access,
+      deps: {
+        ...this.ownerDeps,
+        ...(this.ownerDeps.currentUser === undefined
+          && typeof runnerApi?.currentUser === 'function'
+          ? { currentUser: runnerApi.currentUser }
+          : {}),
+      },
+    });
+  }
+
+  /**
+   * Whether this process may reach PM2, and how. Never throws; a runner stub
+   * without pm2Access behaves like a direct (non-service) install.
+   */
+  pm2AccessResult() {
+    try {
+      if (typeof this.runner?.pm2Access === 'function') return this.runner.pm2Access();
+    } catch { /* treated as direct */ }
+    return { ok: true };
   }
 
   /**
@@ -385,15 +416,15 @@ class ProcessesController {
   async action(req, res) {
     try {
       const { name, action } = req.params;
-      const fn = ACTIONS[action];
-      if (!fn) {
+      const fnName = ACTIONS[action];
+      if (!fnName) {
         return res.status(400).json({ error: `Unknown action: ${action}` });
       }
       if (typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'A process name is required' });
       }
 
-      const pm2 = await runner.detect();
+      const pm2 = await this.runner.detect();
       if (!pm2.installed) {
         return res.status(409).json({ error: 'PM2 is not installed' });
       }
@@ -401,21 +432,28 @@ class ProcessesController {
 
       // Only act on something PM2 actually knows, so a typo cannot be
       // reported as a success.
-      const listed = await runner.list({ pm2Path });
+      const listed = await this.runner.list({ pm2Path });
       const app = listed.ok ? listed.apps.find((a) => a.name === name) : null;
       if (!app) {
         return res.status(404).json({ error: `PM2 has no process named "${name}"` });
       }
 
-      // PM2 is per-user: another account's app is visible in some setups but
-      // cannot be controlled from here, and would fail confusingly.
-      if (app.user && app.user !== runner.currentUser()) {
+      // Route by owner: the live service identity, the recorded operator
+      // through the connected helper, or a refusal with the real reason.
+      const access = this.pm2AccessResult();
+      const owner = this.checkOwner(name, app.user, access);
+      if (!owner.ok) {
         return res.status(409).json({
-          error: `"${name}" belongs to OS user "${app.user}", not "${runner.currentUser()}".`,
-          hint: 'PM2 keeps a separate process list per user. Sign in as that user to control it.',
+          error: owner.message,
+          hint: owner.fix,
+          ...ownerRefusalFields(owner),
         });
       }
 
+      const fn = this.runner[fnName];
+      if (typeof fn !== 'function') {
+        return res.status(500).json({ error: `pm2 ${action} is not available` });
+      }
       const result = await fn(name, { pm2Path });
       if (!result.ok) {
         return res.status(500).json({ error: `pm2 ${action} failed`, output: result.output });
@@ -435,12 +473,32 @@ class ProcessesController {
       const { name } = req.params;
       const lines = Number(req.query.lines) || 200;
 
-      const pm2 = await runner.detect();
+      const pm2 = await this.runner.detect();
       if (!pm2.installed) {
         return res.status(409).json({ error: 'PM2 is not installed' });
       }
+      const pm2Path = pm2.path ?? 'pm2';
 
-      const result = await runner.logs(name, { lines, pm2Path: pm2.path ?? 'pm2' });
+      // Logs are a PM2 command too: an app owned by someone else is refused
+      // with the real reason, and the operator's helper-served app is read
+      // through the helper (runner.pm2Access routes it).
+      let app = null;
+      try {
+        const listed = await this.runner.list({ pm2Path });
+        if (listed?.ok) app = (listed.apps ?? []).find((a) => a.name === name) ?? null;
+      } catch { app = null; }
+      if (app) {
+        const owner = this.checkOwner(name, app.user, this.pm2AccessResult());
+        if (!owner.ok) {
+          return res.status(409).json({
+            error: owner.message,
+            hint: owner.fix,
+            ...ownerRefusalFields(owner),
+          });
+        }
+      }
+
+      const result = await this.runner.logs(name, { lines, pm2Path });
       res.json({ name, lines: result.lines });
     } catch (err) {
       res.status(500).json({ error: 'Internal server error' });

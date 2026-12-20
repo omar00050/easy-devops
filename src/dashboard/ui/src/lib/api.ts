@@ -38,6 +38,7 @@ import type {
   DeployHook,
   DeployHookUpdate,
   DeployRunDetail,
+  DeployFailedLogContent,
   DeployStarted,
   DeploymentsResponse,
   DnsChallengePending,
@@ -474,6 +475,11 @@ export const api = {
       }),
     run: (id: string, runId: string, signal?: AbortSignal) =>
       request<DeployRunDetail>(`/deployments/${enc(id)}/runs/${enc(runId)}`, { signal }),
+    failedLog: (id: string, runId: string, path: string, signal?: AbortSignal) =>
+      request<DeployFailedLogContent>(`/deployments/${enc(id)}/runs/${enc(runId)}/failed-log`, {
+        signal,
+        query: { path },
+      }),
     issueHookToken: (id: string) =>
       request<{ token: string; tokenHint: string }>(`/deployments/${enc(id)}/hook-token`, {
         method: 'POST',

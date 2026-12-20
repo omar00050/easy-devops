@@ -66,7 +66,12 @@ async function pointsAtPath(candidate, target) {
   const [left, right] = await Promise.all([canonicalPath(candidate), canonicalPath(target)]);
   if (comparablePath(left) === comparablePath(right)) return true;
   try {
-    const [a, b] = await Promise.all([fs.stat(left), fs.stat(right)]);
+    // bigint: Windows file indexes are 64-bit and lose their low bits as JS
+    // Numbers, which made two different files compare equal (false cert_in_use).
+    const [a, b] = await Promise.all([
+      fs.stat(left, { bigint: true }),
+      fs.stat(right, { bigint: true }),
+    ]);
     return a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino;
   } catch {
     return false;

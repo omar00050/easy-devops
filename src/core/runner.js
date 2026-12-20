@@ -154,9 +154,7 @@ export function pm2Access({ deps = {} } = {}) {
     const message = user
       ? `PM2 runs under the user ${user}; the Easy DevOps service (${serviceAccount}) cannot see it: the operator helper is running but the service is not connected: ${reason}.`
       : `PM2 runs under the account that started it; the Easy DevOps service (${serviceAccount}) cannot see it: the operator helper is running but the service is not connected: ${reason}.`;
-    const fix = user
-      ? `Check ezz operator status and the helper log, then reconnect with ezz operator restart from an Administrator PowerShell; or manage the apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list).`
-      : 'Check ezz operator status and the helper log, then reconnect with ezz operator restart from an Administrator PowerShell.';
+    const fix = 'Check ezz operator status and the helper log, then reconnect with ezz operator restart from an Administrator PowerShell.';
     return { ok: false, reason: 'service_account', user, message, fix };
   }
 
@@ -167,9 +165,7 @@ export function pm2Access({ deps = {} } = {}) {
     const message = user
       ? `PM2 runs under the user ${user}; the Easy DevOps service (${serviceAccount}) cannot see it: the operator helper is installed but not running${detail}.`
       : `PM2 runs under the account that started it; the Easy DevOps service (${serviceAccount}) cannot see it: the operator helper is installed but not running${detail}.`;
-    const fix = user
-      ? `Start the operator helper with ezz operator start (or ezz operator restart) from an Administrator PowerShell; or manage the apps on the server as ${user} (the Easy DevOps dashboard there, or pm2 list). Hub process actions and Hub deploys need that PM2, so this server refuses them.`
-      : 'Start the operator helper with ezz operator start (or ezz operator restart) from an Administrator PowerShell. Hub process actions and Hub deploys need that PM2, so this server refuses them.';
+    const fix = 'Start the operator helper with ezz operator start (or ezz operator restart) from an Administrator PowerShell. Hub process actions and Hub deploys need that PM2, so this server refuses them.';
     return { ok: false, reason: 'service_account', user, message, fix };
   }
 

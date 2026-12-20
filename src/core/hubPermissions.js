@@ -447,6 +447,7 @@ export function permissionForCommand(command, payload = {}) {
         deploy: 'deploy.run',
         rollback: 'deploy.rollback',
         run: 'deploy.logs',
+        runFailedLog: 'deploy.logs',
         create: 'deploy.manage',
         update: 'deploy.manage',
         delete: 'deploy.manage',

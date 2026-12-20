@@ -9,6 +9,7 @@
  */
 
 import * as runner from '../../core/runner.js';
+import { resolveProcessOwner, ownerRefusalFields } from '../../core/pm2Owner.js';
 import { loadConfig, saveConfig } from '../../core/config.js';
 import { isServerMode } from '../../core/platform.js';
 import { getApp } from '../../core/deploy/apps.js';
@@ -48,6 +49,25 @@ function accessBlocked(d, io) {
   const refusal = refusalForAccess(access);
   const f = fail(io, refusal.message, refusal, [refusal.fix ? ` ${refusal.fix}` : '']);
   return f.code;
+}
+
+function accessOf(d) {
+  try { return d.pm2Access(); } catch { return { ok: true }; }
+}
+
+/** The owner decision for one PM2 process, on the same core module as the Hub and dashboard. */
+function ownerRefusal(d, deps, name, appUser, access) {
+  const me = d.currentUser?.();
+  return resolveProcessOwner({
+    name,
+    appUser,
+    access,
+    deps: {
+      ...(deps?.ownerDeps ?? {}),
+      ...(d.ownerDeps ?? {}),
+      ...(typeof me === 'string' && me ? { currentUser: me } : {}),
+    },
+  });
 }
 
 function safeAppView(app) {
@@ -122,11 +142,13 @@ async function actOnProcess(action, name, opts, d, io, deps) {
   const listed = await d.list({ pm2Path });
   const app = listed?.ok ? (listed.apps ?? []).find((entry) => entry.name === name) : null;
   if (!app) return fail(io, `PM2 has no process named "${name}"`).code;
-  const me = d.currentUser?.();
-  if (app.user && me && app.user !== me) {
-    return fail(io, `"${name}" belongs to OS user "${app.user}", not "${me}".`, {
-      hint: 'PM2 keeps a separate process list per user. Sign in as that user to control it.',
-    }).code;
+  const owner = ownerRefusal(d, deps, name, app.user, accessOf(d));
+  if (!owner.ok) {
+    return fail(io, owner.message, {
+      hint: owner.fix,
+      fix: owner.fix,
+      ...ownerRefusalFields(owner),
+    }, [owner.fix ? ` ${owner.fix}` : '']).code;
   }
 
   const fn = action === 'stop' ? d.stop : d.restart;
@@ -151,9 +173,25 @@ async function processLogs(name, opts, d, io, deps) {
   if (blocked !== null) return blocked;
   const pm2 = await d.detect();
   if (!pm2?.installed) return fail(io, 'PM2 is not installed').code;
+  const pm2Path = pm2.path ?? 'pm2';
+  let appInList = null;
+  try {
+    const listed = await d.list({ pm2Path });
+    if (listed?.ok) appInList = (listed.apps ?? []).find((entry) => entry.name === name) ?? null;
+  } catch { appInList = null; }
+  if (appInList) {
+    const owner = ownerRefusal(d, deps, name, appInList.user, accessOf(d));
+    if (!owner.ok) {
+      return fail(io, owner.message, {
+        hint: owner.fix,
+        fix: owner.fix,
+        ...ownerRefusalFields(owner),
+      }, [owner.fix ? ` ${owner.fix}` : '']).code;
+    }
+  }
   const requested = Number(optionValue(opts.options, 'lines'));
   const lines = Number.isFinite(requested) && requested > 0 ? Math.trunc(requested) : 200;
-  const result = await d.logs(name, { lines, pm2Path: pm2.path ?? 'pm2' });
+  const result = await d.logs(name, { lines, pm2Path });
   if (!result?.ok) {
     return fail(io, 'Could not read the PM2 log', { output: result?.output ?? '' }).code;
   }

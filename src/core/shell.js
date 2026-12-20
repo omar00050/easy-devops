@@ -942,15 +942,17 @@ export function runWithStdin(cmd, argsArray, stdinData = '', options = {}) {
  *
  * @param {string} file
  * @param {string[]} args
- * @param {{ cwd?: string, env?: Object|null,
+ * @param {{ cwd?: string, env?: Object|null, maxLineBytes?: number,
  *   onLine?: (line: string, stream: 'stdout'|'stderr') => void,
  *   onExit?: (info: { code: number|null, signal: string|null, error?: string }) => void }} [options]
  * @returns {{ write: (text: string) => boolean, kill: (signal?: string) => boolean,
  *   pid: number|null|undefined,
  *   exited: Promise<{ code: number|null, signal: string|null, error?: string }> }}
  */
-export function spawnDuplex(file, args, { cwd, env, onLine, onExit } = {}) {
-  const MAX_LINE_BYTES = 2 * 1024 * 1024;
+export function spawnDuplex(file, args, { cwd, env, onLine, onExit, maxLineBytes } = {}) {
+  const MAX_LINE_BYTES = Number.isFinite(Number(maxLineBytes)) && Number(maxLineBytes) > 0
+    ? Math.floor(Number(maxLineBytes))
+    : 2 * 1024 * 1024;
   let child = null;
   let finished = false;
   let overflowError = null;

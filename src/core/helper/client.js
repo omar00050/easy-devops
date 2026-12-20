@@ -34,6 +34,14 @@ import {
   encodeLine,
 } from './protocol.js';
 
+/**
+ * Largest helper-to-service message line accepted. Step results carry a
+ * bounded tail of the step's stdout/stderr (see helper/run.js), so 32 MiB
+ * leaves headroom for JSON escaping while keeping a reply line from being
+ * dropped silently.
+ */
+export const MAX_HELPER_REPLY_LINE_BYTES = 32 * 1024 * 1024;
+
 /** This package's version, read relative to this file. */
 export function packageVersion() {
   try {
@@ -327,7 +335,13 @@ export function connectHelper({
       routeMessage(msg);
     };
 
-    const reader = lineReader((msg) => handleMessage(msg), { onError: () => { /* ignore malformed frames */ } });
+    // Step results carry up to a bounded tail of the step's stdout/stderr as
+    // one JSON line; the default 2 MiB line cap silently dropped a large one
+    // and the request then hung until its timeout.
+    const reader = lineReader((msg) => handleMessage(msg), {
+      maxLine: MAX_HELPER_REPLY_LINE_BYTES,
+      onError: () => { /* ignore malformed frames */ },
+    });
 
     try {
       socket = typeof deps.connect === 'function' ? deps.connect(pipePath) : net.connect(pipePath);

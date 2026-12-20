@@ -1458,11 +1458,27 @@ export interface DeployRun {
   logTail?: string[];
   /** true/false once an automatic rollback was attempted; null when none was. */
   rollbackSucceeded?: boolean | null;
+  /** Log files kept from a failed release (relative paths inside the release). */
+  failedLogs?: DeployFailedLog[];
+}
+
+export interface DeployFailedLog {
+  path: string;
+  size: number;
+  keptBytes: number;
+  truncated: boolean;
 }
 
 export interface DeployRunDetail extends DeployRun {
   log: string;
   logTruncated: boolean;
+}
+
+export interface DeployFailedLogContent {
+  path: string;
+  size: number;
+  truncated: boolean;
+  text: string;
 }
 
 export interface DeployRelease {
