@@ -733,6 +733,11 @@ class ProcessesController {
 
         // ── 1.4.13 (additive) ─────────────────────────────────────────────
         serviceAccount: native.serviceAccount ?? null,
+
+        // 1.4.18 (additive): what will not come back after a reboot without
+        // sign-in, and the last recorded boot-verification result.
+        rebootWarnings: Array.isArray(native.rebootWarnings) ? native.rebootWarnings : [],
+        bootChecks: native.bootChecks ?? null,
       });
     } catch (err) {
       res.status(500).json({ error: 'Internal server error' });

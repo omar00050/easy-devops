@@ -633,6 +633,7 @@ export function normalizeApp(app) {
     /** PM2 reports "cluster_mode" or "fork_mode"; anything else is fork. */
     execMode: String(env.exec_mode ?? '').toLowerCase().includes('cluster') ? 'cluster' : 'fork',
     execPath: env.pm_exec_path ?? null,
+    interpreter: env.exec_interpreter ?? null,
     cwd: env.pm_cwd ?? null,
     user: env.username ?? null,
     /** True for the apps Easy DevOps created, which the UI may act on freely. */
@@ -965,7 +966,12 @@ export async function bootRestore({ deps = {} } = {}) {
         ? operator.pm2Path.trim()
         : (info.pm2.path ?? pm2Path);
       const helperResult = await resurrect({ run, pm2Path: helperPm2Path, deps });
-      if (helperResult.ok) return { action: 'resurrected', reason: 'pm2 resurrect succeeded' };
+      if (helperResult.ok && !isMissingDumpOutput(helperResult.output)) {
+        return { action: 'resurrected', reason: 'pm2 resurrect succeeded' };
+      }
+      if (isMissingDumpOutput(helperResult.output)) {
+        return skipped('resurrect failed: no dump.pm2 found');
+      }
       const helperDetail = String(helperResult.output || 'pm2 resurrect failed')
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -1013,6 +1019,7 @@ export async function bootRestore({ deps = {} } = {}) {
     }
 
     const result = await resurrect({ run, pm2Path: detected.path ?? pm2Path, deps });
+    if (isMissingDumpOutput(result.output)) return skipped('resurrect failed: no dump.pm2 found');
     if (result.ok) return { action: 'resurrected', reason: 'pm2 resurrect succeeded' };
 
     const detail = String(result.output || 'pm2 resurrect failed')
@@ -1023,6 +1030,134 @@ export async function bootRestore({ deps = {} } = {}) {
     return skipped(`resurrect failed: ${detail}`);
   } catch (error) {
     return skipped(`error: ${error?.message ?? String(error)}`);
+  }
+}
+
+/** `pm2 resurrect` exits 0 with this output when there is no dump to restore. */
+const MISSING_DUMP_OUTPUT_RE = /No processes saved|DUMP file doesn't exist/i;
+function isMissingDumpOutput(output) {
+  return MISSING_DUMP_OUTPUT_RE.test(String(output ?? ''));
+}
+
+function bootDumpNames(raw) {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try { parsed = JSON.parse(raw); } catch { return []; }
+  }
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : (Array.isArray(parsed?.apps) ? parsed.apps : []);
+  const names = [];
+  for (const entry of entries) {
+    const name = entry?.name ?? entry?.pm2_env?.name ?? null;
+    if (typeof name === 'string' && name && !names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+function bootRetryWait(ms) {
+  if (!(ms > 0)) return Promise.resolve();
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+/**
+ * Checks, after a daemon `pm2 resurrect`, that the apps in dump.pm2 are online
+ * (1.4.18, Linux and Windows Personal). One retry after the delay, then a
+ * final record for `boot-checks`. Never throws.
+ *
+ * @param {{ deps?: Object }} [opts] Injectable `pm2HomeDir`, `readDump`, `list`,
+ *   `resurrect`, `run`, `pm2Path`, `retryDelayMs`, `now`.
+ */
+export async function verifyBootRestore({ deps = {} } = {}) {
+  const nowValue = typeof deps.now === 'function' ? deps.now() : (deps.now ?? Date.now());
+  const at = new Date(Number.isFinite(Number(nowValue)) ? Number(nowValue) : Date.now()).toISOString();
+  const record = (fields) => ({
+    at,
+    final: true,
+    action: 'failed',
+    ok: false,
+    reason: '',
+    expected: 0,
+    online: 0,
+    missing: [],
+    attempts: 0,
+    source: 'daemon',
+    ...fields,
+  });
+  try {
+    if (
+      process.env.EZ_TEST === '1'
+      && typeof deps.run !== 'function'
+      && typeof deps.list !== 'function'
+      && typeof deps.resurrect !== 'function'
+    ) {
+      return record({ reason: 'test mode' });
+    }
+
+    const home = deps.pm2HomeDir !== undefined ? valueOrCall(deps.pm2HomeDir, null) : pm2HomeDir();
+    let expectedNames = [];
+    try {
+      let raw;
+      if (typeof deps.readDump === 'function') raw = await deps.readDump(home);
+      else if (home) raw = fs.readFileSync(path.join(String(home), 'dump.pm2'), 'utf8');
+      expectedNames = bootDumpNames(raw);
+    } catch {
+      expectedNames = [];
+    }
+
+    const run = deps.run ?? defaultRun;
+    const pm2Path = deps.pm2Path ?? 'pm2';
+    const readOnline = async () => {
+      try {
+        const result = typeof deps.list === 'function'
+          ? await deps.list({ deps })
+          : await list({ run, pm2Path, deps });
+        if (!result?.ok) return [];
+        const names = [];
+        for (const app of result.apps ?? []) {
+          if (app?.status === 'online' && typeof app?.name === 'string' && app.name && !names.includes(app.name)) {
+            names.push(app.name);
+          }
+        }
+        return names;
+      } catch {
+        return [];
+      }
+    };
+
+    let onlineNames = await readOnline();
+    let attempts = 1;
+    if (onlineNames.length === 0 || onlineNames.length < expectedNames.length) {
+      const delay = Number.isFinite(deps.retryDelayMs) ? Number(deps.retryDelayMs) : 30_000;
+      await bootRetryWait(delay);
+      try {
+        if (typeof deps.resurrect === 'function') await deps.resurrect({ deps });
+        else await resurrect({ run, pm2Path, deps });
+      } catch { /* the list below decides */ }
+      onlineNames = await readOnline();
+      attempts = 2;
+    }
+
+    const expected = expectedNames.length;
+    const online = onlineNames.length;
+    const missingAll = expectedNames.filter((name) => !onlineNames.includes(name));
+    const ok = online > 0 && online >= expected;
+    const reason = ok
+      ? 'all expected apps are online'
+      : (online === 0
+        ? 'no apps came online'
+        : `${expected - online} of ${expected} apps did not come back online`);
+    return record({
+      action: ok ? 'resurrected' : 'failed',
+      ok,
+      reason,
+      expected,
+      online,
+      missing: missingAll.slice(0, 50),
+      attempts,
+    });
+  } catch (error) {
+    return record({ reason: error?.message ?? String(error) });
   }
 }
 

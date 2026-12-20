@@ -352,7 +352,7 @@ async function main() {
   fs.mkdirSync(path.join(nginxDir, 'sites-enabled'), { recursive: true });
 
   // Real certificate files (generated locally with node-forge), never issued.
-  writeCert('used.example.com', ['used.example.com'], 60);
+  writeCert('used.example.com', ['used.example.com'], 5);
   writeCert('renew.example.com', ['renew.example.com'], 50);
   writeCert('old.example.com', ['old.example.com'], 5);
 
@@ -402,9 +402,10 @@ async function main() {
     }),
   ]);
 
+  const usedAttemptAt = Date.now();
   db.dbSet('sslAutoRenewState', {
     'used.example.com': {
-      lastAttemptAt: 1700000000000,
+      lastAttemptAt: usedAttemptAt,
       lastResult: 'failed',
       lastError: 'ACME validation failed',
       failures: 2,
@@ -667,7 +668,7 @@ async function main() {
       && usedCert.renewal?.lastResult === 'failed'
       && usedCert.renewal?.lastError === 'ACME validation failed'
       && usedCert.renewal?.failures === 2
-      && usedCert.renewal?.lastAttemptAt === 1700000000000
+      && usedCert.renewal?.lastAttemptAt === usedAttemptAt
       && Object.prototype.hasOwnProperty.call(usedCert, 'served'),
     JSON.stringify(usedCert));
   const failingRes = await req('GET', '/api/ssl/failing-renewals', { cookie });

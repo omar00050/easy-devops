@@ -214,6 +214,24 @@ export function createDomainRecoveredEvent(domain, port) {
 }
 
 /**
+ * Create a boot-check failure notification event (1.4.18).
+ *
+ * @param {{ kind: 'pm2'|'nginx', message: string }} opts
+ * @returns {Object}
+ */
+export function createBootCheckEvent({ kind, message } = {}) {
+  const now = Date.now();
+  return {
+    id: `boot-check-${kind}-${now}`,
+    type: 'boot_check',
+    subtype: kind,
+    severity: 'danger',
+    message,
+    timestamp: now,
+  };
+}
+
+/**
  * Create a domain health notification event (legacy wrapper).
  * Emitted when a domain backend health check passes or fails.
  * DEPRECATED: Use createDomainDownEvent or createDomainRecoveredEvent instead.

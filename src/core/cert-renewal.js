@@ -664,23 +664,142 @@ export function describeRenewal(result) {
 
 // ─── The unattended job ───────────────────────────────────────────────────────
 
-/** Per-certificate bookkeeping: `{ [domain]: { lastAttemptAt, lastResult, ... } }`. */
-export function getAutoRenewState() {
-  const state = dbGet(STATE_KEY);
-  return state && typeof state === 'object' && !Array.isArray(state) ? state : {};
+const DAY_MS = 86_400_000;
+
+function timeValue(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric)) return numeric;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value.getTime();
+  return null;
+}
+
+function certRenewalTiming(domain, sslDir) {
+  const timing = { notBeforeMs: null, mtimeMs: null, expiryMs: null };
+  if (!sslDir || !domain) return timing;
+  const certPath = path.join(sslDir, domain, 'fullchain.pem');
+  try {
+    const stat = fsSync.statSync(certPath);
+    if (Number.isFinite(stat.mtimeMs)) timing.mtimeMs = stat.mtimeMs;
+  } catch {
+    return timing;
+  }
+  try {
+    const pem = fsSync.readFileSync(certPath, 'utf8');
+    const cert = new X509Certificate(pem);
+    const notBefore = new Date(cert.validFrom).getTime();
+    if (Number.isFinite(notBefore)) timing.notBeforeMs = notBefore;
+    const notAfter = new Date(cert.validTo).getTime();
+    if (Number.isFinite(notAfter)) timing.expiryMs = notAfter;
+  } catch {
+    // Unparseable certificate: the file mtime is still usable for staleness.
+  }
+  return timing;
+}
+
+/** True when an sslAutoRenewState entry records a failed renewal. */
+export function isRenewalFailureEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.lastResult === 'failed') return true;
+  const failures = Number(entry.failures);
+  const hasError = typeof entry.lastError === 'string' && entry.lastError.trim() !== '';
+  return hasError || (Number.isFinite(failures) && failures > 0);
+}
+
+function isStaleFailure(entry, timing) {
+  const attemptAt = timeValue(entry.lastFailedAt) ?? timeValue(entry.lastAttemptAt);
+  if (attemptAt === null) return false;
+  // Either is enough: Let's Encrypt backdates notBefore by about an hour, so a
+  // certificate renewed soon after a failed attempt is only newer by its file.
+  if (timing.notBeforeMs !== null && timing.notBeforeMs > attemptAt) return true;
+  if (timing.mtimeMs !== null && timing.mtimeMs > attemptAt) return true;
+  return false;
+}
+
+/** "last attempt failed on YYYY-MM-DD: <reason>" for a non-failing note. */
+export function formatLastFailureNote(entry) {
+  if (!isRenewalFailureEntry(entry)) return null;
+  const attemptAt = timeValue(entry.lastFailedAt) ?? timeValue(entry.lastAttemptAt);
+  if (attemptAt === null) return null;
+  const reason = firstLine(entry.lastError) || 'unknown error';
+  return `last attempt failed on ${new Date(attemptAt).toISOString().slice(0, 10)}: ${reason}`;
 }
 
 /**
- * Every certificate whose last automatic renewal failed, for the UI, the CLI
- * and status output. Shows with or without a notification channel.
+ * The existing renewal "due" rule: due or expired when daysLeft is at or below
+ * the configured window. Unknown daysLeft stays FAILING for older records.
+ */
+export function isCertDueForRenewal(cert, settings = {}) {
+  const days = Number.isFinite(Number(settings?.days))
+    ? Number(settings.days)
+    : DEFAULT_AUTO_RENEW_DAYS;
+  const left = cert?.daysLeft;
+  if (left === null || left === undefined || !Number.isFinite(Number(left))) return true;
+  return Number(left) <= days;
+}
+
+/** Per-certificate bookkeeping: `{ [domain]: { lastAttemptAt, lastResult, ... } }`. */
+export function getAutoRenewState() {
+  const raw = dbGet(STATE_KEY);
+  const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  try {
+    let sslDir = null;
+    try { sslDir = loadConfig().sslDir ?? null; } catch { sslDir = null; }
+    if (sslDir) {
+      let dirty = false;
+      for (const [domain, entry] of Object.entries(state)) {
+        if (!isRenewalFailureEntry(entry)) continue;
+        const timing = certRenewalTiming(domain, sslDir);
+        if (!isStaleFailure(entry, timing)) continue;
+        state[domain] = {
+          ...entry,
+          failures: 0,
+          lastError: null,
+          lastResult: 'renewed',
+        };
+        dirty = true;
+      }
+      if (dirty) saveAutoRenewState(state);
+    }
+  } catch {
+    // Clearing stale bookkeeping must never break a state read.
+  }
+  return state;
+}
+
+/**
+ * Every certificate whose last automatic renewal failed AND is due (or
+ * expired), for the UI, the CLI and status output. A failure on a certificate
+ * that is not due is a note, not FAILING. Shows with or without a notification
+ * channel.
  *
  * @returns {Array<{ domain: string, lastError: string|null, failures: number,
  *   lastAttemptAt: number|null, lastResult: string|null }>}
  */
 export function failingRenewals() {
   const state = getAutoRenewState();
+  let settings = { days: DEFAULT_AUTO_RENEW_DAYS };
+  let sslDir = null;
+  try {
+    const config = loadConfig();
+    settings = getAutoRenewSettings(config);
+    sslDir = config?.sslDir ?? null;
+  } catch {
+    settings = { days: DEFAULT_AUTO_RENEW_DAYS };
+  }
+  const now = Date.now();
   return Object.entries(state)
-    .filter(([, entry]) => entry && entry.lastResult === 'failed')
+    .filter(([domain, entry]) => {
+      if (!isRenewalFailureEntry(entry)) return false;
+      const timing = certRenewalTiming(domain, sslDir);
+      if (timing.expiryMs === null) return true;
+      const daysLeft = Math.floor((timing.expiryMs - now) / DAY_MS);
+      return isCertDueForRenewal({ daysLeft }, settings);
+    })
     .map(([domain, entry]) => ({
       domain,
       lastError: entry.lastError ?? null,

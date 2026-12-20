@@ -853,18 +853,26 @@ async function main() {
   setGroup('10. daemon start starts nginx with the service when configured');
   {
     const daemon = await import(srcUrl('core/daemon/run.js'));
+    const db = await import(srcUrl('core/db.js'));
     const area = makeLayout('daemon-start', gen);
+    fs.writeFileSync(path.join(area.nginxDir, 'nginx.exe'), 'fake');
+    db.dbSet('domains', [{ name: 'daemon-start.example.com', port: 3000 }]);
     setConfig({
       nginxDir: area.nginxDir,
       sslDir: area.sslDir,
       nginxManagedByService: true,
       nginxStartWithService: true,
+      nginxBootStartDecision: {
+        at: '2026-12-20T00:00:00.000Z', version: '1.4.18',
+        action: 'kept', managed: true, reason: 'test',
+      },
       acmeChallengePort: 8089,
     });
     const runDaemonCase = async (name, { running, extra = {} }) => {
       const dataDir = scratch(`daemon-data-${name}`);
       const commands = [];
       const lines = [];
+      const state = { running };
       const handle = await daemon.startDaemon({
         dataDir,
         hub: false,
@@ -872,10 +880,14 @@ async function main() {
         intervals: { nginx: 600_000, domains: 600_000, certs: 600_000 },
         log: (line) => lines.push(String(line)),
         deps: {
-          startNginxWithService: true,
-          nginxRunning: running,
+          isWindows: true,
+          isServerMode: true,
+          helperChannel: { getServiceHelper: () => null },
+          watchHelperBootRestore: () => () => {},
+          nginxRunning: () => state.running,
           run: async (cmd) => {
             commands.push(String(cmd));
+            if (String(cmd) === plat.nginxServiceStartCmd(area.nginxDir)) state.running = true;
             return { success: true, stdout: '', stderr: '', exitCode: 0 };
           },
           bootRestore: async () => ({ action: 'skipped', reason: 'test' }),
@@ -894,18 +906,18 @@ async function main() {
     };
 
     const notRunning = await runDaemonCase('not-running', { running: false });
-    check('with nginxStartWithService and nginx stopped, daemon runs the start command and logs one line',
+    check('with nginxStartWithService and nginx stopped, daemon runs the start command and logs the 1.4.18 line',
       notRunning.handle.ok === true
       && notRunning.commands.includes(plat.nginxServiceStartCmd(area.nginxDir))
-      && notRunning.lines.includes('[nginx] nginx started by the service (nginxStartWithService)'),
-      JSON.stringify({ commands: notRunning.commands, lines: notRunning.lines.filter((l) => l.includes('[nginx]')) }));
+      && notRunning.lines.includes('nginx: started at boot'),
+      JSON.stringify({ commands: notRunning.commands, lines: notRunning.lines.filter((l) => l.includes('nginx')) }));
 
     const alreadyRunning = await runDaemonCase('running', { running: true });
-    check('with nginx already running, daemon starts nothing and logs no start line',
+    check('with nginx already running, daemon starts nothing and logs the already-running line',
       alreadyRunning.handle.ok === true
       && !alreadyRunning.commands.includes(plat.nginxServiceStartCmd(area.nginxDir))
-      && !alreadyRunning.lines.some((line) => line.includes('nginx started by the service')),
-      JSON.stringify({ commands: alreadyRunning.commands, lines: alreadyRunning.lines.filter((l) => l.includes('[nginx]')) }));
+      && alreadyRunning.lines.some((line) => line.startsWith('nginx: not started at boot because already running')),
+      JSON.stringify({ commands: alreadyRunning.commands, lines: alreadyRunning.lines.filter((l) => l.includes('nginx')) }));
   }
 
   // ── Summary ──────────────────────────────────────────────────────────────

@@ -33,16 +33,12 @@ import {
   getDataDir,
   isWindows,
   isServerMode,
-  nginxServiceStartCmd,
-  nginxIsRunningCmd,
-  isNginxRunning,
-  combineOutput,
 } from '../platform.js';
-import { run as shellRun } from '../shell.js';
 import { dbGet, dbSet } from '../db.js';
 import { getServiceHelper, setServiceHelperLog } from '../helper/exec.js';
 import { OPERATOR_NGINX_COMMANDS } from '../helper/protocol.js';
-import { startNginxWithService } from '../nginx-owner.js';
+import { decideNginxBootStart, startNginxAtBoot } from '../nginx-owner.js';
+import { recordBootCheck, watchHelperBootRestore } from '../bootChecks.js';
 import { startJobs } from '../jobs/index.js';
 import { startIpcServer } from './ipc.js';
 import { inspect } from './lock.js';
@@ -53,7 +49,7 @@ import { writeDaemonState, removeDaemonState } from './stateFile.js';
 import { assessStartup, runVersionDriftCheck, DRIFT_CHECK_MS } from '../service/versionDrift.js';
 import { loadConfig } from '../config.js';
 import { ensureCode as ensureSetupCode, describe as describeSetupCode } from '../setupCode.js';
-import { bootRestore } from '../runner.js';
+import { bootRestore, verifyBootRestore } from '../runner.js';
 
 /** Upper bound on the boot-restore step so it can never hold the daemon back. */
 const BOOT_RESTORE_TIMEOUT_MS = 60_000;
@@ -97,6 +93,15 @@ async function runBootRestore(deps = {}) {
 /** First line of a message, ASCII only (the daemon path forbids non-ASCII output). */
 function firstAsciiLine(value) {
   return String(value).split(/\r?\n/)[0].replace(/[^\x20-\x7e]/g, '?');
+}
+
+function flagOrCall(value, fallback) {
+  try {
+    if (typeof value === 'function') return Boolean(value());
+    return value !== undefined ? Boolean(value) : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 const NOT_ENABLED_OUTPUT = 'nginx is not managed by the service (setting nginxManagedByService is off).';
@@ -367,6 +372,10 @@ export async function startDaemon({
   log(`  data directory : ${dataDir}`);
   log(`  pid            : ${process.pid}`);
 
+  const platformWindows = flagOrCall(deps.isWindows, isWindows);
+  const platformServer = flagOrCall(deps.isServerMode, isServerMode());
+  const bootCheckDeps = deps.bootCheckDeps ?? {};
+
   // 1.4.13: prime the live service identity from this process's own token so
   // synchronous callers (runner.pm2Access) use the real account, not a guess.
   try {
@@ -407,6 +416,39 @@ export async function startDaemon({
   const restored = await runBootRestore(deps);
   log(`[pm2] boot restore: ${restored.action} - ${restored.reason}`);
 
+  // 1.4.18: verification runs in the background so it never holds up start-up
+  // (it may wait 30 s and resurrect once more). Linux and Windows Personal only.
+  if (restored.action === 'resurrected' && !(platformWindows && platformServer)) {
+    const verify = deps.verifyBootRestore ?? verifyBootRestore;
+    const verifyDeps = deps.verifyBootRestoreDeps ?? deps.bootRestoreDeps ?? {};
+    Promise.resolve()
+      .then(async () => {
+        const record = await verify({ deps: verifyDeps });
+        if (!record || typeof record !== 'object') return;
+        const online = Number(record.online) || 0;
+        const expected = Number(record.expected) || 0;
+        log(`[pm2] boot restore: ${online} of ${expected} apps online`);
+        const missing = Array.isArray(record.missing) ? record.missing.map(String) : [];
+        if (missing.length > 0) log(`[pm2] boot restore: not online: ${missing.join(', ')}`);
+        recordBootCheck('pm2', record, bootCheckDeps);
+      })
+      .catch(() => { /* background verification never affects the daemon */ });
+  }
+
+  // 1.4.18: in Windows Server mode the helper writes its own bootRestore record
+  // into status.json; pick up a final one it has not recorded yet.
+  let helperBootWatch = null;
+  if (platformWindows && platformServer) {
+    try {
+      const watch = deps.watchHelperBootRestore ?? watchHelperBootRestore;
+      const stop = await watch({
+        dataDir,
+        deps: deps.watchHelperBootRestoreDeps ?? bootCheckDeps,
+      });
+      if (typeof stop === 'function') helperBootWatch = stop;
+    } catch { helperBootWatch = null; }
+  }
+
   // 1.4.11: on Windows Server the service keeps one authenticated helper
   // channel so operator nginx requests can reach it. Absent helper = no log
   // noise and no failure; the daemon continues exactly as before.
@@ -426,78 +468,64 @@ export async function startDaemon({
   const upgraded = await runConfigUpgrade({ ...deps, log: deps.log ?? log });
   log(`[nginx] config upgrade: ${upgraded}`);
 
-  // 1.4.11 Part B: when nginx is managed by the service and starts with it,
-  // bring nginx up at daemon start if it is not running. Failure is a warning.
-  try {
-    const loadForNginx = typeof deps.loadConfig === 'function' ? deps.loadConfig : loadConfig;
-    const nginxStartDeps = {
+  // 1.4.18: Windows Server only. Decide once whether "Start nginx with the
+  // service" should be turned on, then start nginx at every service start and
+  // log exactly one line. Linux and Windows Personal are untouched.
+  const loadForNginx = typeof deps.loadConfig === 'function' ? deps.loadConfig : loadConfig;
+  if (platformWindows && platformServer) {
+    const nginxDeps = {
       ...(deps.nginxDeps ?? {}),
       ...(deps.isWindows !== undefined ? { isWindows: deps.isWindows } : {}),
       ...(deps.isServerMode !== undefined ? { isServerMode: deps.isServerMode } : {}),
+      ...(typeof deps.run === 'function' ? { run: deps.run } : {}),
+      ...(deps.nginxRunning !== undefined ? { nginxRunning: deps.nginxRunning } : {}),
+      ...(typeof deps.sleep === 'function' ? { sleep: deps.sleep } : {}),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+      ...(typeof deps.detectNginxOwner === 'function' ? { detectNginxOwner: deps.detectNginxOwner } : {}),
+      ...(deps.queryProcesses !== undefined ? { queryProcesses: deps.queryProcesses } : {}),
+      ...(deps.queryStartupTasks !== undefined ? { queryStartupTasks: deps.queryStartupTasks } : {}),
+      ...(deps.startupEntries !== undefined ? { startupEntries: deps.startupEntries } : {}),
+      ...(deps.domains !== undefined ? { domains: deps.domains } : {}),
+      ...(deps.getDomains !== undefined ? { getDomains: deps.getDomains } : {}),
+      ...(deps.exists !== undefined ? { exists: deps.exists } : {}),
+      ...(deps.existsSync !== undefined ? { existsSync: deps.existsSync } : {}),
+      ...(deps.readServiceState !== undefined ? { readServiceState: deps.readServiceState } : {}),
+      ...(deps.saveConfig !== undefined ? { saveConfig: deps.saveConfig } : {}),
+      ...(deps.loadConfig !== undefined ? { loadConfig: deps.loadConfig } : {}),
+      ...(deps.version !== undefined ? { version: deps.version } : {}),
+      ...(deps.nginxStartDeps ?? {}),
     };
-    let shouldStartNginx = false;
-    if (typeof deps.startNginxWithService === 'function') {
-      shouldStartNginx = Boolean(await deps.startNginxWithService());
-    } else if (typeof deps.startNginxWithService === 'boolean') {
-      shouldStartNginx = deps.startNginxWithService;
-    } else {
-      shouldStartNginx = startNginxWithService(loadForNginx(), nginxStartDeps);
-    }
-    if (shouldStartNginx) {
-      const isRunningProbe = async () => {
-        if (deps.nginxRunning !== undefined) {
-          try {
-            const value = typeof deps.nginxRunning === 'function'
-              ? await deps.nginxRunning(deps)
-              : deps.nginxRunning;
-            return value === undefined || value === null ? true : Boolean(value);
-          } catch {
-            return true;
-          }
-        }
-        if (typeof deps.run === 'function') {
-          try {
-            const check = await deps.run(nginxIsRunningCmd());
-            return Boolean(isNginxRunning(check));
-          } catch {
-            return true;
-          }
-        }
-        if (process.env.EZ_TEST === '1') return false;
-        try {
-          const check = await shellRun(nginxIsRunningCmd());
-          return Boolean(isNginxRunning(check));
-        } catch {
-          return true;
-        }
-      };
-      const alreadyRunning = await isRunningProbe();
-      if (!alreadyRunning) {
-        const configForNginx = loadForNginx() ?? {};
-        const nginxDir = configForNginx.nginxDir ?? deps.nginxDir ?? null;
-        const runner = typeof deps.run === 'function' ? deps.run : shellRun;
-        try {
-          if (process.env.EZ_TEST === '1' && typeof deps.run !== 'function') {
-            log('[nginx] warning: nginx start skipped in test mode');
-          } else {
-            const started = await runner(nginxServiceStartCmd(nginxDir), { cwd: nginxDir, timeout: 15000 });
-            const ok = Boolean(started) && started.success !== false && started.ok !== false;
-            if (ok) {
-              log('[nginx] nginx started by the service (nginxStartWithService)');
-            } else {
-              const why = firstAsciiLine(
-                started?.stderr || started?.stdout || combineOutput(started ?? {}) || 'start failed',
-              );
-              log(`[nginx] warning: nginx did not start (${why})`);
-            }
-          }
-        } catch (error) {
-          log(`[nginx] warning: nginx did not start (${firstAsciiLine(error?.message ?? error)})`);
-        }
+    const decisionDeps = { ...nginxDeps, ...(deps.nginxDecisionDeps ?? {}) };
+    let decision = null;
+    try {
+      const decide = deps.decideNginxBootStart ?? decideNginxBootStart;
+      decision = await decide({ config: loadForNginx(), deps: decisionDeps });
+      if (decision?.action === 'enabled' && typeof decision.notice === 'string' && decision.notice) {
+        log(decision.notice);
       }
+    } catch { decision = null; }
+    try {
+      const startAtBoot = deps.startNginxAtBoot ?? startNginxAtBoot;
+      let configForStart = loadForNginx() ?? {};
+      if (decision?.action === 'enabled' && configForStart.nginxStartWithService !== true) {
+        configForStart = { ...configForStart, nginxStartWithService: true };
+      }
+      const result = await startAtBoot({ config: configForStart, deps: nginxDeps });
+      if (result && typeof result.line === 'string' && result.line) log(result.line);
+      const at = typeof result?.at === 'string' && result.at ? result.at : new Date().toISOString();
+      if (result?.action === 'failed') {
+        const error = typeof result.error === 'string' && result.error
+          ? result.error
+          : (String(result.line ?? '').replace(/^nginx: failed to start at boot:\s*/, '') || 'unknown error');
+        recordBootCheck('nginx', { at, ok: false, action: 'failed', error }, bootCheckDeps);
+      } else if (result?.action === 'started') {
+        recordBootCheck('nginx', { at, ok: true, action: 'started' }, bootCheckDeps);
+      }
+    } catch (error) {
+      const message = firstAsciiLine(error?.message ?? error);
+      log(`nginx: failed to start at boot: ${message}`);
+      recordBootCheck('nginx', { at: new Date().toISOString(), ok: false, action: 'failed', error: message }, bootCheckDeps);
     }
-  } catch (error) {
-    log(`[nginx] warning: nginx start check failed (${firstAsciiLine(error?.message ?? error)})`);
   }
 
   let ipc = null;
@@ -608,6 +636,7 @@ export async function startDaemon({
         log('Stopping...');
         clearInterval(driftTimer);
         stopWatch.stop();
+        try { helperBootWatch?.(); } catch { /* best effort */ }
         try { helperChannel?.stop?.(); } catch { /* best effort */ }
         try { unsubscribeState?.(); } catch { /* best effort */ }
         removeDaemonState({ dataDir, pid: process.pid });

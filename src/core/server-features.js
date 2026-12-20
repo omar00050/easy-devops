@@ -232,10 +232,10 @@ export async function serverFeatureStatus({
   };
   const nginxStartWithService = {
     on: config?.nginxStartWithService === true,
-    effective: config?.nginxManagedByService === true && config?.nginxStartWithService === true,
-    text: config?.nginxStartWithService === true
-      ? (config?.nginxManagedByService === true ? 'on' : 'on (needs "nginx is managed by the service")')
-      : 'off',
+    // 1.4.18: effective on its own in Windows Server mode, regardless of
+    // whether "nginx is managed by the service" is on.
+    effective: config?.nginxStartWithService === true,
+    text: config?.nginxStartWithService === true ? 'on' : 'off',
   };
   const nginxOwner = ownerFeature(owner);
   const startupEntries = startupFeature(owner, dir);

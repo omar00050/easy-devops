@@ -44,6 +44,7 @@ import { listUnmanagedCertificates } from '../unmanaged-certs.js';
 import { helperStatus as defaultHelperStatus } from '../service/operatorHelper.js';
 import { getServiceIdentity } from '../service/identity.js';
 import { serverFeatureStatus, enableAllServerFeatures } from '../server-features.js';
+import { rebootWarnings as defaultRebootWarnings } from '../rebootReadiness.js';
 import {
   actionLogPath,
   readActionsSince,
@@ -205,6 +206,7 @@ async function defaultUnknownHostsSeen() {
 const SLOW_PROBE_CACHE_MS = 60_000;
 let nginxOwnerDetectionCache = { at: 0, value: null };
 let operatorHelperCache = { key: null, at: 0, value: null };
+let rebootReadinessCache = { key: null, at: 0, value: null };
 
 /**
  * Adds the derived fields the Hub renders beside a detectNginxOwner() answer.
@@ -328,6 +330,64 @@ async function readOperatorHelperStatus({ deps = {}, dataDir }) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Reboot readiness warnings for `service:state` (1.4.18). Uses the same
+ * helper/owner facts already read for the payload and the shared
+ * core/rebootReadiness.js module. `deps.rebootWarnings` replaces it in tests;
+ * `deps.rebootReadinessDeps` supplies individual injected inputs.
+ */
+async function readRebootWarningsForState({
+  deps = {}, dataDir, serviceRecord, operatorHelper, nginxOwner, bootChecks, serverMode,
+}) {
+  if (deps.rebootWarnings !== undefined) {
+    try {
+      const source = deps.rebootWarnings;
+      const value = typeof source === 'function'
+        ? await source({
+          deps, dataDir, serviceState: serviceRecord, operatorHelper, nginxOwner, bootChecks,
+        })
+        : await source;
+      return Array.isArray(value) ? value : [];
+    } catch {
+      return [];
+    }
+  }
+  const injected = deps.rebootReadinessDeps && typeof deps.rebootReadinessDeps === 'object'
+    ? deps.rebootReadinessDeps
+    : null;
+  let config = deps.config;
+  if (!config || typeof config !== 'object') {
+    try { config = loadConfig(); } catch { config = {}; }
+  }
+  const base = {
+    dataDir,
+    isWindows: deps.isWindows ?? isWindows,
+    serverMode,
+    config,
+    serviceState: serviceRecord,
+    helperInstalled: operatorHelper?.installed,
+    helperRunning: operatorHelper?.running,
+    serviceConnected: operatorHelper?.serviceConnected,
+    nginx: nginxOwner && typeof nginxOwner === 'object' ? { ...nginxOwner } : {},
+    bootChecks,
+    ...(injected ?? {}),
+  };
+  if (!injected) {
+    const bootKey = `${bootChecks?.pm2?.at ?? ''}|${bootChecks?.nginx?.at ?? ''}`;
+    const key = `${dataDir ?? ''}|${bootKey}`;
+    const now = Date.now();
+    if (rebootReadinessCache.value !== null
+      && rebootReadinessCache.key === key
+      && now - rebootReadinessCache.at < SLOW_PROBE_CACHE_MS) {
+      return rebootReadinessCache.value;
+    }
+    const value = await defaultRebootWarnings({ deps: base });
+    rebootReadinessCache = { key, at: now, value };
+    return value;
+  }
+  return await defaultRebootWarnings({ deps: base });
 }
 
 async function readPendingApplyForState({ deps = {}, dataDir }) {
@@ -793,6 +853,30 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
     }
     const pendingNginxApply = await readPendingApplyForState({ deps, dataDir });
 
+    // 1.4.18: what will not come back after a reboot without sign-in.
+    let bootChecks = null;
+    try {
+      bootChecks = deps.bootChecks !== undefined
+        ? deps.bootChecks
+        : (deps.readBootChecks ? deps.readBootChecks() : (dbGet('boot-checks') ?? null));
+    } catch {
+      bootChecks = null;
+    }
+    let rebootWarnings = [];
+    try {
+      rebootWarnings = await readRebootWarningsForState({
+        deps,
+        dataDir,
+        serviceRecord,
+        operatorHelper,
+        nginxOwner,
+        bootChecks,
+        serverMode: deps.serverMode ?? (s.serverMode === true || s.mode === 'server'),
+      });
+    } catch {
+      rebootWarnings = [];
+    }
+
     // 1.4.12 (Part C): each Windows Server feature's state, built from the
     // helper and owner values already gathered above so no extra probe runs.
     let serverFeatures = null;
@@ -865,6 +949,8 @@ export async function pushServiceState({ target = socket, deps = {} } = {}) {
       operatorHelper,
       nginxOwner,
       pendingNginxApply,
+      rebootWarnings,
+      bootChecks,
       // ── 1.4.12 (Part C) ──────────────────────────────────────────────────
       serverFeatures,
     });

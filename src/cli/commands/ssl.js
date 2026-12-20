@@ -79,6 +79,7 @@ function renewalFor(domain, d) {
     lastError: entry?.lastError ?? null,
     failures: Number(entry?.failures) || 0,
     lastAttemptAt: entry?.lastAttemptAt ?? null,
+    lastFailedAt: entry?.lastFailedAt ?? null,
   };
 }
 
@@ -198,6 +199,16 @@ async function listCertificates(opts, d, io) {
     const servedServingFile = info?.served?.servingFile ?? null;
     const servedReasonText = servedDiffers ? describeServedReason(servedReason, servedServingFile) : null;
     const failEntry = failingByDomain.get(cert.domain) ?? null;
+    const renewal = renewalFor(cert.domain, d);
+    const settingsDays = (() => {
+      try { return certRenewal.getAutoRenewSettings(d.loadConfig?.() ?? {}).days; } catch { return certRenewal.DEFAULT_AUTO_RENEW_DAYS; }
+    })();
+    const failureRecorded = certRenewal.isRenewalFailureEntry(renewal);
+    const due = certRenewal.isCertDueForRenewal(cert, { days: settingsDays });
+    const failing = Boolean(failEntry || (failureRecorded && due));
+    const lastFailureNote = !failing && failureRecorded && !due
+      ? certRenewal.formatLastFailureNote(renewal)
+      : null;
     certificates.push({
       ...cert,
       served: info?.served ?? null,
@@ -206,8 +217,9 @@ async function listCertificates(opts, d, io) {
       servedReason,
       servedServingFile,
       servedReasonText,
-      failing: Boolean(failEntry || renewalFor(cert.domain, d).lastResult === 'failed'),
-      renewal: renewalFor(cert.domain, d),
+      failing,
+      lastFailureNote,
+      renewal,
       ...(failEntry ? { lastError: failEntry.lastError ?? null, failures: failEntry.failures ?? 0 } : {}),
     });
   }
@@ -257,6 +269,9 @@ async function listCertificates(opts, d, io) {
     if (cert.servedDiffers) {
       io.line(`    served certificate expires on ${fmtDate(cert.servedExpiresOn)}`
         + `${cert.servedReasonText ? ` — ${cert.servedReasonText}` : ''}`);
+    }
+    if (cert.lastFailureNote) {
+      io.line(`    note: ${cert.lastFailureNote}`);
     }
     if (cert.failing) {
       io.line(`    renewal failing: ${cert.lastError ?? cert.renewal?.lastError ?? 'unknown error'}`);

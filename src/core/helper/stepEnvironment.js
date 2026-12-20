@@ -322,6 +322,29 @@ export async function collectOperatorEnvironment({
   }
 }
 
+/**
+ * The operator's environment with PM2_HOME set explicitly (1.4.18).
+ *
+ * PM2 resolves its home from PM2_HOME, else HOME/HOMEDRIVE+HOMEPATH (never
+ * USERPROFILE), so the S4U helper must pass it explicitly. An existing
+ * non-empty PM2_HOME from the operator environment wins; otherwise it is the
+ * operator profile's `.pm2` folder. Pure: returns a copy with one PM2_HOME
+ * key (case-insensitive) and never mutates baseEnv.
+ */
+export function operatorPm2Environment(baseEnv = {}) {
+  const map = lowerMap(baseEnv);
+  const existing = getEntry(map, 'PM2_HOME');
+  let pm2Home = existing !== null ? String(existing).trim() : '';
+  if (!pm2Home) {
+    const profile = getEntry(map, 'USERPROFILE') || '';
+    pm2Home = path.win32.join(profile, '.pm2');
+  }
+  setEntry(map, 'PM2_HOME', pm2Home);
+  const env = {};
+  for (const [, entry] of map) env[entry.name] = entry.value;
+  return { env, pm2Home };
+}
+
 /** Merges step env values over the operator environment (case-insensitive names like Windows). */
 export function mergeStepEnvironment(baseEnv, stepEnv) {
   const result = {};

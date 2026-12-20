@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { loadConfig, saveConfig } from './config.js';
+import { dbGet } from './db.js';
 import {
   isWindows,
   isServerMode,
@@ -556,9 +557,275 @@ export function serviceManagedNginx(config = loadConfig(), deps = {}) {
   return config?.nginxManagedByService === true;
 }
 
-/** True when the service setting starts nginx at daemon start. */
+/**
+ * True when the service setting starts nginx at daemon start.
+ * 1.4.18: effective on its own in Windows Server mode; no longer requires
+ * "nginx is managed by the service".
+ */
 export function startNginxWithService(config = loadConfig(), deps = {}) {
-  return serviceManagedNginx(config, deps) && config?.nginxStartWithService === true;
+  const windows = deps?.isWindows ?? isWindows;
+  if (!windows) return false;
+  const server = deps && Object.prototype.hasOwnProperty.call(deps, 'isServerMode')
+    ? (typeof deps.isServerMode === 'function' ? boolOrCall(deps.isServerMode) : Boolean(deps.isServerMode))
+    : isServerMode();
+  if (!server) return false;
+  return config?.nginxStartWithService === true;
+}
+
+/** The one-time 1.4.18 notice when "Start nginx with the service" is turned on. */
+export const NGINX_BOOT_START_NOTICE =
+  'nginx: "Start nginx with the service" was turned on by 1.4.18 so nginx starts at boot without a sign-in (turn it off in Settings -> Service if you start nginx another way).';
+
+function bootDecisionNow(deps) {
+  try {
+    if (typeof deps?.now === 'function') {
+      const value = deps.now();
+      if (typeof value === 'string' && value) return value;
+      if (Number.isFinite(Number(value))) return new Date(Number(value)).toISOString();
+    }
+    if (deps?.now !== undefined) {
+      if (typeof deps.now === 'string' && deps.now) return deps.now;
+      if (Number.isFinite(Number(deps.now))) return new Date(Number(deps.now)).toISOString();
+    }
+  } catch { /* fall through */ }
+  return new Date().toISOString();
+}
+
+async function bootOwnerName(deps = {}) {
+  try {
+    if (deps.nginxOwner && typeof deps.nginxOwner === 'object') {
+      const value = deps.nginxOwner.ownerName ?? deps.nginxOwner.owner ?? deps.nginxOwner.name;
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+    if (deps.owner && typeof deps.owner === 'object') {
+      const value = deps.owner.ownerName ?? deps.owner.owner ?? deps.owner.name;
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+    let owner = null;
+    if (typeof deps.detectNginxOwner === 'function') owner = await deps.detectNginxOwner({ deps });
+    else if (typeof deps.detectOwner === 'function') owner = await deps.detectOwner({ deps });
+    else {
+      const hasInjection = typeof deps.queryProcesses === 'function'
+        || Array.isArray(deps.queryProcesses)
+        || typeof deps.queryStartupTasks === 'function'
+        || Array.isArray(deps.startupEntries)
+        || typeof deps.runFile === 'function';
+      if (process.env.EZ_TEST === '1' && !hasInjection) return null;
+      owner = await detectNginxOwner({ deps: detectionDepsOf(deps) });
+    }
+    const name = owner?.ownerName ?? owner?.owner ?? null;
+    return typeof name === 'string' && name.trim() ? name.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The one-time 1.4.18 decision for Windows Server: record whether "Start nginx
+ * with the service" should be turned on for this install. Never throws.
+ *
+ * @param {{ config?: Object, deps?: Object }} [opts]
+ * @returns {Promise<{ action: 'none'|'enabled'|'kept', managed?: boolean,
+ *   reason?: string, notice?: string|null }>}
+ */
+export async function decideNginxBootStart({ config, deps = {} } = {}) {
+  try {
+    const cfg = config ?? (typeof deps.loadConfig === 'function' ? deps.loadConfig() : loadConfig()) ?? {};
+    if (cfg.nginxBootStartDecision) return { action: 'none' };
+
+    const at = bootDecisionNow(deps);
+    let version = deps.version;
+    if (!version) {
+      try { version = packageVersion(); } catch { version = '0.0.0'; }
+    }
+    const save = typeof deps.save === 'function'
+      ? deps.save
+      : typeof deps.saveConfig === 'function'
+        ? deps.saveConfig
+        : typeof deps.writeConfig === 'function'
+          ? deps.writeConfig
+          : saveConfig;
+    const managedOff = cfg.nginxManagedByService === true;
+    const nginxDir = cfg.nginxDir ?? deps.nginxDir ?? null;
+    const nginxDirText = String(nginxDir ?? '');
+
+    const keep = async (action, reason) => {
+      const decision = { at, version, action: 'kept', managed: managedOff, reason };
+      await save({ ...cfg, nginxBootStartDecision: decision });
+      return { action: 'kept', managed: managedOff, reason, notice: null };
+    };
+
+    if (cfg.nginxStartWithService === true) {
+      return await keep('kept', 'already on');
+    }
+
+    const exists = typeof deps.exists === 'function'
+      ? deps.exists
+      : typeof deps.existsSync === 'function'
+        ? deps.existsSync
+        : (file) => { try { return fs.existsSync(file); } catch { return false; } };
+    let installed = false;
+    if (nginxDir) {
+      try { installed = Boolean(await exists(joinWin(nginxDirText, 'nginx.exe'))) === true; } catch { installed = false; }
+    }
+    if (!installed) {
+      // Not recorded: decided again at the next service start, so an nginx
+      // installed after Easy DevOps still gets the default.
+      return { action: 'none', reason: `nginx.exe not found in ${nginxDirText}` };
+    }
+
+    const detect = typeof deps.detect === 'function'
+      ? () => deps.detect({ deps })
+      : typeof deps.detectNginxOwner === 'function'
+        ? () => deps.detectNginxOwner({ deps })
+        : typeof deps.detectOwner === 'function'
+          ? () => deps.detectOwner({ deps })
+          : () => detectNginxOwner({ deps });
+    let owner = null;
+    try { owner = (await detect()) ?? {}; } catch (error) {
+      // Unknown start methods: decide again at the next start rather than
+      // risk a second nginx start beside a task or service.
+      return { action: 'none', reason: `could not check how nginx is started: ${error?.message ?? error}` };
+    }
+    const entries = Array.isArray(owner?.startupEntries)
+      ? owner.startupEntries.filter((entry) => entry && typeof entry === 'object')
+      : [];
+    const blocker = entries.find((entry) => entry.kind === 'task')
+      ?? entries.find((entry) => entry.kind === 'service');
+    if (blocker) {
+      const name = blocker.name ?? blocker.path ?? 'unknown';
+      const reason = blocker.kind === 'task'
+        ? `nginx is started by scheduled task ${name}`
+        : `nginx is started by Windows service ${name}`;
+      return await keep('kept', reason);
+    }
+
+    const readState = typeof deps.readServiceState === 'function'
+      ? deps.readServiceState
+      : () => {
+        if (deps.serviceState !== undefined) return deps.serviceState;
+        try { return (deps.dbGet ?? dbGet)('service-state'); } catch { return null; }
+      };
+    let state = null;
+    try { state = await readState(); } catch { state = null; }
+    const managed = state?.operatorHelper?.installed === true;
+    const reason = 'nginx.exe found and no scheduled task or service starts nginx';
+    const decision = { at, version, action: 'enabled', managed, reason };
+    const next = {
+      ...cfg,
+      nginxStartWithService: true,
+      ...(managed ? { nginxManagedByService: true } : {}),
+      nginxBootStartDecision: decision,
+    };
+    await save(next);
+    return { action: 'enabled', managed, reason, notice: NGINX_BOOT_START_NOTICE };
+  } catch (error) {
+    return { action: 'none', reason: error?.message ?? String(error) };
+  }
+}
+
+/**
+ * Starts nginx at daemon start in Windows Server mode (1.4.18): one log line
+ * for every outcome. Never throws.
+ *
+ * @param {{ config?: Object, deps?: Object }} [opts]
+ * @returns {Promise<{ line: string, ok: boolean, action: string, error?: string }>}
+ */
+export async function startNginxAtBoot({ config, deps = {} } = {}) {
+  const notStarted = (reason, action) => ({
+    line: `nginx: not started at boot because ${reason}`,
+    ok: false,
+    action,
+  });
+  const failed = (error) => ({
+    line: `nginx: failed to start at boot: ${error}`,
+    ok: false,
+    action: 'failed',
+    error,
+  });
+  try {
+    const cfg = config ?? (typeof deps.loadConfig === 'function' ? deps.loadConfig() : loadConfig()) ?? {};
+    if (!startNginxWithService(cfg, deps)) {
+      return notStarted('"Start nginx with the service" is off (Settings -> Service)', 'setting-off');
+    }
+    const nginxDir = cfg.nginxDir ?? deps.nginxDir ?? null;
+    const nginxDirText = String(nginxDir ?? '');
+
+    const canProbe = deps.nginxRunning !== undefined
+      || typeof deps.run === 'function'
+      || process.env.EZ_TEST !== '1';
+    const probeRunning = async () => {
+      if (!canProbe) return false;
+      try { return Boolean(await probeNginxRunning(deps, nginxDir)); } catch { return false; }
+    };
+
+    if (await probeRunning()) {
+      const ownerName = await bootOwnerName(deps);
+      return notStarted(`already running (owner ${ownerName ?? 'unknown'})`, 'already-running');
+    }
+
+    const exists = typeof deps.exists === 'function'
+      ? deps.exists
+      : typeof deps.existsSync === 'function'
+        ? deps.existsSync
+        : (file) => { try { return fs.existsSync(file); } catch { return false; } };
+    let hasExe = false;
+    if (nginxDir) {
+      try { hasExe = Boolean(await exists(joinWin(nginxDirText, 'nginx.exe'))) === true; } catch { hasExe = false; }
+    }
+    if (!hasExe) return notStarted(`nginx.exe not found in ${nginxDirText}`, 'exe-missing');
+
+    let domains = null;
+    if (Array.isArray(deps.domains)) domains = deps.domains;
+    else if (Array.isArray(deps.listDomains)) domains = deps.listDomains;
+    else {
+      try {
+        if (typeof deps.getDomains === 'function') domains = await deps.getDomains();
+        else {
+          const mod = await import('./domains-db.js');
+          domains = mod.getDomains();
+        }
+      } catch { domains = []; }
+    }
+    if (!Array.isArray(domains) || domains.length === 0) return notStarted('no domain needs it', 'no-domains');
+
+    if (process.env.EZ_TEST === '1' && typeof deps.run !== 'function') {
+      return notStarted('test mode', 'test-mode');
+    }
+
+    const runner = typeof deps.run === 'function' ? deps.run : defaultRun;
+    const sleep = typeof deps.sleep === 'function'
+      ? deps.sleep
+      : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+    let startOutput = '';
+    try {
+      const started = await runner(nginxServiceStartCmd(nginxDirText), { cwd: nginxDir, timeout: 15000 });
+      startOutput = firstLine(
+        started?.stderr || started?.stdout || combineOutput(started ?? {}) || '',
+      );
+    } catch (error) {
+      return failed(firstLine(error?.message ?? String(error)) || 'nginx exited right after starting');
+    }
+
+    const waitMs = Number.isFinite(deps.verifyTimeoutMs) ? Number(deps.verifyTimeoutMs) : 5000;
+    const intervalMs = Number.isFinite(deps.verifyIntervalMs) && deps.verifyIntervalMs > 0
+      ? Number(deps.verifyIntervalMs)
+      : 250;
+    let running = await probeRunning();
+    let waited = 0;
+    while (!running && waited < waitMs) {
+      const chunk = Math.min(intervalMs, waitMs - waited);
+      await sleep(chunk);
+      waited += chunk;
+      running = await probeRunning();
+    }
+    if (!running) {
+      return failed(startOutput || 'nginx exited right after starting');
+    }
+    return { line: 'nginx: started at boot', ok: true, action: 'started' };
+  } catch (error) {
+    return failed(firstLine(error?.message ?? String(error)) || 'unknown error');
+  }
 }
 
 /** True when this process is the service account / service process. */

@@ -30,7 +30,7 @@ import { createRequire } from 'node:module';
 import path from 'path';
 
 import { run as shellRun, runFile as shellRunFile } from '../shell.js';
-import { programDataDir, isWindows, WINDOWS_SC, windowsElevationCheckCmd } from '../platform.js';
+import { programDataDir, isWindows, neutralCwd, WINDOWS_SC, windowsElevationCheckCmd, windowsPowerShellPath } from '../platform.js';
 import {
   SERVICE_ID,
   SERVICE_ACCOUNT,
@@ -2386,6 +2386,238 @@ export function readLogs({
 }
 
 /**
+ * Classifies a process holding the runtime folder by its command line.
+ *
+ * Only daemon/helper holders are Easy DevOps's own processes, which repair may
+ * wait for and stop. PM2 and anything else are reported, never killed.
+ */
+function holderKind(commandLine) {
+  const text = String(commandLine ?? '');
+  if (/src[\\/]cli[\\/]index\.js/i.test(text) && /\sdaemon(?:\s|$)/i.test(text)) return 'daemon';
+  if (/_operator-helper/i.test(text)) return 'helper';
+  if (/pm2|ProcessContainer|God[\\/]Daemon/i.test(text)) return 'pm2';
+  return 'other';
+}
+
+function normalizeRuntimeHolder(row, { trustKind = true } = {}) {
+  if (!row || typeof row !== 'object') return null;
+  const pid = Number(row.pid ?? row.ProcessId ?? row.processId);
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  const fullCommand = String(row.commandLine ?? row.CommandLine ?? '');
+  const givenKind = String(row.kind ?? '').toLowerCase();
+  const kind = trustKind && ['daemon', 'helper', 'pm2', 'other'].includes(givenKind)
+    ? givenKind
+    : holderKind(fullCommand);
+  const rawUser = row.user ?? row.User ?? null;
+  const user = typeof rawUser === 'string' && rawUser.trim() ? rawUser.trim() : null;
+  return {
+    pid,
+    name: String(row.name ?? row.Name ?? ''),
+    user,
+    commandLine: fullCommand.slice(0, 160),
+    kind,
+  };
+}
+
+/** Accepts our result shape and test fakes (array, { ok, holders }, { ok, processes }). */
+function normalizeRuntimeHoldersResult(value) {
+  if (Array.isArray(value)) {
+    return {
+      ok: true,
+      holders: value.map((row) => normalizeRuntimeHolder(row)).filter(Boolean),
+      error: null,
+    };
+  }
+  if (value && typeof value === 'object') {
+    if (value.ok === false) {
+      return {
+        ok: false,
+        holders: [],
+        error: String(value.error ?? 'the process query failed'),
+      };
+    }
+    const list = Array.isArray(value.holders) ? value.holders
+      : Array.isArray(value.processes) ? value.processes
+        : Array.isArray(value.value) ? value.value : null;
+    if (list) {
+      return {
+        ok: true,
+        holders: list.map((row) => normalizeRuntimeHolder(row)).filter(Boolean),
+        error: null,
+      };
+    }
+    if (value.ok === true) return { ok: true, holders: [], error: null };
+  }
+  return { ok: false, holders: [], error: 'unreadable process list' };
+}
+
+function parseRuntimeHolderJson(stdout) {
+  const text = String(stdout ?? '').trim();
+  if (!text) return [];
+  const asRows = (parsed) => (parsed == null ? [] : (Array.isArray(parsed) ? parsed : [parsed]));
+  try {
+    return asRows(JSON.parse(text));
+  } catch {
+    const lines = text.split(/\r?\n/).map((line) => line.trim())
+      .filter((line) => line.startsWith('[') || line.startsWith('{'));
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      try { return asRows(JSON.parse(lines[index])); } catch { /* try the previous line */ }
+    }
+    throw new Error('unreadable process list');
+  }
+}
+
+/**
+ * Lists processes whose executable is inside the runtime folder, using one
+ * PowerShell CIM query. The folder is passed as a PowerShell literal and the
+ * match is a case-insensitive prefix of ExecutablePath, so no WQL string is
+ * built from a path.
+ *
+ * @param {{ dir: string, runFile?: Function, powershellPath?: string }} opts
+ * @returns {Promise<{ ok: boolean, holders: Array<{ pid: number, name: string, user: string|null,
+ *   commandLine: string, kind: 'daemon'|'helper'|'pm2'|'other' }>, error: string|null }>}
+ */
+export async function runtimeHolders({
+  dir,
+  runFile = shellRunFile,
+  powershellPath,
+} = {}) {
+  if (!dir) return { ok: false, holders: [], error: 'no runtime folder given' };
+  if (process.env.EZ_TEST === '1' && runFile === shellRunFile) {
+    return { ok: false, holders: [], error: 'test mode without an injected runFile' };
+  }
+  const target = String(dir).replace(/[\\/]+$/, '');
+  const prefix = `${target}\\`;
+  const escaped = prefix.replace(/'/g, "''");
+  const script = [
+    `$prefix = '${escaped}';`,
+    "$rows = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {",
+    '  $_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)',
+    '} | ForEach-Object {',
+    '  $owner = $null;',
+    '  try {',
+    '    $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop;',
+    '    if ($o -and $o.ReturnValue -eq 0 -and $o.User) {',
+    '      $owner = if ($o.Domain) { "$($o.Domain)\\$($o.User)" } else { $o.User };',
+    '    }',
+    '  } catch {}',
+    '  [pscustomobject]@{ pid = [int]$_.ProcessId; name = [string]$_.Name; user = $owner; commandLine = [string]$_.CommandLine }',
+    '});',
+    'ConvertTo-Json -InputObject @($rows) -Compress -Depth 4',
+  ].join('\n');
+
+  const ps = powershellPath ?? windowsPowerShellPath();
+  let result;
+  try {
+    result = await runFile(ps, [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script,
+    ], { cwd: neutralCwd(), timeout: 20_000 });
+  } catch (error) {
+    return { ok: false, holders: [], error: error?.message ?? String(error) };
+  }
+  if (result?.success === false) {
+    const output = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}`.trim();
+    const first = output.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0];
+    return { ok: false, holders: [], error: first || 'the process query failed' };
+  }
+  let rows;
+  try {
+    rows = parseRuntimeHolderJson(result?.stdout);
+  } catch (error) {
+    return { ok: false, holders: [], error: error?.message ?? String(error) };
+  }
+  return normalizeRuntimeHoldersResult(rows);
+}
+
+async function queryRuntimeHolders({ dir, runFile, powershellPath, deps = {} }) {
+  const fn = typeof deps.runtimeHolders === 'function' ? deps.runtimeHolders : runtimeHolders;
+  try {
+    return normalizeRuntimeHoldersResult(await fn({ dir, runFile, powershellPath }));
+  } catch (error) {
+    return { ok: false, holders: [], error: error?.message ?? String(error) };
+  }
+}
+
+function formatRuntimeHolder(holder) {
+  const user = holder.user || 'unknown user';
+  return `  pid ${holder.pid} ${holder.name} (${user}): ${String(holder.commandLine ?? '').slice(0, 160)}`;
+}
+
+/**
+ * Waits for Easy DevOps's own daemon/helper processes to release the runtime
+ * folder, stops the ones that refuse with taskkill, then reports every holder
+ * that still remains. PM2 and other processes are never killed.
+ *
+ * @returns {Promise<{ ok: boolean, holders: Array<Object>, error: string|null }>}
+ */
+export async function waitForRuntimeRelease({
+  dir,
+  runFile = shellRunFile,
+  powershellPath,
+  log = () => {},
+  deps = {},
+} = {}) {
+  const now = typeof deps.now === 'function' ? () => Number(deps.now()) : () => Date.now();
+  const sleep = typeof deps.sleep === 'function'
+    ? (ms) => deps.sleep(ms)
+    : (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  const pollMs = Number.isFinite(deps.pollMs) && deps.pollMs > 0 ? deps.pollMs : 1_000;
+  const releaseWaitMs = deps.releaseWaitMs === undefined || deps.releaseWaitMs === null
+    ? 30_000
+    : Math.max(0, Number(deps.releaseWaitMs) || 0);
+  const killWaitMs = deps.killWaitMs === undefined || deps.killWaitMs === null
+    ? 10_000
+    : Math.max(0, Number(deps.killWaitMs) || 0);
+  const logEveryMs = Number.isFinite(deps.logEveryMs) && deps.logEveryMs > 0 ? deps.logEveryMs : 5_000;
+  const ownHolders = (holders) => holders.filter((holder) => holder.kind === 'daemon' || holder.kind === 'helper');
+
+  let last = await queryRuntimeHolders({ dir, runFile, powershellPath, deps });
+  if (!last.ok) return { ok: false, holders: [], error: last.error };
+
+  const deadline = now() + releaseWaitMs;
+  let lastLogAt = null;
+  while (true) {
+    const own = ownHolders(last.holders);
+    if (own.length === 0) break;
+    if (now() >= deadline) break;
+    if (lastLogAt === null || now() - lastLogAt >= logEveryMs) {
+      log(`  waiting for the Easy DevOps process(es) to exit: ${own.map((holder) => holder.pid).join(', ')}`);
+      lastLogAt = now();
+    }
+    const wait = Math.min(pollMs, Math.max(1, deadline - now()));
+    await sleep(wait);
+    last = await queryRuntimeHolders({ dir, runFile, powershellPath, deps });
+    if (!last.ok) return { ok: false, holders: [], error: last.error };
+  }
+
+  let own = ownHolders(last.holders);
+  if (own.length > 0) {
+    for (const holder of own) {
+      let stopped = true;
+      try {
+        const result = await runFile(systemTool('taskkill.exe'), ['/PID', String(holder.pid), '/T', '/F'], { timeout: 20_000 });
+        stopped = result?.success !== false;
+      } catch {
+        stopped = false;
+      }
+      if (stopped) log(`  stopped ${holder.kind} process ${holder.pid} that did not exit`);
+    }
+    const killDeadline = now() + killWaitMs;
+    while (true) {
+      last = await queryRuntimeHolders({ dir, runFile, powershellPath, deps });
+      if (!last.ok) return { ok: false, holders: [], error: last.error };
+      own = ownHolders(last.holders);
+      if (own.length === 0) break;
+      if (now() >= killDeadline) break;
+      const wait = Math.min(pollMs, Math.max(1, killDeadline - now()));
+      await sleep(wait);
+    }
+  }
+
+  return { ok: true, holders: last.holders, error: null };
+}
+
+/**
  * Re-applies what install set up, without unregistering the service.
  *
  * The two things that drift: the ACL grants, when a path changes in Settings,
@@ -2491,6 +2723,38 @@ async function repairCore({
     };
   }
 
+  // A stopped service can leave its daemon/helper processes alive for a
+  // moment, and PM2 or another program may hold node.exe under this folder.
+  // Wait for our own processes, stop only those with taskkill, and never touch
+  // the folder while any holder remains.
+  const release = await (deps.waitForRuntimeRelease ?? waitForRuntimeRelease)({
+    dir,
+    runFile,
+    log,
+    deps,
+    powershellPath: deps.powershellPath,
+  });
+  let holderListError = null;
+  if (release?.ok === false) {
+    holderListError = release.error ?? 'unknown error';
+  } else {
+    const remaining = Array.isArray(release) ? release : (release?.holders ?? []);
+    if (remaining.length > 0) {
+      const back = await startAgain();
+      const lines = [
+        `the runtime folder ${dir} is still in use, so nothing was changed:`,
+        ...remaining.map(formatRuntimeHolder),
+      ];
+      if (remaining.some((holder) => holder.kind === 'pm2')) {
+        lines.push("PM2 runs on the Easy DevOps runtime copy. In the operator's PowerShell run: pm2 save; pm2 kill — then ezz service repair (Administrator PowerShell), then pm2 resurrect from a normal window. 1.4.18's operator helper starts PM2 with your own Node, so this does not come back.");
+      } else {
+        lines.push('Close the programs above, then run ezz service repair again.');
+      }
+      lines.push(back.ok ? 'The service is running again.' : `The service did not start again: ${back.reason}`);
+      return { ok: false, reason: lines.join('\n') };
+    }
+  }
+
   let previousXml;
   try { previousXml = fs.readFileSync(serviceXmlPath()); } catch (error) {
     const back = await startAgain();
@@ -2586,15 +2850,33 @@ async function repairCore({
       const discarded = await removeCodeTree({ dir: prev, runFile, log });
       if (discarded?.ok === false) throw new Error(discarded.reason ?? `could not remove ${prev}`);
     }
-    if (fs.existsSync(dir)) renameWithRetry(dir, prev);
+    if (fs.existsSync(dir)) (deps.renameWithRetry ?? renameWithRetry)(dir, prev);
   } catch (err) {
+    const requery = await queryRuntimeHolders({
+      dir,
+      runFile,
+      powershellPath: deps.powershellPath,
+      deps,
+    });
     const back = await startAgain();
-    return {
-      ok: false,
-      reason: `could not set the current runtime copy aside (${err.code ?? err.message}), so nothing was changed`
-        + (back.ok ? '; the service is running again.' : `; the service did not start again: ${back.reason}`)
-        + '\nClose any program holding the runtime folder open, then run ezz service repair again.',
-    };
+    let holderLines;
+    if (!requery.ok) {
+      holderLines = [`  (could not list the processes using the folder: ${requery.error || holderListError || 'unknown error'})`];
+    } else if (requery.holders.length > 0) {
+      holderLines = requery.holders.map(formatRuntimeHolder);
+    } else if (holderListError) {
+      holderLines = [`  (could not list the processes using the folder: ${holderListError})`];
+    } else {
+      holderLines = [];
+    }
+    const lines = [
+      `could not set the current runtime copy aside (${err.code ?? err.message}), so nothing was changed`
+        + (back.ok ? '; the service is running again.' : `; the service did not start again: ${back.reason}`),
+      ...holderLines,
+      'Close any program holding the runtime folder open, then run ezz service repair again.',
+      'If no program is listed: Resource Monitor → CPU → Associated Handles, search for runtime.',
+    ];
+    return { ok: false, reason: lines.join('\n') };
   }
 
   // The new folder is protected while it is still empty, before anything the

@@ -281,7 +281,7 @@ async function main() {
 
     dbSet('sslAutoRenewState', {
       'auto-unused.example.com': {
-        lastAttemptAt: 1000, lastResult: 'failed', lastError: 'old failure', failures: 2,
+        lastAttemptAt: Date.now(), lastResult: 'failed', lastError: 'old failure', failures: 2,
       },
     });
     const emitted = [];
@@ -337,7 +337,7 @@ async function main() {
   }
 
   {
-    writeCert(sslDir, 'auto-failing.example.com', ['auto-failing.example.com']);
+    writeCert(sslDir, 'auto-failing.example.com', ['auto-failing.example.com'], 3);
     const domains = [sslDomain('auto-failing.example.com', { sslEnabled: true })];
     dbSet('sslAutoRenewState', {});
     const emitted = [];

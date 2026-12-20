@@ -446,7 +446,9 @@ export function challengeFixDomain(
 /** The failing-renewal rows derived from GET /api/ssl when the dedicated endpoint is unavailable. */
 export function failingRenewalsFromCerts(certs: readonly Certificate[]): FailingRenewal[] {
   return certs
-    .filter((cert) => cert.renewal?.lastResult === 'failed')
+    .filter((cert) => cert.renewal?.lastResult === 'failed'
+      && (cert.daysLeft === null || cert.daysLeft === undefined
+        || cert.daysLeft <= (cert.autoRenewDays ?? 7)))
     .map((cert) => ({
       domain: cert.domain,
       lastError: cert.renewal?.lastError ?? null,

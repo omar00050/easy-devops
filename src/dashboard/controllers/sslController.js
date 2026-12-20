@@ -8,6 +8,9 @@ import {
   getAutoRenewState,
   failingRenewals,
   autoRenewPlan,
+  isRenewalFailureEntry,
+  formatLastFailureNote,
+  isCertDueForRenewal,
 } from '../../core/cert-renewal.js';
 import { describeIssuance, prepareDomainForHttpChallenge } from '../../core/ssl-issuer.js';
 import { addChallengeLocation, confStatusForDomain } from '../../core/nginx-apply.js';
@@ -474,6 +477,11 @@ class SslController {
           failures: Number(last?.failures) || 0,
           lastAttemptAt: last?.lastAttemptAt ?? null,
         };
+        const failureRecorded = isRenewalFailureEntry(last);
+        const due = isCertDueForRenewal(cert, { days: settings.days });
+        const lastFailureNote = failureRecorded && !due
+          ? formatLastFailureNote(last)
+          : null;
         return {
           ...cert,
           autoRenew: plan,
@@ -486,6 +494,7 @@ class SslController {
             }
             : null,
           renewal,
+          lastFailureNote,
           served,
           configStatus,
         };

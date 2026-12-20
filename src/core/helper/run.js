@@ -35,10 +35,10 @@ import {
   isAllowedExecEnvName,
   isStepEnvName,
 } from './protocol.js';
-import { replaceStateFile, renameWithRetry } from '../atomicState.js';
+import { replaceStateFile, renameWithRetry, copyFileWithRetry } from '../atomicState.js';
 import { getServiceIdentity } from '../service/identity.js';
 import { windowsPowerShellPath, windowsCmdPath } from '../platform.js';
-import { collectOperatorEnvironment, mergeStepEnvironment } from './stepEnvironment.js';
+import { collectOperatorEnvironment, mergeStepEnvironment, operatorPm2Environment } from './stepEnvironment.js';
 import { stepCommandScript, resolveReleaseScriptPath } from './stepScript.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -61,7 +61,15 @@ const MAX_STEP_OUTPUT_BYTES = 4 * 1024 * 1024;
 // The pipe host relays each service request as one JSON line over stdio;
 // 32 MiB matches the client's reply line limit.
 const PIPE_HOST_MAX_LINE_BYTES = 32 * 1024 * 1024;
-const MUTATING_PM2 = new Set(['start', 'stop', 'restart', 'reload', 'delete', 'resurrect']);
+const MUTATING_PM2 = new Set(['start', 'stop', 'restart', 'reload', 'delete']);
+const PM2_RPC_PIPE = '\\\\.\\pipe\\rpc.sock';
+const PM2_ELEVATED_MESSAGE = 'The PM2 daemon was started from an elevated (Administrator) window, so the operator helper cannot reach it.';
+const PM2_ELEVATED_FIX = 'In that elevated window run pm2 save and then pm2 kill; then run pm2 resurrect from a normal (not elevated) window. The helper starts PM2 non-elevated itself after a reboot.';
+const BOOT_RESURRECT_TIMEOUT_MS = 120_000;
+const BOOT_RETRY_DELAY_MS = 30_000;
+const MAX_BOOT_MISSING_NAMES = 50;
+const DUMP_BACKUPS_KEPT = 5;
+const DUMP_BACKUP_RE = /^dump\.pm2\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.bak$/;
 const PIPE_HOST_VERSION_PREFIX = '# EASY_DEVOPS_PIPE_HOST_VERSION:';
 const SERVICE_PROCESS_QUERY = [
   "$svc = Get-CimInstance -ClassName Win32_Service -Filter \"Name='EasyDevOps'\" -ErrorAction Stop",
@@ -232,6 +240,15 @@ export function createOperatorHelper({ deps = {} } = {}) {
     serviceSid: serviceIdentity?.sid ?? null,
     serviceDaemonPids: [],
     lastError: null,
+    pm2: {
+      home: null,
+      node: null,
+      nodeSource: null,
+      breakaway: null,
+      elevated: false,
+      at: null,
+    },
+    bootRestore: null,
   };
 
   const connections = new Map();
@@ -254,6 +271,15 @@ export function createOperatorHelper({ deps = {} } = {}) {
   let stepBaseEnvCache = null;
   let stepBaseEnvPromise = null;
   let stepEnvWarned = false;
+  let pm2ContextCache = null;
+  let pm2ContextPromise = null;
+  let pm2ContextLogged = false;
+  let pm2RuntimeWarned = false;
+  let breakawayDeniedLogged = false;
+  const resetPm2Context = () => {
+    pm2ContextCache = null;
+    pm2ContextPromise = null;
+  };
   const stoppedPromise = new Promise((resolve) => { stoppedResolve = resolve; });
 
   const log = (line) => {
@@ -443,9 +469,13 @@ export function createOperatorHelper({ deps = {} } = {}) {
     return stepBaseEnvPromise;
   };
 
-  const runHiddenConsole = async ({ file, args, cwd, env, timeoutMs }) => {
+  const runHiddenConsole = async ({
+    file, args, cwd, env, timeoutMs, breakaway = false, killTree = true,
+  }) => {
     const ps = deps.powershellPath ?? windowsPowerShellPath();
-    const payload = JSON.stringify({ file, args: args ?? [], cwd, env });
+    const payloadObject = { file, args: args ?? [], cwd, env };
+    if (breakaway) payloadObject.breakaway = true;
+    const payload = JSON.stringify(payloadObject);
     // Stream the output into a bounded tail so a noisy build (Turbopack and
     // Next print a lot) never hits the full-capture kill and never produces a
     // helper reply line larger than the channel accepts.
@@ -473,25 +503,51 @@ export function createOperatorHelper({ deps = {} } = {}) {
         cwd,
         timeout: timeoutMs,
         input: payload,
-        killTree: true,
+        killTree,
         output: 'stream',
         onData: (text, stream) => {
           (stream === 'stderr' ? errTail : outTail).push(text);
         },
       });
     } catch (error) {
-      return { ok: false, code: 'command_failed', stdout: '', stderr: error?.message ?? String(error), exitCode: null };
+      return {
+        ok: false,
+        code: 'command_failed',
+        stdout: '',
+        stderr: error?.message ?? String(error),
+        exitCode: null,
+        ...(breakaway ? { breakaway: 'ok' } : {}),
+      };
     }
     const ok = result?.success === true;
     const streamedStdout = outTail.value();
     const streamedStderr = errTail.value();
     const stdout = streamedStdout || (typeof result?.stdout === 'string' ? result.stdout : '');
-    const stderrText = streamedStderr || (typeof result?.stderr === 'string' ? result.stderr : '');
+    let stderrRaw = streamedStderr || (typeof result?.stderr === 'string' ? result.stderr : '');
+    let breakawayState = null;
+    if (breakaway) {
+      if (/^EZ_BREAKAWAY=denied\r?$/m.test(stderrRaw)) {
+        breakawayState = 'denied';
+        stderrRaw = stderrRaw
+          .split(/\r?\n/)
+          .filter((line) => line.trim() !== 'EZ_BREAKAWAY=denied')
+          .join('\n');
+      } else {
+        breakawayState = 'ok';
+      }
+    }
     const exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : (ok ? 0 : null);
     const stderr = ok
-      ? stderrText
-      : (stderrText || result?.error || (exitCode !== null ? `command exited with code ${exitCode}` : 'command failed'));
-    return { ok, code: ok ? 'ok' : 'command_failed', stdout, stderr, exitCode };
+      ? stderrRaw
+      : (stderrRaw || result?.error || (exitCode !== null ? `command exited with code ${exitCode}` : 'command failed'));
+    return {
+      ok,
+      code: ok ? 'ok' : 'command_failed',
+      stdout,
+      stderr,
+      exitCode,
+      ...(breakaway ? { breakaway: breakawayState } : {}),
+    };
   };
 
   const resolveStepInvocation = async (cmd, argv, { stepDir, ctx, env }) => {
@@ -610,6 +666,89 @@ export function createOperatorHelper({ deps = {} } = {}) {
     return { ok: false, error: `Unsupported helper command "${cmd}".` };
   };
 
+  const pm2DaemonPipeExists = () => {
+    if (deps.pm2PipeExists !== undefined) {
+      try {
+        return typeof deps.pm2PipeExists === 'function'
+          ? Boolean(deps.pm2PipeExists())
+          : Boolean(deps.pm2PipeExists);
+      } catch {
+        return false;
+      }
+    }
+    if (process.platform !== 'win32') return false;
+    try { return Boolean(fsApi.existsSync(PM2_RPC_PIPE)); } catch { return false; }
+  };
+
+  const fileExists = (file) => {
+    try { return Boolean(fsApi.existsSync(file)); } catch { return false; }
+  };
+
+  const envPathValue = (env) => {
+    for (const [name, value] of Object.entries(env ?? {})) {
+      if (name.toLowerCase() === 'path' && typeof value === 'string') return value;
+    }
+    return '';
+  };
+
+  const pm2Context = async () => {
+    if (deps.pm2Context && typeof deps.pm2Context === 'object') return deps.pm2Context;
+    if (pm2ContextCache) return pm2ContextCache;
+    if (!pm2ContextPromise) {
+      pm2ContextPromise = (async () => {
+        const baseEnv = await collectStepBaseEnv();
+        const { env, pm2Home } = operatorPm2Environment(baseEnv);
+        const ctx = await getExecContext();
+        const located = await locatePm2({ run: ctx.run, cwd: ctx.cwd });
+        const runtimeDir = path.dirname(deps.execPath ?? process.execPath).toLowerCase();
+        let node = null;
+        let nodeSource = null;
+        if (located.installed && located.path) {
+          const beside = path.join(path.dirname(located.path), 'node.exe');
+          if (fileExists(beside)) {
+            node = beside;
+            nodeSource = 'pm2-dir';
+          }
+        }
+        if (!node) {
+          for (const raw of String(envPathValue(env)).split(';')) {
+            const dir = raw.trim().replace(/^"|"$/g, '');
+            if (!dir || !path.isAbsolute(dir)) continue;
+            if (dir.toLowerCase() === runtimeDir) continue;
+            const candidate = path.join(dir, 'node.exe');
+            if (fileExists(candidate)) {
+              node = candidate;
+              nodeSource = 'path';
+              break;
+            }
+          }
+        }
+        if (!node) {
+          node = deps.execPath ?? process.execPath;
+          nodeSource = 'runtime';
+          if (!pm2RuntimeWarned) {
+            pm2RuntimeWarned = true;
+            log("[operator-helper] pm2: no Node found on the operator's PATH; PM2 runs on the service runtime copy (the runtime folder stays in use while PM2 runs)");
+          }
+        }
+        if (!pm2ContextLogged) {
+          pm2ContextLogged = true;
+          log(`[operator-helper] pm2: PM2_HOME=${pm2Home}, node=${node} (${nodeSource})`);
+        }
+        status.pm2.home = pm2Home;
+        status.pm2.node = node;
+        status.pm2.nodeSource = nodeSource;
+        status.pm2.at = new Date(now()).toISOString();
+        writeStatus();
+        return { env, pm2Home, node, nodeSource };
+      })().then((value) => {
+        pm2ContextCache = value;
+        return value;
+      }).finally(() => { pm2ContextPromise = null; });
+    }
+    return pm2ContextPromise;
+  };
+
   const runInvocation = async (cmd, argv, { timeoutMs, env, cwd, invocation, replaceEnv = false }) => {
     const run = execFunction;
     const target = invocation ?? await resolveCommandInvocation(cmd, argv, {
@@ -646,6 +785,142 @@ export function createOperatorHelper({ deps = {} } = {}) {
     return { ok, code: ok ? 'ok' : 'command_failed', stdout, stderr, exitCode };
   };
 
+  /** Copies dump.pm2 to dump.pm2.<timestamp>.bak and keeps the newest DUMP_BACKUPS_KEPT. */
+  const backupDump = (pm2Home) => {
+    if (!pm2Home) return { ok: false, error: 'the PM2 home is unknown' };
+    const dump = path.join(pm2Home, 'dump.pm2');
+    let stat;
+    try {
+      stat = fsApi.statSync(dump);
+    } catch (error) {
+      if (error?.code === 'ENOENT') return { ok: true, file: null };
+      return { ok: false, error: error?.code ?? error?.message ?? String(error) };
+    }
+    if (!stat.isFile() || stat.size === 0) return { ok: true, file: null };
+    const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-');
+    const file = path.join(pm2Home, `dump.pm2.${stamp}.bak`);
+    try {
+      // The shared helper retries Windows sharing violations (PM2 may be writing it).
+      (typeof deps.copyFile === 'function' ? deps.copyFile : copyFileWithRetry)(dump, file);
+    } catch (error) {
+      return { ok: false, error: error?.code ?? error?.message ?? String(error) };
+    }
+    try {
+      // Only our own timestamped copies; PM2's own dump.pm2.bak is never touched.
+      const ours = fsApi.readdirSync(pm2Home)
+        .filter((name) => DUMP_BACKUP_RE.test(name))
+        .sort();
+      for (const name of ours.slice(0, Math.max(0, ours.length - DUMP_BACKUPS_KEPT))) {
+        try { fsApi.rmSync(path.join(pm2Home, name), { force: true }); } catch { /* next time */ }
+      }
+    } catch { /* pruning is best effort */ }
+    return { ok: true, file };
+  };
+
+  const runPm2Command = async (argv, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS, env = null, autoSave = true } = {}) => {
+    const ctx = await getExecContext();
+    const pm2Ctx = await pm2Context();
+    const located = await locatePm2({ run: ctx.run, cwd: ctx.cwd });
+    if (!located.installed) {
+      return {
+        ok: false,
+        code: 'command_failed',
+        stdout: '',
+        stderr: 'PM2 was not found on PATH. Install it with npm install -g pm2, then try again.',
+        exitCode: null,
+      };
+    }
+    if (argv[0] === 'save') {
+      // Never overwrite the only copy of the saved list: keep the last
+      // DUMP_BACKUPS_KEPT copies, and refuse to save when the copy fails.
+      const backup = backupDump(pm2Ctx.pm2Home);
+      if (!backup.ok) {
+        log(`[operator-helper] pm2 save refused: could not back up ${path.join(pm2Ctx.pm2Home, 'dump.pm2')} (${backup.error})`);
+        return {
+          ok: false,
+          code: 'command_failed',
+          stdout: '',
+          stderr: `pm2 save was not run: dump.pm2 could not be backed up first (${backup.error}). The saved list is unchanged.`,
+          exitCode: null,
+        };
+      }
+    }
+    let invocation;
+    if (located.kind === 'exe') {
+      invocation = { file: located.path, args: [...argv] };
+    } else {
+      const dir = path.dirname(located.path);
+      const pm2Js = path.join(dir, 'node_modules', 'pm2', 'bin', 'pm2');
+      invocation = { file: pm2Ctx.node, args: [pm2Js, ...argv] };
+    }
+    const pm2Env = mergeStepEnvironment(pm2Ctx.env, filterExecEnv(env) ?? {});
+    let result;
+    if (!pm2DaemonPipeExists()) {
+      result = await runHiddenConsole({
+        file: invocation.file,
+        args: invocation.args,
+        cwd: ctx.cwd,
+        env: pm2Env,
+        timeoutMs,
+        breakaway: true,
+        killTree: false,
+      });
+      const breakaway = result.breakaway ?? 'ok';
+      delete result.breakaway;
+      status.pm2.breakaway = breakaway === 'denied' ? 'denied' : 'ok';
+      if (breakaway === 'denied' && !breakawayDeniedLogged) {
+        breakawayDeniedLogged = true;
+        log("[operator-helper] pm2: Windows did not let PM2 leave the helper task's job; ending the helper task may stop PM2");
+      }
+    } else {
+      result = await runInvocation('pm2', argv, {
+        timeoutMs,
+        env: pm2Env,
+        replaceEnv: true,
+        cwd: ctx.cwd,
+        invocation: { ok: true, file: invocation.file, args: invocation.args },
+      });
+    }
+    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+    if (argv[0] === 'resurrect' && /No processes saved|DUMP file doesn't exist/i.test(output)) {
+      result = {
+        ...result,
+        ok: false,
+        code: 'command_failed',
+        stderr: `pm2 resurrect found no dump.pm2 in ${pm2Ctx.pm2Home}`,
+      };
+    }
+    if (/connect EPERM/i.test(output) && /rpc\.sock/i.test(output)) {
+      result = {
+        ...result,
+        ok: false,
+        code: 'pm2_elevated',
+        stderr: `${PM2_ELEVATED_MESSAGE} ${PM2_ELEVATED_FIX}`,
+      };
+      status.pm2.elevated = true;
+    } else if (result.ok) {
+      status.pm2.elevated = false;
+    }
+    status.pm2.at = new Date(now()).toISOString();
+    writeStatus();
+    if (result.ok && autoSave && MUTATING_PM2.has(argv[0]) && status.bootRestore?.ok === false) {
+      // The boot restore of this boot did not bring every app back: the PM2
+      // list is incomplete, and saving it would drop the missing apps from
+      // dump.pm2 for every later reboot. The operator saves once all are back.
+      log(`[operator-helper] pm2 save after pm2 ${argv[0]} skipped: the boot restore was incomplete (${status.bootRestore.online ?? 0} of ${status.bootRestore.expected ?? 0} apps online), so dump.pm2 is kept as it is. Run pm2 save yourself once every app is back.`);
+    } else if (result.ok && autoSave && MUTATING_PM2.has(argv[0])) {
+      const save = await runPm2Command(['save'], {
+        timeoutMs: Math.min(timeoutMs, DEFAULT_EXEC_TIMEOUT_MS),
+        env,
+        autoSave: false,
+      });
+      if (!save.ok) {
+        log(`[operator-helper] pm2 save after pm2 ${argv[0]} failed: ${firstLine(save.stderr) || save.code}`);
+      }
+    }
+    return result;
+  };
+
   const executeCommand = async (cmd, argv, { timeoutMs = DEFAULT_EXEC_TIMEOUT_MS, env = null, autoSave = true, stepDir = null } = {}) => {
     const ctx = await getExecContext();
     if (stepDir) {
@@ -676,27 +951,42 @@ export function createOperatorHelper({ deps = {} } = {}) {
       }
       return result;
     }
+    if (cmd === 'pm2') {
+      return runPm2Command(argv, { timeoutMs, env, autoSave });
+    }
     const result = await runInvocation(cmd, argv, {
       timeoutMs,
       env,
       cwd: ctx.cwd,
       invocation: cmd === 'git' ? { ok: true, file: ctx.gitPath ?? 'git', args: [...argv] } : null,
     });
-    if (result.ok && autoSave && cmd === 'pm2' && MUTATING_PM2.has(argv[0])) {
-      const save = await runInvocation('pm2', ['save'], {
-        timeoutMs: Math.min(timeoutMs, DEFAULT_EXEC_TIMEOUT_MS),
-        env,
-        cwd: ctx.cwd,
-      });
-      if (!save.ok) {
-        log(`[operator-helper] pm2 save after pm2 ${argv[0]} failed: ${firstLine(save.stderr) || save.code}`);
-      }
-    }
     return result;
+  };
+
+  const readDumpApps = (dumpPath) => {
+    try {
+      const raw = String(fsApi.readFileSync(dumpPath, 'utf8')).replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      const names = [];
+      const seen = new Set();
+      for (const item of parsed) {
+        const name = typeof item === 'string'
+          ? item
+          : (item && typeof item.name === 'string' ? item.name : '');
+        if (!name || seen.has(name)) continue;
+        seen.add(name);
+        names.push(name);
+      }
+      return names;
+    } catch {
+      return [];
+    }
   };
 
   const collectInfo = async () => {
     const ctx = await getExecContext();
+    const pm2Ctx = await pm2Context();
     const home = deps.home ?? (() => {
       try { return os.homedir(); } catch { return os.tmpdir(); }
     })();
@@ -709,22 +999,24 @@ export function createOperatorHelper({ deps = {} } = {}) {
     let pm2HomeDir;
     if (deps.pm2HomeDir) pm2HomeDir = deps.pm2HomeDir;
     else if (deps.home) pm2HomeDir = path.join(deps.home, '.pm2');
-    else if (process.env.PM2_HOME?.trim()) pm2HomeDir = process.env.PM2_HOME.trim();
-    else pm2HomeDir = path.join(home, '.pm2');
+    else pm2HomeDir = pm2Ctx.pm2Home;
 
     const located = await locatePm2({ run: ctx.run, cwd: ctx.cwd });
+    const dumpPath = path.join(pm2HomeDir, 'dump.pm2');
     let dumpExists = false;
     try {
-      const stat = fsApi.statSync(path.join(pm2HomeDir, 'dump.pm2'));
+      const stat = fsApi.statSync(dumpPath);
       dumpExists = stat.isFile() && stat.size > 0;
     } catch { dumpExists = false; }
+    const dumpApps = dumpExists ? readDumpApps(dumpPath) : [];
 
-    let daemonRunning = false;
+    let pidRunning = false;
     try {
       const pidText = fsApi.readFileSync(path.join(pm2HomeDir, 'pm2.pid'), 'utf8').trim();
       const pid = Number(pidText);
-      daemonRunning = Number.isInteger(pid) && pid > 0;
-    } catch { daemonRunning = false; }
+      pidRunning = Number.isInteger(pid) && pid > 0;
+    } catch { pidRunning = false; }
+    const daemonRunning = pm2DaemonPipeExists() || pidRunning;
 
     return {
       pm2: {
@@ -732,6 +1024,10 @@ export function createOperatorHelper({ deps = {} } = {}) {
         daemonRunning,
         path: located.path,
         dumpExists,
+        pm2Home: pm2HomeDir,
+        node: pm2Ctx.node,
+        nodeSource: pm2Ctx.nodeSource,
+        dumpApps,
       },
       operator: { user, home },
     };
@@ -1231,6 +1527,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
   const refreshRuntimeState = async () => {
     if (stopping) return { changed: false, identityChanged: false, pidsChanged: false };
     stepBaseEnvCache = null;
+    resetPm2Context();
     const before = serviceIdentity;
     let detected = null;
     try {
@@ -1291,50 +1588,227 @@ export function createOperatorHelper({ deps = {} } = {}) {
 
   // ── startup and boot restore ──────────────────────────────────────────────
 
+  const parseJlistOnlineNames = (text) => {
+    const raw = String(text ?? '');
+    const start = raw.indexOf('[');
+    if (start === -1) return null;
+    let parsed;
+    try { parsed = JSON.parse(raw.slice(start)); } catch { return null; }
+    if (!Array.isArray(parsed)) return null;
+    const names = [];
+    const seen = new Set();
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.pm2_env?.status !== 'online') continue;
+      if (typeof item.name !== 'string' || !item.name) continue;
+      if (seen.has(item.name)) continue;
+      seen.add(item.name);
+      names.push(item.name);
+    }
+    return names;
+  };
+
   const runBootRestoreOnce = async () => {
     if (bootRestoreDone) return { action: 'skipped', reason: 'already checked' };
     bootRestoreDone = true;
-    const skip = (reason) => {
-      log(`[operator-helper] boot restore: skipped (${reason})`);
-      return { action: 'skipped', reason };
-    };
+    const makeRecord = (extra) => ({
+      at: new Date(now()).toISOString(),
+      final: true,
+      action: 'skipped',
+      ok: true,
+      reason: null,
+      gate: { firstStart: false, reason: null },
+      daemonWasRunning: false,
+      dumpPath: null,
+      expected: 0,
+      online: 0,
+      missing: [],
+      attempts: 0,
+      pm2Home: null,
+      ...extra,
+    });
     try {
       const runner = await import('../runner.js');
       const platform = await import('../platform.js');
+      const helperDir = paths?.dir ?? operatorHelperPaths(dataDir ?? deps.dataDir).dir;
+      const markerFile = deps.markerFile ?? path.join(helperDir, 'pm2-boot-marker.json');
+      try {
+        if (typeof fsApi.mkdirSync === 'function') fsApi.mkdirSync(helperDir, { recursive: true });
+      } catch { /* gate reports it */ }
+      const gateFn = deps.bootStartGate ?? runner.bootStartGate;
+      let gate;
+      try {
+        gate = await gateFn(deps.bootGate ?? {
+          markerFile,
+          fsApi,
+          ...(deps.now ? { now: now() } : {}),
+          ...(deps.uptimeMs !== undefined ? { uptimeMs: deps.uptimeMs } : {}),
+          ...(deps.bootId !== undefined ? { bootId: deps.bootId } : {}),
+        });
+      } catch (err) {
+        gate = { firstStart: false, reason: `error: ${err?.message ?? err}` };
+      }
+      if (!gate || typeof gate !== 'object') gate = { firstStart: false, reason: 'no gate answer' };
       const enabled = deps.bootRestoreEnabled !== undefined
         ? valueOrCall(deps.bootRestoreEnabled, true)
         : runner.bootRestoreEnabled(deps.readConfig);
-      if (!enabled) return skip('turned off in Settings (Restore PM2 apps after a server reboot)');
       const serverMode = deps.isServerMode !== undefined
         ? valueOrCall(deps.isServerMode, false)
         : platform.isServerMode();
+      let info = null;
+      let infoError = null;
+      const hasInjectedPm2Env = Boolean(
+        deps.stepBaseEnv
+        || deps.pm2Context
+        || deps.pm2HomeDir
+        || deps.home
+        || typeof deps.collectStepEnvironment === 'function',
+      );
+      if (serverMode || hasInjectedPm2Env) {
+        try {
+          info = await collectInfo();
+        } catch (err) {
+          infoError = err?.message ?? String(err);
+        }
+      }
+      const pm2Home = info?.pm2?.pm2Home
+        ?? deps.pm2HomeDir
+        ?? deps.pm2Context?.pm2Home
+        ?? (deps.home ? path.join(deps.home, '.pm2') : null);
+      const dumpPath = pm2Home ? path.join(pm2Home, 'dump.pm2') : null;
+      const expectedNames = Array.isArray(info?.pm2?.dumpApps) ? info.pm2.dumpApps : [];
+      const expectedCount = expectedNames.length;
+      const daemonWasRunning = info?.pm2?.daemonRunning === true;
+      log(`[operator-helper] boot restore: first start since boot=${gate.firstStart === true ? 'yes' : 'no'} (${gate.reason ?? 'unknown'}), PM2 daemon running=${daemonWasRunning ? 'yes' : 'no'}, dump=${dumpPath ?? '(unknown)'} (${expectedCount} apps), setting=${enabled ? 'on' : 'off'}, PM2_HOME=${pm2Home ?? '(unknown)'}`);
+      const base = {
+        gate: { firstStart: gate.firstStart === true, reason: gate.reason ?? null },
+        daemonWasRunning,
+        dumpPath,
+        expected: expectedCount,
+        pm2Home,
+      };
+      const skip = (reason, ok = reason !== 'pm2_elevated') => {
+        log(`[operator-helper] boot restore: skipped because ${reason}`);
+        const record = makeRecord({ ...base, action: 'skipped', ok, reason });
+        status.bootRestore = record;
+        writeStatus();
+        return { ...record };
+      };
       if (!serverMode) return skip('not a Windows Server install');
       if (process.env.EZ_TEST === '1' && typeof deps.exec !== 'function' && typeof deps.runFile !== 'function') {
         return skip('test mode');
       }
-      const gateFn = deps.bootStartGate ?? runner.bootStartGate;
-      const gate = await gateFn(deps.bootGate ?? {
-        markerFile: deps.markerFile ?? path.join(dataDir, runner.BOOT_MARKER_FILE ?? 'pm2-boot-marker.json'),
-        fsApi,
-        ...(deps.now ? { now: now() } : {}),
-        ...(deps.uptimeMs !== undefined ? { uptimeMs: deps.uptimeMs } : {}),
-        ...(deps.bootId !== undefined ? { bootId: deps.bootId } : {}),
-      });
-      if (!gate || !gate.firstStart) return skip(gate?.reason ?? 'not the first start of this boot');
-      const info = await collectInfo();
+      if (!enabled) return skip('turned off in Settings (Restore PM2 apps after a server reboot)');
+      if (!gate.firstStart) return skip(gate.reason ?? 'not the first start of this boot');
+      if (infoError || !info) return skip(`could not inspect PM2: ${infoError ?? 'unknown error'}`);
       if (!info.pm2.installed) return skip('PM2 is not installed');
       if (info.pm2.daemonRunning) return skip('the PM2 daemon is already running');
       if (!info.pm2.dumpExists) return skip('no saved PM2 dump (dump.pm2 is missing or empty)');
-      const resurrected = await executeCommand('pm2', ['resurrect'], { timeoutMs: DEFAULT_EXEC_TIMEOUT_MS, autoSave: false });
-      if (!resurrected.ok) return skip(`pm2 resurrect failed: ${firstLine(resurrected.stderr) || resurrected.code}`);
-      const saved = await executeCommand('pm2', ['save'], { timeoutMs: DEFAULT_EXEC_TIMEOUT_MS, autoSave: false });
-      if (!saved.ok) {
-        log(`[operator-helper] boot restore: resurrected, but pm2 save failed: ${firstLine(saved.stderr) || saved.code}`);
+
+      let attempts = 0;
+      const resurrectOnce = async () => {
+        attempts += 1;
+        return executeCommand('pm2', ['resurrect'], { timeoutMs: BOOT_RESURRECT_TIMEOUT_MS, autoSave: false });
+      };
+      const jlistOnce = async () => {
+        const res = await executeCommand('pm2', ['jlist'], { timeoutMs: DEFAULT_EXEC_TIMEOUT_MS, autoSave: false });
+        if (!res.ok) return { ok: false, names: [], error: firstLine(res.stderr) || res.code };
+        const names = parseJlistOnlineNames(res.stdout);
+        if (names === null) return { ok: false, names: [], error: 'pm2 jlist returned no JSON array' };
+        return { ok: true, names, error: null };
+      };
+      const summarize = (names) => {
+        const onlineSet = new Set(names);
+        const missing = expectedNames.filter((name) => !onlineSet.has(name));
+        return { online: names.length, missing };
+      };
+      const logOnline = (n, m, missing, suffix = '') => {
+        log(`[operator-helper] boot restore: ${n} of ${m} apps online${suffix}`);
+        if (missing.length > 0) {
+          log(`[operator-helper] boot restore: not online: ${missing.slice(0, MAX_BOOT_MISSING_NAMES).join(', ')}${suffix}`);
+        }
+      };
+
+      const resurrected = await resurrectOnce();
+      if (!resurrected.ok) {
+        const reason = `pm2 resurrect failed: ${firstLine(resurrected.stderr) || resurrected.code}`;
+        log(`[operator-helper] boot restore: failed: ${reason}`);
+        const record = makeRecord({
+          ...base,
+          action: 'failed',
+          ok: false,
+          reason,
+          missing: expectedNames.slice(0, MAX_BOOT_MISSING_NAMES),
+          attempts,
+        });
+        status.bootRestore = record;
+        writeStatus();
+        return { ...record };
       }
-      log('[operator-helper] boot restore: resurrected');
-      return { action: 'resurrected', reason: 'pm2 resurrect succeeded' };
+      let listing = await jlistOnce();
+      let summary = summarize(listing.names);
+      logOnline(summary.online, expectedCount, summary.missing);
+      if (!listing.ok || summary.online === 0 || summary.online < expectedCount) {
+        const delayMs = deps.bootRetryDelayMs !== undefined ? Number(deps.bootRetryDelayMs) : BOOT_RETRY_DELAY_MS;
+        if (Number.isFinite(delayMs) && delayMs > 0) {
+          await new Promise((resolve) => { setTimeout(resolve, delayMs); });
+        }
+        const retried = await resurrectOnce();
+        if (!retried.ok) {
+          const reason = `pm2 resurrect failed after retry: ${firstLine(retried.stderr) || retried.code}`;
+          log(`[operator-helper] boot restore: failed: ${reason}`);
+          const record = makeRecord({
+            ...base,
+            action: 'failed',
+            ok: false,
+            reason,
+            online: summary.online,
+            missing: summary.missing.slice(0, MAX_BOOT_MISSING_NAMES),
+            attempts,
+          });
+          status.bootRestore = record;
+          writeStatus();
+          return { ...record };
+        }
+        listing = await jlistOnce();
+        summary = summarize(listing.names);
+        logOnline(summary.online, expectedCount, summary.missing, ' (after retry)');
+      }
+      const ok = listing.ok && summary.online > 0 && summary.online >= expectedCount;
+      let reason;
+      if (ok) {
+        reason = summary.online === expectedCount
+          ? 'pm2 resurrect succeeded'
+          : `pm2 resurrect succeeded (${summary.online} of ${expectedCount} apps online)`;
+      } else if (!listing.ok) {
+        reason = `pm2 jlist unreadable: ${listing.error ?? 'no output'}`;
+      } else if (summary.online === 0) {
+        reason = 'pm2 resurrect left 0 apps online';
+      } else {
+        reason = `${summary.online} of ${expectedCount} apps online after retry`;
+      }
+      if (!ok) log(`[operator-helper] boot restore: failed: ${reason}`);
+      const record = makeRecord({
+        ...base,
+        action: ok ? 'resurrected' : 'failed',
+        ok,
+        reason,
+        online: summary.online,
+        missing: summary.missing.slice(0, MAX_BOOT_MISSING_NAMES),
+        attempts,
+      });
+      status.bootRestore = record;
+      writeStatus();
+      return { ...record };
     } catch (err) {
-      return skip(`error: ${err?.message ?? err}`);
+      // An unexpected error means nobody knows whether the apps came back:
+      // report it as a failure so status, the Hub and a notification say so.
+      const reason = `error: ${err?.message ?? err}`;
+      log(`[operator-helper] boot restore: failed: ${reason}`);
+      const record = makeRecord({ action: 'failed', ok: false, reason });
+      status.bootRestore = record;
+      writeStatus();
+      return { ...record };
     }
   };
 
@@ -1404,6 +1878,7 @@ export function createOperatorHelper({ deps = {} } = {}) {
     if (stopping) return;
     stopping = true;
     stepBaseEnvCache = null;
+    resetPm2Context();
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
     if (identityTimer) { clearInterval(identityTimer); identityTimer = null; }
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }

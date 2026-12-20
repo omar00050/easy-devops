@@ -3,6 +3,7 @@ import { useService } from '../../app/ServiceProvider';
 import { InlineAlert } from '../ui/States';
 import { NginxOwnerPanel } from '../nginx/NginxOwnerPanel';
 import { OperatorHelperPanel } from './OperatorHelperPanel';
+import { RebootReadiness } from './RebootReadiness';
 import { ServerFeaturesPanel } from './ServerFeaturesPanel';
 
 function pm2BootLabel(pm2Boot: string | null | undefined): string {
@@ -123,6 +124,8 @@ export function ServiceOperatorStatus({ service }: { service: ServiceStatus | nu
           ))}
         </ul>
       )}
+
+      <RebootReadiness warnings={service.rebootWarnings} />
 
       <OperatorHelperPanel helper={service.operatorHelper} />
 

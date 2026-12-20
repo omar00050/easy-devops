@@ -56,6 +56,7 @@ import { inspect as inspectLock, HEARTBEAT_INTERVAL_MS } from '../daemon/lock.js
 import { requestStop, clearStopRequest, readStopRequest } from '../daemon/stopRequest.js';
 import { inspect as inspectOwner } from '../jobs/owner.js';
 import { probe, invalidate } from '../probeCache.js';
+import { collectRebootInputs, rebootWarnings as computeRebootWarnings } from '../rebootReadiness.js';
 import {
   detectNginxOwner,
   nginxOwnerStatusText,
@@ -2242,6 +2243,9 @@ export const PROBE_KEYS = Object.freeze({
   // The account the service really runs as (1.4.13): own token inside the
   // service, Win32_Service.StartName / sc qc outside it.
   serviceAccount: 'service:serviceAccount',
+  // 1.4.18 reboot readiness inputs: helper status.json, dump.pm2, the PM2 app
+  // list (never starting a daemon), WMIC presence. Cheap files and one jlist.
+  rebootReadiness: 'service:rebootReadiness',
 });
 
 /**
@@ -2281,6 +2285,9 @@ export const PROBE_TTL_MS = Object.freeze({
   // The service account changes only when the service is reinstalled or
   // reconfigured; install/repair/uninstall invalidate probes.
   [PROBE_KEYS.serviceAccount]: 60_000,
+  // Reboot readiness describes things that change only when a user starts or
+  // saves PM2 apps, installs the helper or changes nginx settings.
+  [PROBE_KEYS.rebootReadiness]: 60_000,
 });
 
 /** Drops every cached probe. See the note in core/probeCache.js. */
@@ -2501,6 +2508,28 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     }
   };
 
+  const rebootInputsProbe = async () => {
+    const injected = {
+      ...(deps.rebootReadinessDeps && typeof deps.rebootReadinessDeps === 'object' ? deps.rebootReadinessDeps : {}),
+      ...(deps.rebootDeps && typeof deps.rebootDeps === 'object' ? deps.rebootDeps : {}),
+    };
+    const serverMode = typeof deps.isServerMode === 'function'
+      ? Boolean(deps.isServerMode())
+      : (typeof deps.isServerMode === 'boolean'
+        ? deps.isServerMode
+        : (cheapMech.mode === MODES.SERVER || out.serverMode === true));
+    return collectRebootInputs({
+      deps: {
+        dataDir,
+        isWindows: deps.isWindows ?? isWindows,
+        serverMode,
+        config,
+        serviceState: recorded,
+        ...injected,
+      },
+    });
+  };
+
   const nginxOwnerProbe = async () => {
     const windows = deps.isWindows ?? isWindows;
     if (!windows) return { supported: false };
@@ -2619,6 +2648,7 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     operatorHelperRead,
     nginxOwnerRead,
     serviceAccountRead,
+    rebootInputsRead,
   ] = await Promise.all([
     read(PROBE_KEYS.manager, managerProducer(cheapMech)),
     read(PROBE_KEYS.registration, registrationProbe),
@@ -2628,6 +2658,7 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     read(PROBE_KEYS.operatorHelper, operatorHelperProbe),
     read(PROBE_KEYS.nginxOwner, nginxOwnerProbe),
     read(PROBE_KEYS.serviceAccount, serviceAccountProbe),
+    read(PROBE_KEYS.rebootReadiness, rebootInputsProbe),
   ]);
 
   // Fold what the live probes learned into the synchronous facts, then decide
@@ -2684,6 +2715,55 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
     configuredAccount: null,
     differsFromConfigured: false,
   };
+
+  // 1.4.18: what will not come back after a reboot without sign-in. The
+  // expensive inputs come from the cached probe above; bootChecks is a cheap
+  // fresh database read so a newly recorded failure shows immediately.
+  try {
+    out.bootChecks = dbGet('boot-checks') ?? null;
+  } catch {
+    out.bootChecks = null;
+  }
+  const rebootFacts = rebootInputsRead.value && typeof rebootInputsRead.value === 'object'
+    ? rebootInputsRead.value
+    : null;
+  if (rebootFacts) {
+    let domainsCount = 0;
+    try {
+      const rawDomains = dbGet('domains');
+      if (Array.isArray(rawDomains)) domainsCount = rawDomains.length;
+    } catch { /* keep 0 */ }
+    const serverMode = typeof deps.isServerMode === 'function'
+      ? Boolean(deps.isServerMode())
+      : (typeof deps.isServerMode === 'boolean' ? deps.isServerMode : mech.mode === MODES.SERVER);
+    const injected = {
+      ...(deps.rebootReadinessDeps && typeof deps.rebootReadinessDeps === 'object' ? deps.rebootReadinessDeps : {}),
+      ...(deps.rebootDeps && typeof deps.rebootDeps === 'object' ? deps.rebootDeps : {}),
+    };
+    const factNginx = rebootFacts.nginx && typeof rebootFacts.nginx === 'object' ? rebootFacts.nginx : {};
+    const ownerNginx = out.nginxOwner && typeof out.nginxOwner === 'object' ? out.nginxOwner : {};
+    const nginx = { ...factNginx, ...ownerNginx };
+    if (typeof nginx.installed !== 'boolean') nginx.installed = factNginx.installed === true;
+    const rebootDeps = {
+      dataDir,
+      isWindows: deps.isWindows ?? isWindows,
+      serverMode,
+      config,
+      serviceState: recorded,
+      domainsCount,
+      ...rebootFacts,
+      nginx,
+      bootChecks: out.bootChecks,
+      helperInstalled: out.operatorHelper?.installed,
+      helperRunning: out.operatorHelper?.running,
+      serviceConnected: out.operatorHelper?.serviceConnected,
+      ...injected,
+    };
+    out.rebootWarnings = await computeRebootWarnings({ deps: rebootDeps });
+  } else {
+    out.rebootWarnings = [];
+  }
+
   if (out.nginxOwner?.supported !== false
     && out.nginxOwner?.running === true
     && out.nginxOwner?.owner !== 'service'
@@ -2850,14 +2930,18 @@ export async function status({ cache = false, coldWaitMs, deps = {} } = {}) {
       legacyRead.ageMs ?? 0,
       operatorHelperRead.ageMs ?? 0,
       nginxOwnerRead.ageMs ?? 0,
+      serviceAccountRead.ageMs ?? 0,
+      rebootInputsRead.ageMs ?? 0,
     ),
     fresh: manager.fresh && registrationRead.fresh && editionRead.fresh
-      && runtimeRead.fresh && legacyRead.fresh && operatorHelperRead.fresh && nginxOwnerRead.fresh,
+      && runtimeRead.fresh && legacyRead.fresh && operatorHelperRead.fresh && nginxOwnerRead.fresh
+      && serviceAccountRead.fresh && rebootInputsRead.fresh,
     pending: manager.pending || registrationRead.pending || editionRead.pending
-      || runtimeRead.pending || legacyRead.pending || operatorHelperRead.pending || nginxOwnerRead.pending,
+      || runtimeRead.pending || legacyRead.pending || operatorHelperRead.pending || nginxOwnerRead.pending
+      || serviceAccountRead.pending || rebootInputsRead.pending,
     refreshing: manager.refreshing || registrationRead.refreshing || editionRead.refreshing
       || runtimeRead.refreshing || legacyRead.refreshing || operatorHelperRead.refreshing
-      || nginxOwnerRead.refreshing,
+      || nginxOwnerRead.refreshing || serviceAccountRead.refreshing || rebootInputsRead.refreshing,
   };
 
   if (out.service.crashLooping) {

@@ -151,6 +151,34 @@ function warningLines(warnings) {
   return lines;
 }
 
+/**
+ * The "After a reboot without sign-in" block (1.4.18) as plain lines.
+ * Exported so suites can assert the exact text without a terminal.
+ *
+ * @param {Array<{ code?: string, severity?: string, message?: string, fix?: string }>} warnings
+ * @returns {string[]}
+ */
+export function rebootReadinessLines(warnings) {
+  const list = Array.isArray(warnings)
+    ? warnings.filter((warning) => warning && typeof warning === 'object')
+    : [];
+  if (list.length === 0) {
+    return ['  Reboot check: nothing found that would stay down after a reboot.'];
+  }
+  const lines = ['  After a reboot without sign-in:'];
+  for (const warning of list) {
+    const marker = warning.severity === 'info' ? 'i' : '!';
+    lines.push(`  ${marker} ${String(warning.message ?? '').trim()}`);
+    if (typeof warning.fix === 'string' && warning.fix.trim()) {
+      lines.push(`    Fix: ${warning.fix.trim()}`);
+    }
+  }
+  return lines;
+}
+
+export const renderRebootReadiness = rebootReadinessLines;
+export const renderRebootWarnings = rebootReadinessLines;
+
 // ─── status ───────────────────────────────────────────────────────────────────
 
 /**
@@ -515,6 +543,10 @@ export function buildStatusLines(s = {}, {
     }
   }
 
+  // 1.4.18: what will not come back after a reboot without sign-in.
+  lines.push('');
+  lines.push(...rebootReadinessLines(s.rebootWarnings));
+
   // One install line, then the live-read warnings, then the data-location
   // warning. All three are separate facts and none repeats another.
   if (view.installLine) lines.push(...warningLines([view.installLine]));
@@ -582,6 +614,15 @@ async function enrichStatusFields(s) {
         },
       };
     } catch { /* the owner line is optional information */ }
+  }
+  if (!Array.isArray(next.rebootWarnings)) {
+    try {
+      const mod = await import('../../core/rebootReadiness.js');
+      const warnings = await mod.rebootWarnings({});
+      next = { ...next, rebootWarnings: Array.isArray(warnings) ? warnings : [] };
+    } catch {
+      next = { ...next, rebootWarnings: [] };
+    }
   }
   return next;
 }

@@ -108,6 +108,9 @@ const DEFAULTS = {
     // not running; it only applies while `nginxManagedByService` is on.
     nginxManagedByService: false,
     nginxStartWithService: false,
+    // 1.4.18: the one-time "turn nginx on at boot" decision made by the daemon
+    // in Windows Server mode. null means it has not been decided yet.
+    nginxBootStartDecision: null,
     os: 'linux',
   },
   win32: {
@@ -147,6 +150,9 @@ const DEFAULTS = {
     // not running; it only applies while `nginxManagedByService` is on.
     nginxManagedByService: false,
     nginxStartWithService: false,
+    // 1.4.18: the one-time "turn nginx on at boot" decision made by the daemon
+    // in Windows Server mode. null means it has not been decided yet.
+    nginxBootStartDecision: null,
     os: 'win32',
   },
 };

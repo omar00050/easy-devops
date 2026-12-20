@@ -272,6 +272,11 @@ export interface Certificate {
   } | null;
   /** Last automatic renewal attempt (1.4.10). */
   renewal?: CertificateRenewal | null;
+  /**
+   * 1.4.18: "last attempt failed on <date>: <reason>" for a certificate that is
+   * not due — a note, not FAILING. Absent on older backends.
+   */
+  lastFailureNote?: string | null;
   /** The certificate nginx actually serves for the domain (1.4.10). */
   served?: CertificateServed | null;
   /** D.4: settings-vs-file status for the domain using this certificate. */
@@ -921,6 +926,37 @@ export interface OperatorHelperLogs {
   note?: string;
 }
 
+/** 1.4.18: one reboot readiness warning from GET /api/service. */
+export type RebootWarningSeverity = 'danger' | 'warning' | 'info';
+
+export interface RebootWarning {
+  code: string;
+  severity: RebootWarningSeverity;
+  message: string;
+  fix: string;
+}
+
+/** 1.4.18: a recorded boot-verification result (pm2 or nginx). */
+export interface BootCheckRecord {
+  at?: string;
+  final?: boolean;
+  action?: string;
+  ok?: boolean;
+  reason?: string | null;
+  error?: string | null;
+  message?: string | null;
+  expected?: number;
+  online?: number;
+  missing?: string[];
+  [key: string]: unknown;
+}
+
+export interface BootChecks {
+  pm2?: BootCheckRecord | null;
+  nginx?: BootCheckRecord | null;
+  [key: string]: unknown;
+}
+
 export interface ServiceStatus {
   pm2: Pm2Info;
   dev: boolean;
@@ -938,6 +974,9 @@ export interface ServiceStatus {
   operatorHelper?: ServiceOperatorHelper | null;
   nginxOwner?: NginxOwner | null;
   pendingNginxApply?: PendingApply | null;
+  /** 1.4.18 additions; absent on older servers. */
+  rebootWarnings?: RebootWarning[] | null;
+  bootChecks?: BootChecks | null;
 }
 
 export type ServiceAction = 'start' | 'stop' | 'restart';

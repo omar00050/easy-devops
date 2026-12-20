@@ -656,6 +656,15 @@ async function main() {
       exec: overrides.exec ?? defaultExec,
       heartbeatMs: overrides.heartbeatMs ?? 0,
       isServerMode: () => false,
+      // 1.4.18: every pm2 command uses the operator environment/PM2_HOME and
+      // checks the daemon pipe; keep these fixtures deterministic.
+      pm2PipeExists: true,
+      stepBaseEnv: {
+        PM2_HOME: path.join(dataDir, 'pm2-home'),
+        USERPROFILE: path.join(dataDir, 'operator-home'),
+        Path: '',
+        PATH: '',
+      },
       ...(overrides.deps ?? {}),
     };
     if (overrides.operator) deps.operator = overrides.operator;
@@ -855,7 +864,7 @@ async function main() {
     const ctx = await makeHelper({
       name: 'info',
       whereResult: { success: true, stdout: 'C:\\Tools\\pm2.exe\r\n', stderr: '', exitCode: 0 },
-      deps: { home, pm2HomeDir: pm2Home, user: 'op-user' },
+      deps: { home, pm2HomeDir: pm2Home, pm2PipeExists: false, user: 'op-user' },
     });
     await authService(ctx, { connId: 1 });
     const beforeInfoCommands = ctx.execCalls.filter((c) => c.file !== 'where.exe').length;
@@ -949,9 +958,25 @@ async function main() {
     fs.mkdirSync(pm2Home, { recursive: true });
     fs.writeFileSync(path.join(pm2Home, 'dump.pm2'), '["app"]');
     const calls = [];
-    const fakeExec = async (file, args) => {
+    const fakeExec = async (file, args = [], options = {}) => {
+      if (typeof options.input === 'string') {
+        const payload = JSON.parse(options.input);
+        calls.push({ file: payload.file, args: [...payload.args] });
+        if (payload.args[1] === 'jlist' && typeof options.onData === 'function') {
+          options.onData(JSON.stringify([{ name: 'app', pm2_env: { status: 'online' } }]), 'stdout');
+        }
+        return { success: true, stdout: '', stderr: '', exitCode: 0 };
+      }
       calls.push({ file, args: [...args] });
       if (file === 'where.exe') return { success: true, stdout: `${defaultWherePath}\r\n`, stderr: '', exitCode: 0 };
+      if (args[args.length - 1] === 'jlist') {
+        return {
+          success: true,
+          stdout: JSON.stringify([{ name: 'app', pm2_env: { status: 'online' } }]),
+          stderr: '',
+          exitCode: 0,
+        };
+      }
       return { success: true, stdout: '', stderr: '', exitCode: 0 };
     };
     let gateOptions = null;
@@ -964,20 +989,24 @@ async function main() {
         bootStartGate: (opts) => { gateOptions = opts; return { firstStart: true, reason: 'first start' }; },
         home,
         pm2HomeDir: pm2Home,
+        pm2PipeExists: false,
         user: 'op',
         now: () => 1_800_000_000_000,
       },
     });
-    await ctx.helper.bootRestorePromise;
+    const bootResult = await ctx.helper.bootRestorePromise;
     const commandCalls = calls.filter((c) => c.file !== 'where.exe');
-    check('boot restore records the shared gate marker path and runs pm2 resurrect then pm2 save',
-      gateOptions?.markerFile === path.join(ctx.dataDir, 'pm2-boot-marker.json')
+    check('boot restore uses the helper marker, runs pm2 resurrect then jlist (no save) and verifies online apps',
+      gateOptions?.markerFile === path.join(ctx.dataDir, 'operator-helper', 'pm2-boot-marker.json')
       && gateOptions?.fsApi === fs
       && commandCalls.length === 2
       && commandCalls[0].file === process.execPath
       && JSON.stringify(commandCalls[0].args) === JSON.stringify([derivedPm2Js, 'resurrect'])
-      && JSON.stringify(commandCalls[1].args) === JSON.stringify([derivedPm2Js, 'save'])
-      && readLog(ctx.paths).includes('[operator-helper] boot restore: resurrected'));
+      && JSON.stringify(commandCalls[1].args) === JSON.stringify([derivedPm2Js, 'jlist'])
+      && !commandCalls.some((c) => c.args.includes('save'))
+      && readLog(ctx.paths).includes('boot restore: 1 of 1 apps online')
+      && bootResult?.action === 'resurrected' && bootResult?.ok === true,
+      JSON.stringify({ commands: commandCalls.map((c) => c.args), result: bootResult }));
     await ctx.helper.stop();
   }
 
@@ -1001,14 +1030,17 @@ async function main() {
         bootStartGate: () => ({ firstStart: true, reason: 'first start' }),
         home,
         pm2HomeDir: pm2Home,
+        pm2PipeExists: false,
       },
     });
     await ctx.helper.bootRestorePromise;
     const logText = readLog(ctx.paths);
     check('boot restore skips with one line when the PM2 daemon is already running',
       !calls.some((c) => c.file !== 'where.exe')
-      && (logText.match(/boot restore: skipped/g) ?? []).length === 1
-      && logText.includes('already running'));
+      && (logText.match(/boot restore: skipped because/g) ?? []).length === 1
+      && logText.includes('already running')
+      && logText.includes('boot restore: first start since boot=yes'),
+      logText.slice(-400));
     await ctx.helper.stop();
   }
 
@@ -1019,33 +1051,38 @@ async function main() {
       deps: {
         exec: async (file, args) => {
           calls.push({ file, args: [...args] });
+          if (file === 'where.exe') return { success: true, stdout: `${defaultWherePath}\r\n`, stderr: '', exitCode: 0 };
           return { success: true, stdout: '', stderr: '', exitCode: 0 };
         },
         isServerMode: () => true,
         bootRestoreEnabled: () => true,
+        pm2PipeExists: false,
         bootStartGate: () => ({ firstStart: false, reason: 'could not record this boot (EACCES)' }),
       },
     });
     await ctx.helper.bootRestorePromise;
     check('boot restore does not run when the first-start marker cannot be recorded, and says why once',
-      calls.length === 0
-      && (readLog(ctx.paths).match(/boot restore: skipped/g) ?? []).length === 1
+      !calls.some((c) => c.file !== 'where.exe')
+      && (readLog(ctx.paths).match(/boot restore: skipped because/g) ?? []).length === 1
       && readLog(ctx.paths).includes('could not record this boot'));
     await ctx.helper.stop();
   }
 
   {
+    let gateCalled = false;
     const ctx = await makeHelper({
       name: 'boot-disabled',
       deps: {
         isServerMode: () => true,
         bootRestoreEnabled: () => false,
-        bootStartGate: () => { throw new Error('gate should not be called when disabled'); },
+        pm2PipeExists: false,
+        bootStartGate: () => { gateCalled = true; return { firstStart: true, reason: 'first start' }; },
       },
     });
     await ctx.helper.bootRestorePromise;
-    check('boot restore skipped in one line when the setting is off',
-      (readLog(ctx.paths).match(/boot restore: skipped/g) ?? []).length === 1
+    check('boot restore records the boot through the gate and skips in one line when the setting is off',
+      gateCalled === true
+      && (readLog(ctx.paths).match(/boot restore: skipped because/g) ?? []).length === 1
       && readLog(ctx.paths).includes('turned off'));
     await ctx.helper.stop();
   }
