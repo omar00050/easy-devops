@@ -1983,7 +1983,9 @@ export async function prepareProtectedDir({
 //
 // The recorded operator gets Modify, inherited, on each folder: ONE directory-
 // level grant. Never `/T`, never `/reset`, never `/inheritance:r`, never a
-// `/remove`. Inheritance carries it to the children. Private-key folders are
+// `/remove`. Inheritance carries it to the children. (1.4.19: the one approved
+// exception, removing Users' and Authenticated Users' INHERITED write after
+// this grant, lives in nginxDirAcl.js and nowhere else.) Private-key folders are
 // protected (no inheritance) and get the operator from key-permissions.ps1
 // instead, through repairPrivateKeys().
 //

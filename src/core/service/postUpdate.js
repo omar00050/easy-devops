@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 import { copyRuntime, verifyNativeModules } from './runtime.js';
 import { codeRootNextStep, protectServiceFiles, grantOperatorConfigDirsFromState } from './operator.js';
+import { secureNginxDirsFromState } from './nginxDirAcl.js';
 import { binDir, refreshServiceDefinition } from './windowsService.js';
 import { recoverInterruptedUpdate } from './updateTransaction.js';
 import { clearStopRequest, readStopRequest, stopRequestPath } from '../daemon/stopRequest.js';
@@ -303,6 +304,8 @@ async function applyPostUpdateCore({
     // SSL folders and keys here. Neither step can fail the update: the outcome
     // is logged and recorded, and `ezz service repair` retries it.
     const operatorConfigAccess = await (deps.grantOperatorConfigDirsFromState ?? grantOperatorConfigDirsFromState)({ log });
+    // 1.4.19: then Users' inherited write on those folders (never fails the update).
+    const nginxDirAcl = await (deps.secureNginxDirsFromState ?? secureNginxDirsFromState)({ log });
     let keyAccess = { ok: true, reason: null };
     try {
       const sslDir = deps.sslDir !== undefined ? deps.sslDir : (await import('../config.js')).loadConfig().sslDir;
@@ -344,6 +347,7 @@ async function applyPostUpdateCore({
       version,
       runtime: { version: native.version, abi: native.abi },
       operatorConfigAccess,
+      ...(nginxDirAcl ? { nginxDirAcl } : {}),
       keyAccess,
       operatorHelper,
     };

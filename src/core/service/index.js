@@ -76,6 +76,7 @@ import * as dataDirModule from './dataDir.js';
 import { enableServerMode, disableServerMode, describeOriginal } from './dataDir.js';
 import { linkRuntime, inspectRuntime, runtimeNodePath } from './runtime.js';
 import { resolveOperator, restoreOperatorDataAccess, grantOperatorConfigDirsFromState } from './operator.js';
+import { secureNginxDirsFromState } from './nginxDirAcl.js';
 import {
   checkDrift,
   compareVersions,
@@ -1587,8 +1588,12 @@ async function installWindowsServer({
   // 1.4.10 G.1: the operator's access to the nginx and SSL folders. After the
   // record above (it reads the operator from it); never fails the install.
   let operatorConfigAccess = null;
+  let nginxDirAcl = null;
   if (installed.ok) {
     operatorConfigAccess = await (deps.grantOperatorConfigDirsFromState ?? grantOperatorConfigDirsFromState)({ log });
+    // 1.4.19: after the operator's own grant, never before (it would lock a
+    // non-elevated operator out). Never fails the install; recorded for status.
+    nginxDirAcl = await (deps.secureNginxDirsFromState ?? secureNginxDirsFromState)({ log });
   }
 
   if (!installed.ok) {
@@ -1642,6 +1647,7 @@ async function installWindowsServer({
         detail: 'The service is started and still initialising; check with ezz service status in a minute.',
         legacy: legacyResult,
         operatorConfigAccess,
+        ...(nginxDirAcl ? { nginxDirAcl } : {}),
       };
     }
 
@@ -1663,6 +1669,7 @@ async function installWindowsServer({
   return {
     ok: true,
     operatorConfigAccess,
+    ...(nginxDirAcl ? { nginxDirAcl } : {}),
     mechanism: 'winsw',
     mode: MODES.SERVER,
     dataDir,
@@ -3151,9 +3158,13 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
 
   async function finish(result, mechanism) {
     let operatorConfigAccess;
+    let nginxDirAcl = null;
     if (result.ok && mechanism === 'winsw') {
       // 1.4.10 G.1: never fails the repair; the outcome is recorded for status.
       operatorConfigAccess = await (deps.grantOperatorConfigDirsFromState ?? grantOperatorConfigDirsFromState)({ log });
+      // 1.4.19: Users' inherited write on the nginx and SSL folders, after the
+      // operator's own grant. Never fails the repair; recorded for status.
+      nginxDirAcl = await (deps.secureNginxDirsFromState ?? secureNginxDirsFromState)({ log });
     }
     if (result.ok) {
       try {
@@ -3217,6 +3228,7 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
     }
     const extras = {
       ...(operatorConfigAccess ? { operatorConfigAccess } : {}),
+      ...(nginxDirAcl ? { nginxDirAcl } : {}),
       ...(operatorHelper ? { operatorHelper } : {}),
       ...(certPathMigration ? { certPathMigration } : {}),
     };

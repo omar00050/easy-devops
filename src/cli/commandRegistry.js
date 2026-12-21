@@ -36,7 +36,7 @@ export const COMMAND_ACTIONS = Object.freeze({
   ssl: list(['list', 'issue', 'renew', 'delete', 'unmanaged', 'take-over']),
   nginx: list([
     'status', 'start', 'stop', 'restart', 'reload', 'test', 'reject-unknown',
-    'config', 'conflicts', 'owner-fix', 'startup-cleanup',
+    'config', 'conflicts', 'owner-fix', 'startup-cleanup', 'secure-dir',
   ]),
   deploy: list(['list', 'create', 'run', 'rollback', 'logs', 'status']),
   processes: list(['list', 'start', 'stop', 'restart', 'logs', 'boot-restore']),
@@ -109,6 +109,7 @@ export const COMMAND_FLAGS = Object.freeze({
     conflicts: list(['confirm', 'json']),
     'owner-fix': list(['confirm', 'json']),
     'startup-cleanup': list(['confirm', 'json']),
+    'secure-dir': list(['confirm', 'json']),
   }),
   deploy: Object.freeze({
     '': list(['json']),

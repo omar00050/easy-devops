@@ -7,6 +7,49 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.19] — 2026-12-21
+
+**Security: ordinary local users can no longer change the nginx and SSL folders on Windows.** Easy DevOps creates `C:\nginx` and the SSL folder under the drive root, so they inherited its permissions: on a default Windows client, Authenticated Users get Modify on new folders there, and on Windows Server, Users can create files and folders in them. Any signed-in local account could replace `nginx.exe`, put a DLL next to it or add an included `.conf`. Since 1.4.18 the service starts nginx at boot as SYSTEM, so that was a way to get SYSTEM rights. Found by the 1.5.0 Windows Server study (measured on a default `C:\`). This focused release removes that inherited write access and changes nothing else. Linux has no change.
+
+### Security
+
+- **Inherited write for Users / Authenticated Users is removed from the configured nginx and SSL folders.** This happens automatically during `ezz service repair`, the post-update step of `ezz update` and `ezz service install` (Windows Server mode), and by hand with `ezz nginx secure-dir --confirm` (any Windows mode). The order is fixed:
+  1. Your account gets its own inherited Modify grant first (the existing 1.4.10 step), so you keep access to your nginx logs and configs from a normal window.
+  2. `icacls <dir> /save /T` writes the current permissions to `<data dir>\acl-backups\`.
+  3. `/inheritance:d` copies the inherited entries.
+  4. `/remove:g` runs for only those two groups, and they get read and execute back.
+  5. Everything is read back by SID, so the result is the same on any Windows language.
+  
+  Any failure restores the saved permissions automatically. If the restore itself fails, the exact `icacls … /restore` command is printed. SYSTEM, Administrators, your account and the service account are never touched, and nothing uses `/reset` or `/inheritance:r`. Windows applies the corrected folder permissions to everything inside it. This is the one approved exception to the 1.4.10 rule "never `/remove`" on these folders.
+- **Reported, never changed:**
+  - an explicit write grant for Users that someone set on purpose (on the folder or inside it);
+  - a file or folder inside that another account owns (an owner can give itself access back).
+  
+  Status lists them for a review by hand.
+- **`ezz nginx secure-dir`** without `--confirm` is a read-only check: it says what it would change and exits 1 when something needs fixing. With `--confirm` it needs an Administrator PowerShell (it offers to relaunch elevated).
+- **`ezz service status`** (Windows Server) shows a new line: `nginx folder permissions: ok`, or what is still open and the command that fixes it. The result is recorded as `service-state.nginxDirAcl`.
+
+### Version
+
+1.4.19 is set in `package.json`, `package-lock.json` (top-level fields only), the `pipe-host.ps1` stamp, the upgrade proof target and this changelog.
+
+### Upgrading from 1.4.18
+
+From an **Administrator PowerShell** on the Windows Server:
+
+```powershell
+cd C:\
+npm i -g easy-devops@1.4.19
+ezz service repair
+ezz service status
+```
+
+`ezz service status` should show `nginx folder permissions: ok (secured C:\nginx, …)`. On Windows Personal mode, run `ezz nginx secure-dir` to check, and `ezz nginx secure-dir --confirm` from an Administrator PowerShell to fix.
+
+To undo the permission change for one folder, run the `icacls "<parent>" /restore "<backup>"` command shown with the backup path.
+
+To roll back the package: `npm i -g easy-devops@1.4.18`, then `ezz service repair`. Rolling back does not put the old permissions back.
+
 ## [1.4.18] — 2026-12-20
 
 **Sites come back after a Windows Server reboot without sign-in: the operator helper runs PM2 in the operator's own PM2 home with the operator's Node, verifies that every saved app is online, nginx starts at boot by default in Server mode, and `ezz service status` warns about anything that would stay down.** On a real Windows Server 2025 with 1.4.17 (service as LocalSystem, helper "running, service connected", 20 PM2 apps online, `dump.pm2` in `C:\Users\Administrator\.pm2`), a reboot left all sites down for about 4 hours with nobody signed in: the helper ran `pm2 resurrect` without the operator's `PM2_HOME`, so PM2 looked in another home, reported a missing dump as success, and logged `boot restore: resurrected`; nginx was not started at boot and nothing was logged; `pm2.log` grew to ~3 million lines of `spawn wmic ENOENT`. 1.4.18 fixes the helper's PM2 execution and boot verification, makes "Start nginx with the service" effective on its own and on by default once in Server mode, adds reboot-readiness warnings, reports runtime-folder holders during repair instead of killing them, and stops showing a stale renewal failure as FAILING. Linux and Windows Personal change only in PM2 boot verification and the stale-SSL note.

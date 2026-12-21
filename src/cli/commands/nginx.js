@@ -3,7 +3,7 @@
  *
  * `ezz nginx status | start | stop | restart | reload | test |
  *  reject-unknown on|off | owner-fix [--confirm] |
- *  startup-cleanup [--confirm] | conflicts [resolve <name> <file> [--confirm]]`
+ *  startup-cleanup [--confirm] | secure-dir [--confirm] | conflicts [resolve <name> <file> [--confirm]]`
  * plus the config-backup pair `ezz nginx config backups <file>` and
  * `ezz nginx config restore <file> <id>`.
  *
@@ -632,6 +632,99 @@ async function ownerFix(opts, d, io) {
   }, lines).code;
 }
 
+// ─── secure-dir (1.4.19) ────────────────────────────────────────────────────
+
+/**
+ * `ezz nginx secure-dir [--confirm]`: ordinary users' inherited write access
+ * to the nginx and SSL folders (core/service/nginxDirAcl.js). Without
+ * --confirm it only reads and reports. With --confirm it needs an
+ * Administrator PowerShell: the operator gets its own Modify grant first
+ * (1.4.10 G.1), then Users / Authenticated Users lose inherited write, with a
+ * saved ACL and an automatic restore on any failure.
+ */
+async function secureDir(opts, d, io) {
+  const deps = opts.deps ?? {};
+  const flags = opts.flags ?? new Set();
+  const confirm = hasFlag(flags, 'confirm');
+  const command = 'ezz nginx secure-dir --confirm';
+  const acl = deps.nginxDirAcl ?? await import('../../core/service/nginxDirAcl.js');
+  if (!(deps.isWindows ?? acl.isSupported())) {
+    return emit(io, 0, { ok: true, action: 'secure-dir', supported: false },
+      ['Not needed here: on Linux the nginx folders are owned by root and the package manager.']);
+  }
+  const operatorMod = deps.operatorModule ?? await import('../../core/service/operator.js');
+  const { loadConfig } = deps.config ?? await import('../../core/config.js');
+  const db = deps.db ?? await import('../../core/db.js');
+  const isElevated = deps.isElevated
+    ?? (async () => (await import('../../core/service/windowsService.js')).isElevated());
+
+  const config = loadConfig();
+  const recorded = (() => { try { return db.dbGet('service-state') ?? {}; } catch { return {}; } })();
+  let operator = operatorMod.isAccountSid(recorded.operator?.sid) ? recorded.operator : null;
+  if (!operator) {
+    try { operator = await operatorMod.resolveOperator(); } catch { operator = null; }
+  }
+
+  if (confirm && (await isElevated()) !== true) {
+    const handled = await handleElevation({ needsElevation: true }, {
+      command,
+      args: ['nginx', 'secure-dir', '--confirm'],
+      what: 'Removing ordinary users\' write access to the nginx and SSL folders',
+      action: 'secure-dir',
+      opts, d, io, deps,
+    });
+    // The elevated copy did the work and printed its own report.
+    return handled.code ?? 0;
+  }
+
+  const lines = [];
+  if (confirm) {
+    if (!operator) {
+      return fail(io, 'Could not tell which account is yours, so nothing was changed.', {
+        action: 'secure-dir', code: 'no_operator',
+      }).code;
+    }
+    const grant = await operatorMod.grantOperatorConfigDirs({
+      operator, nginxDir: config.nginxDir ?? null, sslDir: config.sslDir ?? null, log: (l) => lines.push(l),
+    });
+    for (const g of grant.dirs ?? []) {
+      if (g.status === 'failed') lines.push(`  ${g.dir}: your account's own grant failed — ${g.reason}`);
+    }
+  }
+
+  const outcome = await acl.secureNginxDirs({
+    nginxDir: config.nginxDir ?? null,
+    sslDir: config.sslDir ?? null,
+    operatorSid: operator?.sid ?? null,
+    confirm,
+    backupDir: acl.backupDirFor(),
+    isElevated,
+    log: (l) => lines.push(l),
+  });
+  const summary = acl.summarizeOutcome(outcome);
+  if (confirm) {
+    try {
+      const latest = db.dbGet('service-state') ?? {};
+      db.dbSet('service-state', { ...latest, nginxDirAcl: summary });
+    } catch { /* the report below stands */ }
+    if (outcome.ok) recordAction(deps, 'nginx.secure-dir', null);
+  }
+
+  for (const line of acl.outcomeLines(outcome)) if (!lines.includes(line)) lines.push(line);
+  const wouldFix = (outcome.dirs ?? []).some((x) => x.status === 'would-fix');
+  if (!confirm && wouldFix) {
+    lines.push('', `To fix it, run this from an Administrator PowerShell: ${command}`);
+  } else if (!outcome.ok && outcome.fix && confirm) {
+    lines.push(outcome.fix);
+  }
+  const payload = { ...summary, action: 'secure-dir', dryRun: !confirm };
+  const code = outcome.ok ? 0 : 1;
+  return emit(io, code, payload, [
+    confirm ? 'nginx and SSL folder permissions:' : 'nginx and SSL folder permissions (dry run, nothing changed):',
+    ...lines,
+  ]);
+}
+
 // ─── startup-cleanup ────────────────────────────────────────────────────────
 
 function entryLabel(entry) {
@@ -979,7 +1072,7 @@ export async function nginxCommand(action, args = [], opts = {}) {
   const valid = COMMAND_ACTIONS.nginx;
   if (!valid.includes(action)) {
     return fail(io, `Unknown nginx action: ${action}`, {}, [
-      'Available: status, start, stop, restart, reload, test, reject-unknown on|off, config backups|restore, conflicts [resolve <name> <file>], owner-fix, startup-cleanup',
+      'Available: status, start, stop, restart, reload, test, reject-unknown on|off, config backups|restore, conflicts [resolve <name> <file>], owner-fix, startup-cleanup, secure-dir',
     ]).code;
   }
 
@@ -1019,6 +1112,7 @@ export async function nginxCommand(action, args = [], opts = {}) {
     }
     if (action === 'owner-fix') return await ownerFix({ ...opts, flags, deps: opts.deps ?? {} }, d, io);
     if (action === 'startup-cleanup') return await startupCleanup({ ...opts, flags, deps: opts.deps ?? {} }, d, io);
+    if (action === 'secure-dir') return await secureDir({ ...opts, flags, deps: opts.deps ?? {} }, d, io);
     if (action === 'conflicts') return await conflictsCommand(args, { ...opts, flags, deps: opts.deps ?? {} }, d, io);
     return 1;
   } catch (error) {

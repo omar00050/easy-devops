@@ -346,6 +346,7 @@ export function buildStatusLines(s = {}, {
   operatorConfigAccess = undefined,
   failingRenewals = undefined,
   pm2Boot = undefined,
+  nginxDirAcl = undefined,
 } = {}) {
   const view = statusView(s);
   const lines = [];
@@ -357,6 +358,9 @@ export function buildStatusLines(s = {}, {
   const failing = failingRenewals !== undefined
     ? failingRenewals
     : (s.failingRenewals ?? null);
+  const dirAcl = nginxDirAcl !== undefined
+    ? nginxDirAcl
+    : (s.nginxDirAcl ?? recorded?.nginxDirAcl ?? null);
   const bootMechanism = pm2Boot !== undefined
     ? pm2Boot
     : (s.pm2Boot ?? recorded?.pm2Boot ?? null);
@@ -464,6 +468,13 @@ export function buildStatusLines(s = {}, {
       const fix = opAccess.fix ?? 'Run ezz service repair from an Administrator PowerShell.';
       if (fix) lines.push(`    ${fix}`);
     }
+  }
+
+  // 1.4.19: can ordinary users change the nginx and SSL folders?
+  // (service-state.nginxDirAcl, written by repair, update, install and
+  // `ezz nginx secure-dir --confirm`).
+  if (view.windowsServer && dirAcl) {
+    lines.push(...nginxDirAclLines(dirAcl));
   }
 
   // G.7: failed automatic certificate renewals show with or without a channel.
@@ -703,10 +714,39 @@ export async function showStatus({ json = false, deps = {} } = {}) {
     operatorConfigAccess: recordedState?.operatorConfigAccess ?? s?.operatorConfigAccess ?? null,
     failingRenewals,
     pm2Boot: recordedState?.pm2Boot ?? null,
+    nginxDirAcl: recordedState?.nginxDirAcl ?? null,
   })) console.log(line);
 
   console.log();
   return 0;
+}
+
+/**
+ * The status lines for service-state.nginxDirAcl (1.4.19).
+ *
+ * @param {{ ok: boolean, dirs?: Array, fix?: string|null, reason?: string, at?: string }} record
+ * @returns {string[]}
+ */
+export function nginxDirAclLines(record) {
+  if (!record || typeof record !== 'object') return [];
+  const dirs = Array.isArray(record.dirs) ? record.dirs : [];
+  if (record.ok === true) {
+    const secured = dirs.filter((d) => d?.status === 'secured').map((d) => d.dir);
+    return [`  nginx folder permissions: ok${secured.length ? ` (secured ${secured.join(', ')})` : ''}`];
+  }
+  const bad = dirs.filter((d) => d && !['secured', 'already', 'missing'].includes(d.status));
+  const detail = bad.length
+    ? bad.map((d) => `${d.dir}: ${d.status === 'review' ? 'needs a review by hand' : (d.reason ?? d.status)}`).join('; ')
+    : (record.reason ?? 'unknown reason');
+  const lines = [`  nginx folder permissions: ${chalk.yellow('ordinary users may be able to change them')} — ${detail}`];
+  for (const d of bad) {
+    for (const r of Array.isArray(d.review) ? d.review.slice(0, 3) : []) {
+      lines.push(`    review: ${r.path} — ${r.name ?? r.sid}: ${r.why}`);
+    }
+    if (d.restored === false && d.backup) lines.push(`    previous permissions saved to ${d.backup}`);
+  }
+  lines.push(`    ${record.fix ?? 'Run ezz nginx secure-dir --confirm from an Administrator PowerShell.'}`);
+  return lines;
 }
 
 function describeBoot(enabled) {
