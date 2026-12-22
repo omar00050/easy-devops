@@ -190,10 +190,14 @@ async function stopNginx() {
 async function installNginx() {
   if (!isWindows) {
     const spinner = ora('Installing nginx…').start();
-    const result = await runInteractive('sudo apt-get install -y nginx');
+    // `apt-get update` first: a fresh server (or a container image) has empty
+    // package lists, and `install` alone fails with "Unable to locate package
+    // nginx" (measured on a fresh Debian 13, 1.4.20).
+    const result = await runInteractive('sudo apt-get update && sudo apt-get install -y nginx');
     if (!result.success) {
       spinner.fail('Installation failed');
-      console.log(chalk.gray('\n  Manual instructions: https://nginx.org/en/docs/install.html\n'));
+      console.log(chalk.gray('\n  Install it by hand, then come back here: sudo apt-get update && sudo apt-get install -y nginx'));
+      console.log(chalk.gray('  Other distributions: https://nginx.org/en/docs/install.html\n'));
       return { success: false, message: 'Installation failed', output: '' };
     }
     spinner.succeed('nginx installed successfully');

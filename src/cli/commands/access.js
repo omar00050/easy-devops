@@ -59,14 +59,24 @@ export async function ensureConfigDirAccess({
       : `Run it as the user that owns the nginx and SSL folders, or with sudo (sudo ${command}); `
         + 'the dashboard needs Settings → Linux Permissions set up once.');
 
+  // --json promises one JSON document and nothing else, also for this refusal.
+  const say = (text) => (json
+    ? log(JSON.stringify({
+      ok: false,
+      code: 'config_dir_access_denied',
+      error: text,
+      dirs: (result?.failures ?? []).map((f) => f.dir),
+    }))
+    : log(`  ${text}`));
+
   if (!win) {
-    log(`  ${fix}`);
+    say(fix);
     return { proceed: false, code: 1, result };
   }
 
   const interactive = json ? false : (deps.isInteractive ?? defaultInteractive)();
   if (yes || !interactive) {
-    log(`  ${fix}`);
+    say(fix);
     return { proceed: false, code: 1, result };
   }
 

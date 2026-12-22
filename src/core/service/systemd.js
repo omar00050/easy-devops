@@ -256,7 +256,42 @@ function tuningFromUnit(text, log = () => {}) {
  *   confinement flag matches what that Node supports. Unknown → the loader flag.
  * @returns {Array<{ name: string, items: Array<string|string[]> }>}
  */
-export function unitSections({ nodeExe, entry, user, dataDir, workingDir = null, tuning = [], nodeVersion = null }) {
+/** systemd's own PATH for services (systemd.exec(5)). */
+export const SYSTEMD_DEFAULT_PATH = Object.freeze(['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin']);
+
+/** The directories of an installed unit's `Environment=PATH=…`, or [] when it sets none. */
+export function unitSearchPathDirs(unitText) {
+  const match = String(unitText ?? '').match(/^Environment="?PATH=([^"\n]*)"?\s*$/m);
+  return match ? match[1].split(':').filter(Boolean) : [];
+}
+
+/**
+ * The daemon's PATH: the installing user's own directories, then systemd's.
+ *
+ * A service gets only systemd's PATH, so a PM2 installed in the user's npm
+ * prefix (an nvm Node, ~/.npm-global, /opt/npm…) was invisible to the daemon:
+ * after a reboot it logged "boot restore: skipped - pm2 not installed" and the
+ * apps stayed down (1.4.20 real Linux test, Debian 13). The daemon already
+ * runs as that user, so their PATH grants nothing new. Only plain absolute
+ * directories are kept. Directories already in the installed unit are kept
+ * too, so a repair run through sudo (root's PATH) does not drop them.
+ *
+ * @param {{ envPath?: string, previousUnit?: string|null }} [opts]
+ * @returns {string}
+ */
+export function serviceSearchPath({ envPath = process.env.PATH, previousUnit = null } = {}) {
+  const dirs = [];
+  const candidates = [...String(envPath ?? '').split(':'), ...unitSearchPathDirs(previousUnit)];
+  for (const dir of candidates) {
+    if (!/^\/[A-Za-z0-9._+@/-]*$/.test(dir) || dir.split('/').includes('..')) continue;
+    const clean = dir.length > 1 ? dir.replace(/\/+$/, '') : dir;
+    if (!dirs.includes(clean)) dirs.push(clean);
+  }
+  for (const dir of SYSTEMD_DEFAULT_PATH) if (!dirs.includes(dir)) dirs.push(dir);
+  return dirs.join(':');
+}
+
+export function unitSections({ nodeExe, entry, user, dataDir, workingDir = null, tuning = [], nodeVersion = null, searchPath = null }) {
   if (!nodeExe) throw new Error('the unit needs the path of the pinned runtime (nodeExe)');
   if (!entry) throw new Error('the unit needs the entry script path (entry)');
   if (!user) throw new Error('the unit needs the user the daemon runs as');
@@ -334,6 +369,13 @@ export function unitSections({ nodeExe, entry, user, dataDir, workingDir = null,
         ['Environment', unitArg('WS_NO_UTF_8_VALIDATE=1')],
         ['Environment', unitArg('NODE_ENV=production')],
         dataDirItem,
+        ...(typeof searchPath === 'string' && searchPath
+          ? [
+            '# The installing user\'s own PATH first, so pm2, npm and git from their',
+            '# Node install are found at boot, then the system directories.',
+            ['Environment', unitArg(`PATH=${searchPath}`)],
+          ]
+          : []),
         '',
         ['Restart', 'always'],
         ['RestartSec', '5'],
@@ -341,6 +383,11 @@ export function unitSections({ nodeExe, entry, user, dataDir, workingDir = null,
         '# Give the daemon time to release its lock and close the database.',
         ['TimeoutStopSec', '20'],
         ['KillSignal', 'SIGTERM'],
+        '# Stop only the daemon itself. At boot it resurrects PM2, so the PM2 daemon',
+        '# and every app are in this unit\'s cgroup; the default (control-group)',
+        '# killed them all on each restart, which repair, update and runtime update',
+        '# do (1.4.20 real Linux test). PM2\'s own systemd unit uses the same setting.',
+        ['KillMode', 'process'],
         ...tuningItems,
         '',
         ['StandardOutput', 'journal'],
@@ -425,8 +472,8 @@ export function serializeUnit(sections) {
  * @param {Object} opts See unitSections()
  * @returns {string}
  */
-export function buildUnit({ nodeExe, entry, user, dataDir, workingDir = null, tuning = [], nodeVersion = null }) {
-  return serializeUnit(unitSections({ nodeExe, entry, user, dataDir, workingDir, tuning, nodeVersion }));
+export function buildUnit({ nodeExe, entry, user, dataDir, workingDir = null, tuning = [], nodeVersion = null, searchPath = null }) {
+  return serializeUnit(unitSections({ nodeExe, entry, user, dataDir, workingDir, tuning, nodeVersion, searchPath }));
 }
 
 /** What to print when systemd is absent. */
@@ -501,7 +548,7 @@ export async function install({
   if (access.root) log('Running as root: privileged commands go out directly, without sudo.');
 
   const nodeVersion = await readNodeVersion({ nodeExe });
-  const unit = buildUnit({ nodeExe, entry, user, dataDir, nodeVersion });
+  const unit = buildUnit({ nodeExe, entry, user, dataDir, nodeVersion, searchPath: serviceSearchPath() });
 
   const written = await writeUnit(unit, {
     fileRunner: fileRunnerFor(access),
@@ -749,7 +796,9 @@ export async function refreshUnit({
   // on the Node it names. Unknown means the loader flag, which every version
   // understands.
   const nodeVersion = await readNodeVersion({ nodeExe });
-  const unit = buildUnit({ nodeExe, entry, dataDir, user: owner, tuning, nodeVersion });
+  const unit = buildUnit({
+    nodeExe, entry, dataDir, user: owner, tuning, nodeVersion, searchPath: serviceSearchPath({ previousUnit: previous }),
+  });
   if (previous === unit) {
     log(`${unitPath} is already up to date`);
     return { ok: true, unitPath, unchanged: true };

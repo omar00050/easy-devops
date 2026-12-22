@@ -1,6 +1,6 @@
 # Easy DevOps — Dashboard API Contract
 
-**Contract version: 2.23.0** · Last updated: 2026-12-19 · Derived from the code in
+**Contract version: 2.24.0** · Last updated: 2026-12-20 · Derived from the code in
 `src/dashboard/`, not from any earlier plan.
 
 > ## The rule
@@ -465,6 +465,13 @@ local TLS handshake with the domain's SNI, cached for 10 minutes). It is
 ```
 It lists every certificate whose last automatic renewal failed. It is shown with
 or without a notification channel.
+
+1.4.18 (2.24.0): a recorded failure is cleared (`failures: 0`, `lastError: null`)
+once the certificate on disk is newer than the failed attempt (its `notBefore` or
+its file time), and `failingRenewals` lists only certificates that are due for
+renewal (or expired) and whose last attempt failed. A failure on a certificate
+that is not due is a note instead: each `GET /api/ssl` item gains additive
+`lastFailureNote` (`"last attempt failed on <YYYY-MM-DD>: <reason>"`, or `null`).
 
 Each item of `GET /api/ssl`:
 `status` is one of `valid` | `expiring` | `expired` | `not_issued` | `unreadable`:
@@ -1322,7 +1329,15 @@ ignored, so a malformed request cannot widen access.
     "ownerName": "DOMAIN\\me", "isService": false, "startupEntries": [],
     "fix": null, "text": "nginx is running as DOMAIN\\me, not the Easy DevOps service."
   },
-  "pendingNginxApply": { "pending": false }
+  "pendingNginxApply": { "pending": false },
+  "rebootWarnings": [
+    {
+      "code": "dump_stale", "severity": "warning",
+      "message": "1 running PM2 apps are not in dump.pm2 and will not come back after a reboot: api.",
+      "fix": "Run pm2 save (as the operator) after starting or changing apps."
+    }
+  ],
+  "bootChecks": null
 }
 ```
 The 1.4.10 fields are additive: `configDirAccess` is
@@ -1362,6 +1377,20 @@ The 1.4.11 fields are additive and present in both cold and cached reads:
 - `pm2.via` (additive, 1.4.11) — `"helper"` when this service account reaches
   PM2 through the operator helper, otherwise `null` (same field as
   `service:state.pm2.via` in §3.5).
+- `rebootWarnings` (additive, 1.4.18 / 2.24.0) — `[{ code, severity: "danger" |
+  "warning" | "info", message, fix }]` from `service.status().rebootWarnings`
+  (`core/rebootReadiness.js`): what will not come back after a reboot without
+  sign-in. Always an array (empty when nothing is found; empty on Linux/Windows
+  Personal except `dump_stale` / `boot_check_failed` / Windows `wmic_missing`).
+  Codes: `helper_missing`, `helper_not_connected`, `dump_stale`, `pm2_elevated`,
+  `pm2_runtime_node`, `nginx_not_at_boot`, `nginx_startup_folder_only`,
+  `nginx_service_unmanaged`, `boot_check_failed`, `wmic_missing`; sorted
+  danger → warning → info. The expensive inputs come from the `service:`
+  probe cache when `cache: true`.
+- `bootChecks` (additive, 1.4.18 / 2.24.0) — the recorded SQLite `boot-checks`
+  key `{ pm2?, nginx? }` (last boot-verification result) or `null` when none
+  has been recorded. Each record carries `ok` (boolean), `at`, and for a
+  failure `reason`/`error`, with `boot_check_failed` raised from it.
 
 **Operator helper actions (1.4.11, Part A).** `POST
 /api/service/operator-helper/:action` accepts `install`, `start`, `stop`,
@@ -2490,7 +2519,7 @@ the push is skipped and the next reconnect re-sends the full state.
 | `domain:configs` | An explicit Hub projection of every stored domain. It always carries monitoring and ordinary editable fields such as `name`, `enabled`, `port`, `backendHost`, `upstreamType`, `www`, `wildcard`, `behindCloudflare`, safe nested SSL/performance/security values, `advanced.accessLog`, and notification routing. `backendHost` is `null` when a legacy stored value contains URL credentials. `certStatus` (`valid` \| `expiring` \| `expired` \| `not_issued` \| `unreadable`) and `certLabel` may also be present. With `nginx.config.view`, it additionally carries `ssl.certPath`, `ssl.keyPath`, `configFile`, and `advanced.customLocations`. It never carries certificate contents, credentials, or unknown stored fields | On connect, every 5 min, after a pairing/permission revision moves, and after any Hub domain command |
 | `channels:list` | `[{ id, name, type }]` — no webhook URL or bot token | On connect and every 5 min |
 | `cert:expiry` | `[{ domain, expiresAt, daysLeft, status?, label? }]` — `expiresAt` is an ISO string or `null`, `daysLeft` may be negative, and `status`/`label` use the same values as `domain:configs` | On connect and every 12 h, and after any Hub SSL command |
-| `service:state` | `{ installed, running, status, mechanism, mode, startsAt, stoppedByUser, jobsRunningHere, enabledOnBoot, dev, pm2Installed, pm2Version, uptimeMs, versionDrift, runningAsService, version, dataDir, serverMode, runAs, pm2 }` plus the additive 1.4.10–1.4.12 fields (`failingRenewals`, `operatorConfigAccess`, `pm2Boot`, `operatorHelper`, `nginxOwner`, `pendingNginxApply`, `serverFeatures`) — see **Service state and PM2** below. `installed` is `boolean \| null`, where `null` means protected service files could not be inspected. **A field that is missing means unknown, not false**, which is how a Hub keeps working with an agent older than 1.4.9 | On connect, every 5 min, whenever the shared revision moves, and again as soon as the live service registration has been probed. It describes the **native** service; `pm2` is the user's own PM2, a different thing |
+| `service:state` | `{ installed, running, status, mechanism, mode, startsAt, stoppedByUser, jobsRunningHere, enabledOnBoot, dev, pm2Installed, pm2Version, uptimeMs, versionDrift, runningAsService, version, dataDir, serverMode, runAs, pm2 }` plus the additive 1.4.10–1.4.18 fields (`failingRenewals`, `operatorConfigAccess`, `pm2Boot`, `operatorHelper`, `nginxOwner`, `pendingNginxApply`, `rebootWarnings`, `bootChecks`, `serverFeatures`) — see **Service state and PM2** below. `installed` is `boolean \| null`, where `null` means protected service files could not be inspected. **A field that is missing means unknown, not false**, which is how a Hub keeps working with an agent older than 1.4.9 | On connect, every 5 min, whenever the shared revision moves, and again as soon as the live service registration has been probed. It describes the **native** service; `pm2` is the user's own PM2, a different thing |
 | `processes:list` | `{ daemonRunning, apps, pm2 }` — the same app objects as `GET /api/processes`, the `pm2` object below, and `daemonRunning` as `boolean \| null` (`null` = unknown). Sent on **every** cycle — connect, every 60 s, and after a process action — and never skipped, so an empty list always carries `pm2.reason`. It never starts a PM2 daemon and never runs two `jlist`s for one push. An agent older than 1.4.9 sends `{ daemonRunning, apps }` only | On connect, every 60 s, and after any process action |
 | `deploy:apps` | The **public** app array: `envKeys` (sorted names, never values) instead of `env`, and no credentials. Every `lastRun` is an explicit operational projection. `error`, `reason`, `warnings`, and `logTail` are null/empty unless `deploy.logs` is granted. See §6 | On connect, every 20 s, when any deployment begins or ends, and when a permission revision changes so a revocation takes effect promptly |
 | `deploy:progress` | `{ appId, runId, status, steps: [{ name, status }], stage, skippedStages: string[], lines: string[], skipped?, done, at }`. `steps` comes from the run record's `step` field; `stage` (2.17.0) is the canonical stage the run is in, or `null` when the record has none; `skippedStages` (2.17.0) is the record's own `skippedStages`, or `[]` when it has none. `at` is an ISO string. `lines` is empty unless `deploy.logs` is granted. See §6 | Every second while a run is active, and once with `done: true` when it ends (status no longer running or its lock is released) |
@@ -2532,6 +2561,8 @@ unknown, never `false`**.
 | `serverMode` | `boolean` | The Windows Server-mode marker is present. |
 | `runAs` | `string \| null` | The OS account this process runs as; `NT SERVICE\EasyDevOps` when `runningAsService` is true, otherwise the OS user. |
 | `pm2` | object | `{ state, reason, message, fix, user }`, below. |
+| `rebootWarnings` | array | 1.4.18 (2.24.0): the same `[{ code, severity, message, fix }]` array as `GET /api/service`, additive; `[]` when nothing will stay down. |
+| `bootChecks` | `object \| null` | 1.4.18 (2.24.0): the recorded `boot-checks` key `{ pm2?, nginx? }` or `null`. |
 | `serverFeatures` | `object \| null` | 1.4.12 (2.21.0): `{ supported, needed, features, allOn, text, capabilities: { enableAll, undo } }`. `features` has the five entries of `GET /api/server/features` (`operatorHelper`, `nginxManagedByService`, `nginxStartWithService`, `nginxOwner`, `startupEntries`) with each `on`; `supported` is false on Linux/Windows Personal; `null` when the state could not be read. |
 
 The `pm2` object, in both events:
@@ -2679,6 +2710,18 @@ append the same sentence:
 This applies to both `service_account` variants (operator known and unknown), in
 `service:state.pm2.fix`, `processes:list.pm2.fix`, the `hub:manageProcess`
 refusal and the `hub:manageDeploy` `start|stop|restart` refusal.
+
+**1.4.18 (2.24.0) — reboot readiness.** `GET /api/service` gains additive
+`rebootWarnings` (array of `{ code, severity, message, fix }`) and `bootChecks`
+(the recorded `boot-checks` key or `null`); both are present on cold and cached
+reads (`rebootWarnings` uses the `service:` probe cache for its expensive
+inputs). `service:state` carries the same `rebootWarnings` and `bootChecks`
+fields (additive; an older agent omits them and an older Hub ignores them).
+`GET /api/ssl` items gain additive `lastFailureNote`, and
+`GET /api/ssl/failing-renewals` lists only due (or expired) certificates whose
+last attempt failed; a failure older than the certificate on disk is cleared.
+`ezz service status` prints the "After a reboot without sign-in:" block or the
+single "Reboot check: nothing found…" line; `--json` includes the array.
 
 **1.4.17 (2.23.0) — owner routing and helper messages.** When the operator
 helper is installed but stopped, the `fix` reads

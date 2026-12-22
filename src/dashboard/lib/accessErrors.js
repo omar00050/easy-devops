@@ -32,7 +32,9 @@ export function elevationRequiredBody(err, { command, shell } = {}) {
       : 'This process cannot write to the nginx or SSL folder.',
     command: resolvedCommand,
     shell: resolvedShell,
-    fix: accessFix({ windows, command: resolvedCommand }),
+    // accessFix adds its own `sudo` on Linux: hand it the bare command, or the
+    // fix read "sudo sudo ezz --dash" (1.4.20 real Linux test).
+    fix: accessFix({ windows, command: windows ? resolvedCommand : resolvedCommand.replace(/^sudo\s+/, '') }),
   };
 }
 

@@ -7,6 +7,47 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.20] — 2026-12-22
+
+**Fixed: the 1.4.19 nginx folder fix could not read `C:\nginx` on Windows Server.** On both Windows Server 2025 machines checked, `ezz nginx secure-dir` reported `C:\nginx: NOT fixed — the folder has no readable permission entries`, while the SSL folder was read and fixed. So in 1.4.19, ordinary users could still create files and folders in `C:\nginx` (for example a new `.conf` in `conf.d`, which nginx loads when it starts as SYSTEM at boot). Upgrade and run `ezz service repair`.
+
+### Fixed
+
+- **The permission reader now reads its whole output.** It went through the shell's default capture, which keeps only the newest 64 KiB. In `C:\nginx` every subfolder inherits the two Server-default Users entries, so the output was larger than that. The folder's own entries came first and were dropped, while the closing line survived, so the read looked complete but empty. The reader now asks for the full output (cap 64 MiB; over it the read fails and nothing is changed), and the output starts with a `BEGIN` line, so a listing that lost its start is always "incomplete", never a verdict. Reproduced on Windows 11 with 700 subfolders; the duplicate `(I)(F)` entry for your account in `C:\nginx` was not the cause.
+- **The Windows Server default is named for what it allows.** Users' inherited `(CI)(AD)` and `(CI)(WD)` (create folders and create files, in every folder below, though not change existing files) were already treated as unsafe and removed the same way, with read and execute kept. The dry run now says `Users can create files here (inherited 0x100002, on folders)` and `Users can create folders here (…)` instead of "can write here", and the per-folder lines say "add or change files".
+- **The service account's access is now checked after a fix.** The read-back was meant to confirm that `NT SERVICE\EasyDevOps` keeps its Modify grant, but no caller passed its SID, so that check never ran. The SID is now computed (it matches `sc.exe showsid EasyDevOps`) and used by default. If the service account loses access, the saved permissions are restored.
+
+Nothing else changes: still only Users and Authenticated Users, never SYSTEM, Administrators, your account, the service account or CREATOR OWNER. The save, restore and refusal rules from 1.4.19 are unchanged.
+
+### Fixed on Linux (found by a real test on a fresh Debian 13 server, as a normal user)
+
+- **nginx is found when it is in `/usr/sbin`.** Debian leaves `/usr/sbin` off an ordinary user's PATH, so right after `apt-get install nginx` Easy DevOps said `nginx binary not found` / `nginx ✗ not installed`. Easy DevOps now appends `/usr/local/sbin`, `/usr/sbin` and `/sbin` to its own PATH on Linux (after yours, so nothing of yours is shadowed).
+- **A valid config tested without root counts as valid.** nginx 1.26 reports the pid file it cannot open as `[emerg] open() "/run/nginx.pid" failed (13: Permission denied)`, and that one line made every check fail: `ezz nginx test` said "test failed", and adding a domain in the dashboard answered `403 elevation_required`. Only that exact line is now forgiven; any other `[emerg]` is still an error. The dashboard's fix text no longer says `sudo sudo ezz --dash`.
+- **After Settings → Linux Permissions, nginx/SSL/domain commands work.** The access check before those commands tested whether you can write `/etc/nginx` itself, but the setup hands you only `/etc/nginx/conf.d` and the SSL folder (by design), so `ezz nginx reload` and every other write command was refused right after the documented setup. Linux now checks the folders Easy DevOps actually writes. With `--json` that refusal is now one JSON document.
+- **PM2 apps come back after a reboot when PM2 is in your npm prefix.** The systemd service only had systemd's own PATH, so a PM2 installed with your Node (nvm, `~/.npm-global`, a custom npm prefix) was invisible to it: the daemon logged `boot restore: skipped - pm2 not installed` and the apps stayed down, while the reboot check said all was well. `ezz service install` and `ezz service repair` now write your PATH into the unit (plain absolute folders only; the service already runs as you), and the reboot check warns when saved apps exist but the service cannot see pm2. **Existing Linux installs: run `ezz service repair` once.**
+- **Restarting the service no longer stops your PM2 apps.** At boot the daemon resurrects PM2, so the PM2 daemon and every app ran inside the `easy-devops` service's cgroup, and systemd's default stop killed them all on every restart: `ezz service repair`, `ezz update` and `ezz runtime update` each took every app down until the next reboot or a manual `pm2 resurrect`. The unit now sets `KillMode=process`, as PM2's own systemd unit does, so only the daemon is stopped. **Existing Linux installs: `ezz service repair` once** (the same step as above).
+- **`ezz service repair` on Linux waits for the daemon to report in** (as install does) before printing the status, instead of showing "Daemon ● not running" a second before it started.
+- **"Install nginx" (Nginx Manager) runs `apt-get update` first.** On a fresh server the package lists are empty and `apt-get install nginx` alone failed with `Unable to locate package nginx`.
+
+### Version
+
+1.4.20 is set in `package.json`, `package-lock.json` (top-level fields only), the `pipe-host.ps1` stamp, the upgrade proof target and this changelog.
+
+### Upgrading from 1.4.19 (or earlier)
+
+From an **Administrator PowerShell** on the Windows Server:
+
+```powershell
+cd C:\
+npm i -g easy-devops@1.4.20
+ezz service repair
+ezz service status
+```
+
+`ezz service status` should show `nginx folder permissions: ok (secured C:\nginx, …)`. To check or fix by hand: `ezz nginx secure-dir`, then `ezz nginx secure-dir --confirm`.
+
+On **Linux**: `npm i -g easy-devops@1.4.20`, then `ezz service repair` (it records your PATH in the service), then `ezz service status`.
+
 ## [1.4.19] — 2026-12-21
 
 **Security: ordinary local users can no longer change the nginx and SSL folders on Windows.** Easy DevOps creates `C:\nginx` and the SSL folder under the drive root, so they inherited its permissions: on a default Windows client, Authenticated Users get Modify on new folders there, and on Windows Server, Users can create files and folders in them. Any signed-in local account could replace `nginx.exe`, put a DLL next to it or add an included `.conf`. Since 1.4.18 the service starts nginx at boot as SYSTEM, so that was a way to get SYSTEM rights. Found by the 1.5.0 Windows Server study (measured on a default `C:\`). This focused release removes that inherited write access and changes nothing else. Linux has no change.

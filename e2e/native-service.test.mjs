@@ -510,6 +510,8 @@ async function testSystemdInstall() {
         file === 'sudo' && args.at(-1) === unitPath && staged !== unitPath);
       check('staged contents match the generated unit', fs.readFileSync(staged, 'utf8') === sd.buildUnit({
         nodeExe: '/x/node', entry: '/x/entry.js', dataDir: dir, user: 'deploy',
+        // 1.4.20: install records the installing user's PATH in the unit.
+        searchPath: sd.serviceSearchPath(),
       }));
       if (!isWindows) {
         check('only the installer can access the staged directory and unit',

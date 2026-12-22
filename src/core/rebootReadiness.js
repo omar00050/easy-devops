@@ -21,6 +21,7 @@ import {
 import { loadConfig } from './config.js';
 import { dbGet } from './db.js';
 import { runtimeDir as serviceRuntimeDir } from './service/runtime.js';
+import { UNIT_PATH as SYSTEMD_UNIT_PATH, SYSTEMD_DEFAULT_PATH, unitSearchPathDirs } from './service/systemd.js';
 
 const HELPER_DIR = 'operator-helper';
 const HELPER_KEY_FILE = 'helper.key';
@@ -42,6 +43,8 @@ const MESSAGES = Object.freeze({
   nginxServiceUnmanaged: 'nginx is started by the service at boot, but the dashboard and CLI cannot control a service-owned nginx unless it is managed by the service.',
   nginxServiceUnmanagedFix: 'Run ezz operator install, then ezz server enable-all (Administrator PowerShell).',
   bootCheckFix: 'Check ezz operator logs and the service log; fix the cause, then run pm2 resurrect / start nginx.',
+  pm2NotVisible: 'PM2 apps will not come back after a reboot: pm2 is in a folder the background service cannot see, so the boot restore says "pm2 not installed".',
+  pm2NotVisibleFix: 'Run ezz service repair once (it records your PATH in the service), then check ezz service status.',
   wmicMissing: 'PM2 shows 0b memory and writes `spawn wmic ENOENT` to pm2.log every 30 s.',
   wmicMissingFix: 'Update PM2 to 7.1.1 or later (`npm i -g pm2@latest`, then `pm2 update`), which uses pidusage 4.x with a PowerShell fallback, or add Windows\' WMIC feature: `DISM /Online /Add-Capability /CapabilityName:WMIC~~~~`. Easy DevOps never edits PM2\'s files.',
 });
@@ -227,6 +230,20 @@ function wmicFileExists() {
   try { return fs.existsSync(path.join(root, 'System32', 'wbem', 'WMIC.exe')); } catch { return false; }
 }
 
+/**
+ * Linux: can the installed systemd service find the pm2 this user runs? The
+ * unit's own PATH (1.4.20) or systemd's default must hold pm2's folder.
+ * null when there is no unit or no pm2 on this PATH (nothing to compare).
+ */
+function defaultServicePm2Visible({ unitPath = SYSTEMD_UNIT_PATH, envPath = process.env.PATH, fsApi = fs } = {}) {
+  let unit;
+  try { unit = fsApi.readFileSync(unitPath, 'utf8'); } catch { return null; }
+  const pm2Dir = String(envPath ?? '').split(':')
+    .find((dir) => dir.startsWith('/') && fsApi.existsSync(path.posix.join(dir, 'pm2')));
+  if (!pm2Dir) return null;
+  return [...unitSearchPathDirs(unit), ...SYSTEMD_DEFAULT_PATH].includes(pm2Dir.replace(/\/+$/, ''));
+}
+
 function defaultDomainsCount() {
   const raw = safeDbGet('domains');
   return Array.isArray(raw) ? raw.length : 0;
@@ -350,6 +367,10 @@ export async function collectRebootInputs({ deps = {} } = {}) {
     ? boolOr(d.wmicExists, false)
     : (testing ? true : (isWindows ? wmicFileExists() : false));
 
+  const servicePm2Visible = d.servicePm2Visible !== undefined
+    ? (d.servicePm2Visible === null ? null : boolOr(d.servicePm2Visible, true))
+    : (testing || isWindows ? null : defaultServicePm2Visible());
+
   const pm2Installed = d.pm2Installed !== undefined
     ? boolOr(d.pm2Installed, false)
     : (testing
@@ -378,6 +399,7 @@ export async function collectRebootInputs({ deps = {} } = {}) {
     domainsCount,
     wmicExists,
     pm2Installed,
+    servicePm2Visible,
   };
 }
 
@@ -509,6 +531,11 @@ export function evaluateRebootWarnings(inputs = {}) {
   }
   if (bootChecks?.nginx && bootChecks.nginx.ok === false) {
     push('boot_check_failed', 'danger', nginxBootCheckMessage(bootChecks.nginx), MESSAGES.bootCheckFix);
+  }
+
+  // Linux: saved PM2 apps, but the service cannot find pm2 (1.4.20).
+  if (!windows && inputs.servicePm2Visible === false && (pm2List.length > 0 || dumpNames.length > 0)) {
+    push('pm2_not_visible_to_service', 'danger', MESSAGES.pm2NotVisible, MESSAGES.pm2NotVisibleFix);
   }
 
   // WMIC is absent on Windows with PM2 installed (any Windows mode).

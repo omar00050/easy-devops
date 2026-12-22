@@ -20,6 +20,31 @@ import { run as runShell } from './shell.js';
 export const isWindows = process.platform === 'win32';
 
 /**
+ * The root-owned system binary directories. Debian (and Debian-based images)
+ * leave them off an ordinary user's PATH, while the distribution nginx is
+ * /usr/sbin/nginx: on a fresh Debian 13, `ezz nginx status` said "nginx binary
+ * not found" right after `apt-get install nginx` (1.4.20 real Linux test).
+ */
+export const LINUX_SBIN_DIRS = Object.freeze(['/usr/local/sbin', '/usr/sbin', '/sbin']);
+
+/**
+ * Appends the missing sbin directories to a PATH value, keeping the user's own
+ * order first (appending root-owned directories cannot shadow anything).
+ *
+ * @param {string|undefined} value
+ * @returns {string}
+ */
+export function withSbinPath(value) {
+  const parts = String(value ?? '').split(':').filter(Boolean);
+  for (const dir of LINUX_SBIN_DIRS) if (!parts.includes(dir)) parts.push(dir);
+  return parts.join(':');
+}
+
+// Every process Easy DevOps starts on Linux inherits this, so `nginx -v`,
+// `which nginx` and `nginx -t` find the distribution binary for any user.
+if (!isWindows) process.env.PATH = withSbinPath(process.env.PATH);
+
+/**
  * A neutral working directory for Easy DevOps' own tool invocations.
  *
  * Every spawn of pm2, npm and git that Easy DevOps starts itself passes this
@@ -1084,9 +1109,18 @@ export function isCertPathErrorFor(output, confPath) {
 export function isNginxTestOk(result) {
   if (!result) return false;
   if (result.success) return true;
-  const output = (result.stdout || '') + (result.stderr || '');
-  return output.includes('syntax is ok') && !output.includes('[emerg]');
+  const output = `${result.stdout || ''}\n${result.stderr || ''}`;
+  // nginx 1.26 (Debian 13) reports the pid file as `[emerg] open() "/run/nginx.pid"
+  // failed (13: Permission denied)`, so a blanket `[emerg]` check failed every
+  // non-root test of a valid config (1.4.20 real Linux test). Only THAT line is
+  // forgiven; any other [emerg] is a real error.
+  const emerg = output.split(/\r?\n/).filter((line) => line.includes('[emerg]')
+    && !NGINX_PID_PERMISSION_LINE.test(line));
+  return output.includes('syntax is ok') && emerg.length === 0;
 }
+
+/** The one `[emerg]` a valid config prints when tested without root. */
+const NGINX_PID_PERMISSION_LINE = /\[emerg\][^\n]*open\(\) "[^"\n]+\.pid" failed \(13: Permission denied\)\s*$/;
 
 // ─── PM2 / BACKGROUND SERVICE ─────────────────────────────────────────────────
 //

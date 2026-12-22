@@ -322,7 +322,7 @@ async function testGeneratedUnit() {
     Unit: ['Description', 'Documentation', 'After', 'Wants', 'StartLimitIntervalSec', 'StartLimitBurst'],
     Service: [
       'Type', 'User', 'WorkingDirectory', 'ExecStart',
-      'Environment', 'Restart', 'RestartSec', 'TimeoutStopSec', 'KillSignal',
+      'Environment', 'Restart', 'RestartSec', 'TimeoutStopSec', 'KillSignal', 'KillMode',
       'StandardOutput', 'StandardError', 'SyslogIdentifier',
     ],
     Install: ['WantedBy'],
@@ -538,10 +538,12 @@ async function testOldUnitRepair() {
       dataDir,
       user: 'deploy',
       tuning: [['LimitNOFILE', '65536'], ['TasksMax', '4096']],
+      searchPath: sd.serviceSearchPath({ previousUnit: OLD_143_UNIT }),
     }),
     repaired === sd.buildUnit({
       nodeExe: runtimeNodePath(dataDir), entry, dataDir, user: 'deploy',
       tuning: [['LimitNOFILE', '65536'], ['TasksMax', '4096']],
+      searchPath: sd.serviceSearchPath({ previousUnit: OLD_143_UNIT }),
     }) ? '' : 'differs from buildUnit() with the same tuning');
   check('the unit parses with no problems', parsed.problems.length === 0, parsed.problems.join(' | '));
   check('the operator\'s resource tuning survives the repair, in [Service]',

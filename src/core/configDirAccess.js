@@ -74,7 +74,16 @@ export function checkConfigDirAccess({
   windows = isWindows,
   command = 'ezz',
 } = {}) {
-  const dirs = [...new Set([nginxDir, sslDir].filter((d) => typeof d === 'string' && d.trim()))];
+  // Linux: probe what Easy DevOps actually writes. Settings → Linux Permissions
+  // hands the operator <nginxDir>/conf.d and the SSL folder, never /etc/nginx
+  // itself (core/permissions.js MANAGED_LINUX_DIRS), so probing nginxDir refused
+  // every nginx/SSL/domains write after the documented setup (1.4.20 real
+  // Linux test, Debian 13). Windows keeps the whole nginx folder: nginx.exe,
+  // conf and logs live there and the service repair grants all of it.
+  const nginxTarget = (!windows && typeof nginxDir === 'string' && nginxDir.trim())
+    ? path.posix.join(nginxDir, 'conf.d')
+    : nginxDir;
+  const dirs = [...new Set([nginxTarget, sslDir].filter((d) => typeof d === 'string' && d.trim()))];
   const results = dirs.map((dir) => probeDirAccess(dir, { fsApi }));
   const failures = results.filter((r) => r.status === 'denied');
   return {

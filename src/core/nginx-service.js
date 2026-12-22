@@ -233,8 +233,10 @@ export async function runNginxTest(nginxDir, deps = {}) {
   const result = await runner(cmd, { cwd: nginxDir });
   const rawOutput = combineOutput(result);
   const output = !isWindows && isSudoPermissionError(result) ? SUDO_PERMISSION_MSG : rawOutput;
-  const ok = result?.success === true
-    || (!isWindows && rawOutput.includes('syntax is ok') && !rawOutput.includes('[emerg]'));
+  // One rule for "valid config, tested without root": platform.isNginxTestOk.
+  // An inline copy here still failed on nginx 1.26's `[emerg] open() "/run/nginx.pid"`
+  // and made every dashboard domain write a 403 (1.4.20 real Linux test).
+  const ok = result?.success === true || (!isWindows && isNginxTestOk(result));
   return { ok, output, warnings: extractWarnings(output) };
 }
 

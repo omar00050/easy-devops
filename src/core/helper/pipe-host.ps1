@@ -1,4 +1,4 @@
-# EASY_DEVOPS_PIPE_HOST_VERSION: 1.4.19
+# EASY_DEVOPS_PIPE_HOST_VERSION: 1.4.20
 param(
   [Parameter(Mandatory = $true)][string]$PipeName,
   [Parameter(Mandatory = $true)][string]$KeyFile,

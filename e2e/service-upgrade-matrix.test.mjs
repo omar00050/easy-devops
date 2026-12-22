@@ -197,7 +197,7 @@ const UNIT_SECTION = new Map([
   ['ExecStart', 'Service'], ['ExecStartPre', 'Service'], ['ExecStartPost', 'Service'],
   ['ExecStop', 'Service'], ['Environment', 'Service'], ['EnvironmentFile', 'Service'],
   ['Restart', 'Service'], ['RestartSec', 'Service'], ['TimeoutStopSec', 'Service'],
-  ['KillSignal', 'Service'], ['StandardOutput', 'Service'], ['StandardError', 'Service'],
+  ['KillSignal', 'Service'], ['KillMode', 'Service'], ['StandardOutput', 'Service'], ['StandardError', 'Service'],
   ['SyslogIdentifier', 'Service'], ['LimitNOFILE', 'Service'], ['LimitNPROC', 'Service'],
   ['Nice', 'Service'], ['TasksMax', 'Service'], ['OOMScoreAdjust', 'Service'],
   ['MemoryMax', 'Service'], ['CPUQuota', 'Service'],

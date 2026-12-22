@@ -60,6 +60,7 @@ function ace(sid, mask, { inh = 3, prop = 0, inherited = true, type = 'Allow', a
 /** A scan answer in the module's own format. */
 function scanText({ owner = ADMINS, aces = [], children = [], owners = [], end = true } = {}) {
   return [
+    'BEGIN',
     `OWNER\t.\t${owner}`,
     'PROTECTED\tFalse',
     ...aces,
@@ -152,7 +153,7 @@ async function main() {
     check('an incomplete or truncated scan is not ok', truncated.ok === false && truncated.truncated === true);
     const reparse = acl.parseScan(scanText({ aces: [ace(ADMINS, FULL)] }) + '\r\nREPARSE\tlogs');
     check('a reparse point inside makes the scan not ok', reparse.ok === false);
-    const missing = acl.parseScan('MISSING');
+    const missing = acl.parseScan('BEGIN\r\nMISSING');
     check('a missing folder parses as missing', missing.missing === true && missing.ok === true);
     const explicitChild = acl.evaluateScan(acl.parseScan(scanText({
       aces: [ace(OP, MODIFY, { inherited: false }), ace(ADMINS, FULL)],

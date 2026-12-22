@@ -3238,7 +3238,30 @@ export async function repair({ log = () => {}, deps = {} } = {}) {
   }
 
   if (!isWindows) {
-    const result = await (deps.systemd ?? systemd).repair({ dataDir, entry: entryScript(), log, ...(deps.systemdOpts ?? {}) });
+    const sdModule = deps.systemd ?? systemd;
+    const result = await sdModule.repair({ dataDir, entry: entryScript(), log, ...(deps.systemdOpts ?? {}) });
+    // "systemd restarted it" is not "the daemon is running": wait for its
+    // heartbeat, as install does. Without this, repair printed "✓ Repaired"
+    // and then "Daemon ● not running" a second before it reported in (1.4.20
+    // real Linux test). A suite with a fake systemd and no waiter skips it.
+    const wait = deps.waitForDaemon ?? (deps.systemd ? null : waitForDaemon);
+    if (result.ok && wait) {
+      const alive = await wait({
+        dataDir,
+        timeoutMs: deps.startupGraceMs ?? STARTUP_GRACE_MS,
+        onProgress: (waited, limit) => log(`  still waiting… ${Math.round(waited / 1000)}s of ${Math.round(limit / 1000)}s`),
+      });
+      if (!alive.alive) {
+        const recent = await sdModule.journal({ lines: 25, ...(deps.systemdOpts ?? {}) });
+        return finish({
+          ...result,
+          ok: false,
+          reason: `the unit was repaired and restarted, but the daemon did not report in within `
+            + `${Math.round(alive.waitedMs / 1000)}s — so it is starting and failing.\n\n`
+            + `Last log lines:\n${recent?.output ?? ''}`,
+        }, 'systemd');
+      }
+    }
     return finish(result, 'systemd');
   }
 

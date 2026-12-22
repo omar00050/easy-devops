@@ -41,6 +41,7 @@
  * fix refuses to start without one.
  */
 
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -54,6 +55,22 @@ export const SID_USERS = 'S-1-5-32-545';
 const SID_SYSTEM = 'S-1-5-18';
 const SID_ADMINISTRATORS = 'S-1-5-32-544';
 const SID_TRUSTED_INSTALLER = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464';
+
+/**
+ * The SID of `NT SERVICE\<name>`: S-1-5-80 plus the SHA-1 of the upper-case
+ * name in UTF-16LE, as five little-endian words. Computed, so no subprocess;
+ * matches `sc.exe showsid EasyDevOps` (checked on Windows 11, 1.4.20).
+ */
+export function virtualServiceSid(name) {
+  const hash = crypto.createHash('sha1').update(Buffer.from(String(name).toUpperCase(), 'utf16le')).digest();
+  const words = [];
+  for (let i = 0; i < 5; i += 1) words.push(hash.readUInt32LE(i * 4));
+  return `S-1-5-80-${words.join('-')}`;
+}
+
+/** NT SERVICE\EasyDevOps: never changed, and must keep its access after a fix. */
+export const SID_EASY_DEVOPS_SERVICE = virtualServiceSid('EasyDevOps');
+const DEFAULT_SERVICE_SIDS = Object.freeze([SID_EASY_DEVOPS_SERVICE]);
 
 /** The only two accounts whose write access this module removes. */
 export const BROAD_SIDS = Object.freeze({
@@ -92,6 +109,16 @@ const INHERIT_ONLY = 0x2;
 /** Entries scanned below one folder before the answer is "too large to verify". */
 export const SCAN_LIMIT = 20_000;
 
+/**
+ * Bytes of scan output kept. The scan must be read WHOLE: the folder's own
+ * entries come first, and the shell's default 'tail' capture (the newest
+ * 64 KiB) dropped them on a real C:\nginx, where every subfolder prints the
+ * inherited Users (CI)(AD)/(CI)(WD) lines (1.4.19, both Server 2025 machines).
+ * 20,000 entries with a few lines each stay well under this cap; over it the
+ * child is killed and the scan counts as failed.
+ */
+export const SCAN_MAX_BYTES = 64 * 1024 * 1024;
+
 const WINDOWS_POWERSHELL_EXE = windowsPowerShellPath();
 
 // ─── Reading ────────────────────────────────────────────────────────────────
@@ -106,6 +133,7 @@ const WINDOWS_POWERSHELL_EXE = windowsPowerShellPath();
  */
 export const SCAN_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
+  "'BEGIN'",
   '$root = [IO.DirectoryInfo]$env:EZ_ACL_ROOT',
   "if (-not $root.Exists) { 'MISSING'; exit 0 }",
   "$broad = @('S-1-5-11', 'S-1-5-32-545')",
@@ -154,14 +182,15 @@ export const SCAN_SCRIPT = [
  */
 export function parseScan(output) {
   const scan = {
-    ok: false, missing: false, complete: false, protected: null, owner: null,
+    ok: false, begun: false, missing: false, complete: false, protected: null, owner: null,
     aces: [], children: [], owners: [], errors: [], reparse: [], truncated: false,
   };
   for (const raw of String(output ?? '').split(/\r?\n/)) {
     const parts = raw.replace(/\s+$/, '').split('\t');
     switch (parts[0]) {
-      case 'MISSING': scan.missing = true; scan.complete = true; break;
-      case 'END': scan.complete = true; break;
+      case 'BEGIN': scan.begun = true; break;
+      case 'MISSING': scan.missing = true; scan.complete = scan.begun; break;
+      case 'END': scan.complete = scan.begun; break;
       case 'TRUNCATED': scan.truncated = true; break;
       case 'PROTECTED': scan.protected = /^true$/i.test(parts[1] ?? ''); break;
       case 'REPARSE': scan.reparse.push(parts[1] ?? ''); break;
@@ -200,6 +229,24 @@ function grantsRead(ace) { return isAllow(ace) && (ace.mask & READ_MASK) !== 0; 
 function isFull(ace) { return isAllow(ace) && ((ace.mask & FULL_CONTROL) === FULL_CONTROL || (ace.mask & GENERIC_ALL) !== 0); }
 function hex(mask) { return `0x${(mask >>> 0).toString(16).toUpperCase()}`; }
 
+/**
+ * Words for a write mask, for the dry-run lines. The default C:\ ACL on
+ * Windows Server gives Users (CI)(AD) and (CI)(WD): create folders and create
+ * files in every folder below, though not change existing files. Creating a
+ * .conf in conf.d is enough when nginx starts as SYSTEM, so both count.
+ */
+export function describeWrite(mask) {
+  const m = mask >>> 0;
+  if ((m & GENERIC_ALL) || (m & 0x40000000) || (m & (0x2 | 0x4 | 0x10000)) === (0x2 | 0x4 | 0x10000)) return 'change files';
+  const parts = [];
+  if (m & 0x2) parts.push('create files');
+  if (m & 0x4) parts.push('create folders');
+  if (m & (0x40 | 0x10000)) parts.push('delete');
+  if (m & 0x40000) parts.push('change permissions');
+  if (m & 0x80000) parts.push('take ownership');
+  return parts.length ? parts.join(', ') : 'write';
+}
+
 /** An Allow entry for `sid` with Modify (or more) that reaches files and subfolders. */
 export function holdsInheritableModify(aces, sid) {
   const wanted = String(sid ?? '').toUpperCase();
@@ -221,7 +268,7 @@ export function holdsInheritableModify(aces, sid) {
  *
  * @returns {{ ok: boolean, fixable: Array, review: Array, sids: string[] }}
  */
-export function evaluateScan(scan, { dir, operatorSid = null, serviceSids = [] } = {}) {
+export function evaluateScan(scan, { dir, operatorSid = null, serviceSids = DEFAULT_SERVICE_SIDS } = {}) {
   const trustedOwners = new Set([...TRUSTED_OWNERS, operatorSid, ...serviceSids]
     .filter(Boolean).map((s) => String(s).toUpperCase()));
   const broadWrite = scan.aces.filter((a) => BROAD_SIDS[a.sid] && grantsWrite(a));
@@ -230,6 +277,10 @@ export function evaluateScan(scan, { dir, operatorSid = null, serviceSids = [] }
   for (const ace of broadWrite) {
     const finding = {
       path: dir, sid: ace.sid, name: BROAD_SIDS[ace.sid], rights: hex(ace.mask), inherited: ace.inherited,
+      // (CI) without (OI): reaches folders only (create files / folders in
+      // them), still unsafe, fixed the same way.
+      // InheritanceFlags: ContainerInherit = 1, ObjectInherit = 2.
+      foldersOnly: (ace.inheritance & 0x1) !== 0 && (ace.inheritance & 0x2) === 0,
     };
     if (ace.inherited) fixable.push(finding);
     else review.push({ ...finding, why: 'an explicit write grant on the folder itself' });
@@ -259,9 +310,14 @@ async function scanDir(dir, { runFile, operatorSid, serviceSids }) {
   const result = await runFile(WINDOWS_POWERSHELL_EXE, ['-NoProfile', '-NonInteractive', '-Command', SCAN_SCRIPT], {
     env: { EZ_ACL_ROOT: dir, EZ_ACL_TRUSTED: trusted, EZ_ACL_LIMIT: String(SCAN_LIMIT) },
     timeout: 180_000,
+    output: 'full',
+    maxBytes: SCAN_MAX_BYTES,
   });
   const scan = parseScan(result?.stdout ?? '');
-  if (!result?.success) {
+  if (Number(result?.truncated?.stdout) > 0) {
+    scan.ok = false;
+    scan.errors.push({ path: '.', message: 'the permission listing was cut short; nothing was changed' });
+  } else if (!result?.success) {
     scan.ok = false;
     scan.errors.push({ path: '.', message: `${result?.stderr ?? ''} ${result?.stdout ?? ''}`.trim().slice(0, 300) || 'the scan failed' });
   }
@@ -272,7 +328,7 @@ function scanProblem(scan) {
   if (scan.truncated) return `more than ${SCAN_LIMIT} entries; too large to verify`;
   if (scan.reparse.length) return `refusing a reparse point inside the folder: ${scan.reparse[0]}`;
   if (scan.errors.length) return `could not read the permissions: ${scan.errors[0].path} ${scan.errors[0].message}`.trim();
-  if (!scan.complete) return 'the permission read-back was incomplete';
+  if (!scan.begun || !scan.complete) return 'the permission read-back was incomplete';
   if (!scan.missing && scan.aces.length === 0) return 'the folder has no readable permission entries';
   return null;
 }
@@ -286,7 +342,7 @@ function scanProblem(scan) {
  *   fixable: Array, review: Array, reason: string|null }>}
  */
 export async function checkNginxDirAcl({
-  dir, operatorSid = null, serviceSids = [], runFile = shellRunFile,
+  dir, operatorSid = null, serviceSids = DEFAULT_SERVICE_SIDS, runFile = shellRunFile,
 } = {}) {
   const scan = await scanDir(dir, { runFile, operatorSid, serviceSids });
   if (scan.missing) return { dir, status: 'missing', fixable: [], review: [], reason: null };
@@ -333,7 +389,7 @@ function backupName(dir, now) {
 export async function secureNginxDir({
   dir,
   operatorSid,
-  serviceSids = [],
+  serviceSids = DEFAULT_SERVICE_SIDS,
   confirm = false,
   backupDir,
   runFile = shellRunFile,
@@ -460,7 +516,7 @@ export async function secureNginxDir({
     if (!after.aces.some((a) => a.sid === sid && grantsRead(a))) return restore(`${BROAD_SIDS[sid]} lost read access in the read-back`);
   }
 
-  log(`  ${resolved}: ordinary users can no longer change files here (backup: ${backup})`);
+  log(`  ${resolved}: ordinary users can no longer add or change files here (backup: ${backup})`);
   return out('secured', { fixable: verdict.fixable, review: afterVerdict.review, backup, restoreCommand });
 }
 
@@ -518,16 +574,18 @@ export function outcomeLines(outcome) {
   const lines = [];
   for (const d of outcome?.dirs ?? []) {
     const label = {
-      secured: 'secured: ordinary users can no longer change files here',
-      already: 'ok: ordinary users cannot change files here',
+      secured: 'secured: ordinary users can no longer add or change files here',
+      already: 'ok: ordinary users cannot add or change files here',
       missing: 'not created yet',
       review: 'needs a review by hand',
-      'would-fix': 'ordinary users can change files here; --confirm fixes it',
+      'would-fix': 'ordinary users can add or change files here; --confirm fixes it',
       failed: 'NOT fixed',
     }[d.status] ?? d.status;
     lines.push(`  ${d.dir}: ${label}${d.reason ? ` — ${d.reason}` : ''}`);
     for (const f of d.fixable ?? []) {
-      if (d.status === 'would-fix') lines.push(`    ${f.name} can write here (inherited ${f.rights})`);
+      if (d.status === 'would-fix') {
+        lines.push(`    ${f.name} can ${describeWrite(Number(f.rights))} here (inherited ${f.rights}${f.foldersOnly ? ', on folders' : ''})`);
+      }
     }
     if (d.status === 'would-fix' && d.operatorGrantNeeded) {
       lines.push('    your account gets its own Modify grant here first, so you keep access');
